@@ -8,9 +8,9 @@ Installed-Size: 17212
 Maintainer: Bill Tanthowi Jauhari <bill@qiscus.co>
 Homepage: https://github.com/jauharibill/hx
 Filename: pool/main/h/hx/hx_0.3.0_amd64.deb
-Size: 6321582
-MD5sum: 1e27215bd00971cb7209a628fa9446ed
-SHA256: 54104b82789f977cd83bca36f5de5d5583331d6217ff379a7a0ec01e52ff3e80
+Size: 6321594
+MD5sum: 565a042e0a780180f1f446123227393c
+SHA256: c614ad4bf9b1bd97aaf21ecbfe534d554d0093914e91a68977bc2f7f6d230e72
 Description: lean multi-model agent harness with CLI and chat channels
  hx is a lean multi-model agent harness in Rust: one CLI binary with
  OpenAI-compatible and Anthropic providers, chat channels (Telegram/Slack),
