@@ -74,10 +74,7 @@ impl Provider for Anthropic {
                 };
                 match v["type"].as_str().unwrap_or("") {
                     "message_start" => {
-                        let u = &v["message"]["usage"];
-                        usage.input = u["input_tokens"].as_u64().unwrap_or(0);
-                        usage.cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                        usage.cache_write = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                        usage = usage_from_start(&v["message"]["usage"]);
                     }
                     "content_block_start" => {
                         let idx = v["index"].as_u64().unwrap_or(0) as usize;
@@ -149,6 +146,15 @@ impl Provider for Anthropic {
             yield Ok(StreamEvent::Done(usage));
         })
     }
+}
+
+/// Anthropic reports uncached input separately from cache read/write tokens.
+/// Normalize `input` to total prompt tokens, matching OpenAI prompt_tokens accounting.
+fn usage_from_start(u: &Value) -> Usage {
+    let uncached = u["input_tokens"].as_u64().unwrap_or(0);
+    let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let cache_write = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    Usage { input: uncached + cache_read + cache_write, output: 0, cache_read, cache_write }
 }
 
 fn build_body(req: &Request) -> Value {
@@ -248,5 +254,17 @@ mod tests {
         assert_eq!(out[0]["role"], "user");
         assert_eq!(out[0]["content"].as_array().unwrap().len(), 2);
         assert_eq!(out[1]["content"][0]["type"], "tool_use");
+    }
+
+    #[test]
+    fn usage_start_counts_total_input_tokens() {
+        let u = usage_from_start(&json!({
+            "input_tokens": 10,
+            "cache_read_input_tokens": 80,
+            "cache_creation_input_tokens": 5
+        }));
+        assert_eq!(u.input, 95);
+        assert_eq!(u.cache_read, 80);
+        assert_eq!(u.cache_write, 5);
     }
 }

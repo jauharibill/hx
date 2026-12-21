@@ -5,6 +5,7 @@ mod engine;
 mod model;
 mod provider;
 mod session;
+mod setup;
 mod tools;
 
 use agent::AgentEvent;
@@ -32,6 +33,12 @@ struct Cli {
 enum Cmd {
     /// Write the default config to ~/.hx/config.toml
     Init {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Interactive setup: choose provider, enter API key, choose model
+    #[command(alias = "connect")]
+    Setup {
         #[arg(long)]
         force: bool,
     },
@@ -93,9 +100,10 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Init { force } => {
             let path = Config::write_default(cfg_arg, force)?;
             println!("wrote {}", path.display());
-            println!("next: set your model/api key in that file (or export HX_API_KEY), then `hx doctor`");
+            println!("next: run `hx setup` to connect a provider with an API key (or edit that file), then `hx doctor`");
             Ok(())
         }
+        Cmd::Setup { force } => setup::run(cfg_arg, force).await,
         Cmd::Models => cmd_models(cfg_arg),
         Cmd::Sessions => cmd_sessions(),
         Cmd::Stats { session } => cmd_stats(session.as_deref()),
@@ -287,10 +295,8 @@ async fn cmd_chat(cfg_arg: Option<&std::path::Path>, session: Option<String>, mo
                 "help" => println!("/new  /model [name]  /stats  /quit"),
                 "new" => {
                     let mut store = engine.store.lock().await;
-                    let sid = store.session_id(&key, &resolved.name)?;
                     store.reset(&key)?;
                     drop(store);
-                    let _ = sid;
                     println!("session cleared");
                 }
                 "model" => {

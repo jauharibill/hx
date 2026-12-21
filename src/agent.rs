@@ -24,6 +24,7 @@ pub enum AgentEvent {
     ToolEnd { name: String, ok: bool, preview: String },
 }
 
+#[derive(Debug)]
 pub struct TurnOutcome {
     pub usage: Usage,
     pub steps: usize,
@@ -53,50 +54,15 @@ impl Agent {
         let mut steps = 0;
         let mut finished = false;
 
-        for step in 0..self.max_steps {
+        for step in 0..self.max_steps.max(1) {
             steps = step + 1;
             prune_history(history, self.context_budget);
-            let req = Request {
-                model: self.model.clone(),
-                system: self.system.clone(),
-                messages: history.clone(),
-                tools: self.tools.specs(self.allow_shell),
-                max_tokens: self.max_tokens,
-            };
-            let mut stream = self.provider.stream(req);
-            let mut assistant_parts: Vec<Part> = Vec::new();
-            let mut text_buf = String::new();
-            loop {
-                match stream.next().await {
-                    Some(Ok(StreamEvent::Text(t))) => {
-                        text_buf.push_str(&t);
-                        emit(AgentEvent::TextDelta(t));
-                    }
-                    Some(Ok(StreamEvent::ToolUse { id, name, input })) => {
-                        assistant_parts.push(Part::ToolUse { id, name, input });
-                    }
-                    Some(Ok(StreamEvent::Done(u))) => {
-                        usage.add(&u);
-                        break;
-                    }
-                    Some(Err(e)) => {
-                        if text_buf.is_empty() {
-                            return Err(e);
-                        }
-                        eprintln!("stream interrupted after partial reply: {e}");
-                        break;
-                    }
-                    None => break,
-                }
-            }
-            if !text_buf.is_empty() {
-                assistant_parts.insert(0, Part::Text { text: text_buf.clone() });
-            }
+            let specs = self.tools.specs(self.allow_shell);
+            let (assistant_parts, round_usage) = self.request_round(history, specs, emit).await?;
+            usage.add(&round_usage);
             if assistant_parts.is_empty() {
-                // no reply at all: keep history consistent, stop
-                break;
+                return Err(anyhow::anyhow!("provider returned an empty response"));
             }
-            history.push(Message { role: Role::Assistant, parts: assistant_parts.clone() });
             if assistant_parts.iter().all(|p| matches!(p, Part::Text { .. })) {
                 finished = true;
                 break;
@@ -114,9 +80,72 @@ impl Agent {
             history.push(Message { role: Role::User, parts: results });
         }
         if !finished {
-            history.push(Message::user_text("[hx] max tool steps reached; stop and summarize."));
+            // Tool-round budget exhausted: ask for one final summary with tools disabled.
+            steps += 1;
+            history.push(Message::user_text("[hx] tool step limit reached. Do not call tools; summarize what you found and finish."));
+            prune_history(history, self.context_budget);
+            let (assistant_parts, round_usage) = self.request_round(history, Vec::new(), emit).await?;
+            usage.add(&round_usage);
+            if assistant_parts.is_empty() {
+                return Err(anyhow::anyhow!("provider returned an empty summary after max steps"));
+            }
         }
         Ok(TurnOutcome { usage, steps, elapsed: started.elapsed() })
+    }
+
+    /// Request one model round, push its assistant message if non-empty, and return its parts.
+    /// When `tool_specs` is empty, stray tool calls from the provider are dropped.
+    async fn request_round(
+        &self,
+        history: &mut Vec<Message>,
+        tool_specs: Vec<crate::model::ToolSpec>,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<(Vec<Part>, Usage)> {
+        let allow_tools = !tool_specs.is_empty();
+        let req = Request {
+            model: self.model.clone(),
+            system: self.system.clone(),
+            messages: history.clone(),
+            tools: tool_specs,
+            max_tokens: self.max_tokens,
+        };
+        let mut stream = self.provider.stream(req);
+        let mut assistant_parts: Vec<Part> = Vec::new();
+        let mut text_buf = String::new();
+        let mut usage = Usage::default();
+        loop {
+            match stream.next().await {
+                Some(Ok(StreamEvent::Text(t))) => {
+                    text_buf.push_str(&t);
+                    emit(AgentEvent::TextDelta(t));
+                }
+                Some(Ok(StreamEvent::ToolUse { id, name, input })) => {
+                    assistant_parts.push(Part::ToolUse { id, name, input });
+                }
+                Some(Ok(StreamEvent::Done(u))) => {
+                    usage.add(&u);
+                    break;
+                }
+                Some(Err(e)) => {
+                    if text_buf.is_empty() {
+                        return Err(e);
+                    }
+                    eprintln!("stream interrupted after partial reply: {e}");
+                    break;
+                }
+                None => break,
+            }
+        }
+        if !allow_tools {
+            assistant_parts.retain(|p| matches!(p, Part::Text { .. }));
+        }
+        if !text_buf.is_empty() {
+            assistant_parts.insert(0, Part::Text { text: text_buf });
+        }
+        if !assistant_parts.is_empty() {
+            history.push(Message { role: Role::Assistant, parts: assistant_parts.clone() });
+        }
+        Ok((assistant_parts, usage))
     }
 }
 
@@ -165,9 +194,30 @@ pub fn default_system(workdir: &str) -> String {
 mod tests {
     use super::*;
     use crate::model::{Part, Role};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
 
     fn tool_result(id: &str, chars: usize) -> Part {
         Part::ToolResult { id: id.into(), content: "x".repeat(chars), is_error: false }
+    }
+
+    struct MockProvider {
+        calls: Mutex<Vec<Request>>,
+        rounds: Mutex<VecDeque<Vec<StreamEvent>>>,
+    }
+
+    impl MockProvider {
+        fn new(rounds: Vec<Vec<StreamEvent>>) -> Self {
+            MockProvider { calls: Mutex::new(Vec::new()), rounds: Mutex::new(rounds.into()) }
+        }
+    }
+
+    impl Provider for MockProvider {
+        fn stream(&self, req: Request) -> crate::provider::EventStream {
+            self.calls.lock().unwrap().push(req);
+            let events = self.rounds.lock().unwrap().pop_front().unwrap_or_default();
+            Box::pin(futures_util::stream::iter(events.into_iter().map(Ok)))
+        }
     }
 
     #[test]
@@ -190,5 +240,49 @@ mod tests {
         let mut history = vec![Message::user_text("hi")];
         prune_history(&mut history, 1000);
         assert_eq!(history.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn max_steps_runs_final_tools_disabled_summary() {
+        let dir = std::env::temp_dir().join(format!("hx-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let tools = ToolRegistry::new(
+            vec!["read_file".into()],
+            dir.clone(),
+            crate::config::Limits::default(),
+        );
+        let provider = Arc::new(MockProvider::new(vec![
+            vec![
+                StreamEvent::ToolUse { id: "c1".into(), name: "read_file".into(), input: serde_json::json!({"path": "a.txt"}) },
+                StreamEvent::Done(Usage::default()),
+            ],
+            vec![StreamEvent::Text("summary".into()), StreamEvent::Done(Usage::default())],
+        ]));
+        let agent = Agent::new(provider.clone(), "m".into(), "sys".into(), tools, false, 1, 100, 80_000);
+        let mut history = Vec::new();
+        let outcome = agent.turn(&mut history, "read a.txt", &mut |_| {}).await.unwrap();
+        assert_eq!(outcome.steps, 2);
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].tools.len(), 1);
+        assert_eq!(calls[1].tools.len(), 0);
+        drop(calls);
+        assert!(history.iter().any(|m| matches!(&m.parts[0], Part::Text { text } if text.contains("summarize"))));
+        match &history.last().unwrap().parts[0] {
+            Part::Text { text } => assert_eq!(text, "summary"),
+            other => panic!("unexpected last part: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn empty_provider_response_is_an_error() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::new(vec![vec![StreamEvent::Done(Usage::default())]]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 3, 100, 80_000);
+        let mut history = Vec::new();
+        let err = agent.turn(&mut history, "hi", &mut |_| {}).await.unwrap_err();
+        assert!(err.to_string().contains("empty response"));
     }
 }

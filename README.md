@@ -16,12 +16,13 @@ Requires Rust stable. Single binary (~9 MB), no runtime dependencies.
 ## Quick start
 
 ```sh
-hx init            # writes ~/.hx/config.toml (chmod 600 it)
-# edit ~/.hx/config.toml: model, base_url, api_key (or export HX_API_KEY)
+hx setup           # interactive: pick provider, paste API key, choose model
 hx doctor          # checks config, key, provider reachability
 hx run "say hi"    # one-shot
 hx chat            # interactive REPL
 ```
+
+`hx setup` (alias `hx connect`) connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx init` still writes the commented default template if you prefer editing manually.
 
 ## Config (`~/.hx/config.toml`)
 
@@ -42,6 +43,7 @@ Any OpenAI-compatible endpoint works: LiteLLM / aswap proxy (`http://127.0.0.1:8
 
 ```
 hx init [--force]                      write default config
+hx setup [--force]                     interactive provider/API-key/model wizard (alias: hx connect)
 hx run [--session S] [--model M] TEXT  one-shot prompt (streams to stdout, tool log to stderr)
 hx chat [--session S] [--model M]      REPL: /new /model [name] /stats /quit
 hx serve [--channel telegram|slack|all] [--model M]
@@ -120,8 +122,9 @@ launchctl load ~/Library/LaunchAgents/com.bill.hx.serve.plist
 ## Layout
 
 ```
-src/main.rs        CLI (clap) — init/run/chat/serve/models/sessions/stats/reset/doctor
-src/config.rs      config.toml load/resolve (defaults, presets, env keys)
+src/main.rs        CLI (clap) — init/setup/run/chat/serve/models/sessions/stats/reset/doctor
+src/config.rs      config.toml load/save/resolve (defaults, presets, env keys)
+src/setup.rs       interactive provider API-key + model picker wizard
 src/model.rs       normalized Message / Part / ToolSpec / Usage
 src/provider/      Provider trait + anthropic.rs (Messages API SSE) + openai.rs (Chat Completions SSE)
 src/agent.rs       agent loop, tool rounds, prune_history, default_system

@@ -116,7 +116,7 @@ pub struct ToolsSection {
     pub workdir: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelegramSection {
     pub enabled: bool,
@@ -125,7 +125,18 @@ pub struct TelegramSection {
     pub allow_users: Vec<i64>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+impl Default for TelegramSection {
+    fn default() -> Self {
+        TelegramSection {
+            enabled: false,
+            bot_token: String::new(),
+            bot_token_env: "HX_TELEGRAM_TOKEN".into(),
+            allow_users: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SlackSection {
     pub enabled: bool,
@@ -135,6 +146,20 @@ pub struct SlackSection {
     pub app_token_env: String,
     pub allow_users: Vec<String>,
     pub require_mention: bool,
+}
+
+impl Default for SlackSection {
+    fn default() -> Self {
+        SlackSection {
+            enabled: false,
+            bot_token: String::new(),
+            app_token: String::new(),
+            bot_token_env: "HX_SLACK_BOT_TOKEN".into(),
+            app_token_env: "HX_SLACK_APP_TOKEN".into(),
+            allow_users: Vec::new(),
+            require_mention: true,
+        }
+    }
 }
 
 impl Default for ModelSection {
@@ -181,7 +206,7 @@ impl Config {
     pub fn load(config_arg: Option<&Path>) -> Result<Self> {
         let path = Self::path(config_arg);
         if !path.exists() {
-            bail!("no config at {} — run `hx init` first", path.display());
+            bail!("no config at {} — run `hx setup` or `hx init` first", path.display());
         }
         let raw = std::fs::read_to_string(&path)?;
         let cfg: Config = toml::from_str(&raw).map_err(|e| anyhow!("invalid config {}: {e}", path.display()))?;
@@ -193,11 +218,15 @@ impl Config {
         if path.exists() && !force {
             bail!("{} already exists (use --force to overwrite)", path.display());
         }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&path, DEFAULT_CONFIG)?;
+        write_private(&path, DEFAULT_CONFIG)?;
         Ok(path)
+    }
+
+    /// Serialize the full config to TOML with private permissions (0600 on Unix).
+    pub fn save(path: &Path, cfg: &Config) -> Result<()> {
+        let mut out = String::from("# hx — written by `hx setup` (keep this file private; contains API key)\n");
+        out.push_str(&toml::to_string_pretty(cfg)?);
+        write_private(path, &out)
     }
 
     /// Resolve the effective model: `name` may be a preset name or a raw model id.
@@ -225,6 +254,9 @@ impl Config {
                 }
                 if let Some(v) = &p.api_key {
                     base.api_key = v.clone();
+                } else if p.api_key_env.is_some() {
+                    // Explicit env key on a preset must not be shadowed by the default key.
+                    base.api_key.clear();
                 }
                 if let Some(v) = &p.api_key_env {
                     base.api_key_env = v.clone();
@@ -294,6 +326,21 @@ impl ResolvedModel {
     }
 }
 
+fn write_private(path: &Path, contents: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    std::fs::write(path, contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 pub fn hx_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".hx")
 }
@@ -317,11 +364,75 @@ mod tests {
     }
 
     #[test]
+    fn default_config_matches_template_defaults() {
+        let c = Config::default();
+        assert_eq!(c.telegram.bot_token_env, "HX_TELEGRAM_TOKEN");
+        assert_eq!(c.slack.app_token_env, "HX_SLACK_APP_TOKEN");
+        assert!(c.slack.require_mention);
+        assert_eq!(c.tools.enabled.len(), 5);
+    }
+
+    #[test]
     fn resolve_preset_and_raw_model() {
         let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         let r = c.resolve(None).unwrap();
         assert_eq!(r.model, "claude-opus-5-5");
         let r = c.resolve(Some("gpt-5")).unwrap();
         assert_eq!(r.model, "gpt-5");
+    }
+
+    #[test]
+    fn preset_env_key_overrides_default_api_key() {
+        let mut c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        c.model.api_key = "default-secret".into();
+        c.preset.push(Preset {
+            name: "other".into(),
+            provider: Some("openai_compat".into()),
+            model: Some("m2".into()),
+            base_url: Some("http://other/v1".into()),
+            api_key: None,
+            api_key_env: Some("HX_TEST_PRESET_KEY".into()),
+        });
+        std::env::set_var("HX_TEST_PRESET_KEY", "preset-secret");
+        let r = c.resolve(Some("other")).unwrap();
+        assert_eq!(r.api_key, "preset-secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_default_sets_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("hx-cfg-{}.toml", uuid::Uuid::new_v4()));
+        let written = Config::write_default(Some(&path), false).unwrap();
+        assert_eq!(written, path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_roundtrips_model_and_presets() {
+        let mut c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        c.model.provider = "anthropic".into();
+        c.model.model = "claude-sonnet-4-5".into();
+        c.model.base_url = "https://api.anthropic.com".into();
+        c.model.api_key = "sk-ant-test".into();
+        c.preset.push(Preset {
+            name: "fast".into(),
+            provider: Some("openai_compat".into()),
+            model: Some("gpt-5-mini".into()),
+            base_url: Some("https://api.openai.com/v1".into()),
+            api_key: None,
+            api_key_env: Some("OPENAI_API_KEY".into()),
+        });
+        let path = std::env::temp_dir().join(format!("hx-save-{}.toml", uuid::Uuid::new_v4()));
+        Config::save(&path, &c).unwrap();
+        let loaded = Config::load(Some(&path)).unwrap();
+        assert_eq!(loaded.model.provider, "anthropic");
+        assert_eq!(loaded.model.model, "claude-sonnet-4-5");
+        assert_eq!(loaded.model.api_key, "sk-ant-test");
+        assert_eq!(loaded.preset.len(), 1);
+        assert_eq!(loaded.preset[0].name, "fast");
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -106,7 +106,11 @@ async fn connect_once(
         if event["type"].as_str().unwrap_or("") != "message" {
             continue;
         }
-        let event_id = event["event_id"].as_str().unwrap_or("").to_string();
+        let event_id = v["payload"]["event_id"]
+            .as_str()
+            .or_else(|| event["event_id"].as_str())
+            .unwrap_or("")
+            .to_string();
         if !event_id.is_empty() {
             if !seen.insert(event_id) {
                 continue;
@@ -124,24 +128,29 @@ async fn connect_once(
             continue;
         }
         let channel = event["channel"].as_str().unwrap_or("");
-        let is_dm = channel.starts_with('D') || channel.starts_with("D");
+        let is_dm = channel.starts_with('D');
         let mut clean = text.clone();
         let needs_mention = !is_dm && require_mention;
         if needs_mention {
             let mention = format!("<@{bot_user_id}>");
-            if !clean.contains(&mention) {
+            let mention_named = format!("<@{bot_user_id}|");
+            if !clean.contains(&mention) && !clean.contains(&mention_named) {
                 continue;
             }
-            clean = clean.replace(&mention, "").trim().to_string();
         }
-        let key = if is_dm {
-            format!("slack:{channel}")
-        } else if let Some(ts) = event["thread_ts"].as_str().filter(|t| !t.is_empty()) {
-            format!("slack:{channel}:{ts}")
-        } else {
-            format!("slack:{channel}")
-        };
-        let thread_ts = event["thread_ts"].as_str().map(str::to_string).or_else(|| event["ts"].as_str().map(str::to_string));
+        if !is_dm {
+            clean = strip_mention(&clean, bot_user_id);
+        }
+        if clean.trim().is_empty() {
+            continue;
+        }
+        let msg_ts = event["ts"].as_str().unwrap_or("");
+        let thread_ts = event["thread_ts"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .or(if msg_ts.is_empty() { None } else { Some(msg_ts) })
+            .map(str::to_string);
+        let key = session_key(channel, is_dm, thread_ts.as_deref());
 
         tracing::info!("slack: message from {user} on {channel} ({bot_name})");
         let kit = kit.clone();
@@ -159,6 +168,46 @@ async fn connect_once(
         });
     }
     Ok(())
+}
+
+/// Channel threads use a session per thread root; top-level channel messages start
+/// a new thread session keyed by their own `ts` so the reply and follow-ups share it.
+fn session_key(channel: &str, is_dm: bool, thread_ts: Option<&str>) -> String {
+    if is_dm || thread_ts.is_none() {
+        format!("slack:{channel}")
+    } else {
+        format!("slack:{channel}:{}", thread_ts.unwrap())
+    }
+}
+
+/// Remove `<@BOT>` / `<@BOT|name>` mentions of this bot from message text.
+fn strip_mention(text: &str, bot_user_id: &str) -> String {
+    if bot_user_id.is_empty() {
+        return text.trim().to_string();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("<@") {
+        let candidate = &rest[i + 2..];
+        if let Some(after) = candidate.strip_prefix(bot_user_id) {
+            if let Some(after) = after.strip_prefix('>') {
+                out.push_str(&rest[..i]);
+                rest = after;
+                continue;
+            }
+            if let Some(after) = after.strip_prefix('|') {
+                if let Some(end) = after.find('>') {
+                    out.push_str(&rest[..i]);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push_str(&rest[..i + 2]);
+        rest = &rest[i + 2..];
+    }
+    out.push_str(rest);
+    out.trim().to_string()
 }
 
 async fn send_slack_message(client: &reqwest::Client, bot_token: &str, channel: &str, text: &str, thread_ts: Option<&str>) -> Result<()> {
@@ -181,4 +230,23 @@ async fn send_slack_message(client: &reqwest::Client, bot_token: &str, channel: 
         return Err(anyhow!("chat.postMessage failed: {}", v["error"].as_str().unwrap_or("unknown")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_level_message_and_thread_reply_share_session_key() {
+        assert_eq!(session_key("C1", false, Some("100.1")), "slack:C1:100.1");
+        assert_eq!(session_key("C1", false, Some("100.1")), "slack:C1:100.1");
+        assert_eq!(session_key("D1", true, Some("100.1")), "slack:D1");
+    }
+
+    #[test]
+    fn strip_mention_removes_bot_mention_variants() {
+        assert_eq!(strip_mention("<@U1> hello", "U1"), "hello");
+        assert_eq!(strip_mention("<@U1|hx> hi <@U2>", "U1"), "hi <@U2>");
+        assert_eq!(strip_mention("no mention", "U1"), "no mention");
+    }
 }

@@ -68,8 +68,11 @@ pub fn truncate(s: &str, limit: usize) -> String {
     if s.len() <= limit {
         return s.to_string();
     }
+    if limit == 0 {
+        return String::new();
+    }
     // keep head/tail, cutting only on char boundaries
-    let head = (limit * 2 / 3).max(1);
+    let head = (limit * 2 / 3).max(1).min(limit);
     let tail = limit - head;
     let head_cut = char_boundary(s, head.min(s.len()));
     let tail_cut = char_boundary(s, s.len() - tail.min(s.len()));

@@ -79,6 +79,7 @@ impl ChannelKit {
 }
 
 pub fn chunk_text(s: &str, size: usize) -> Vec<String> {
+    let size = size.max(1);
     if s.len() <= size {
         return vec![s.to_string()];
     }
