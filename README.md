@@ -16,9 +16,9 @@ brew upgrade jauharibill/tap/hx   # later, to update
 Debian or Ubuntu (apt repository, Linux x86_64):
 
 ```sh
-curl -fsSL https://jauharibill.github.io/hx/deb/hx.asc \
+curl -fsSL https://raw.githubusercontent.com/jauharibill/hx/gh-pages/deb/hx.asc \
   | sudo tee /usr/share/keyrings/hx.gpg >/dev/null
-echo "deb [signed-by=/usr/share/keyrings/hx.gpg] https://jauharibill.github.io/hx/deb stable main" \
+echo "deb [signed-by=/usr/share/keyrings/hx.gpg] https://raw.githubusercontent.com/jauharibill/hx/gh-pages/deb stable main" \
   | sudo tee /etc/apt/sources.list.d/hx.list
 sudo apt update && sudo apt install hx
 sudo apt install --only-upgrade hx   # later, to update
