@@ -3,8 +3,8 @@
 <title>hx apt repository</title>
 <h1>hx apt repository</h1>
 <p>Debian/Ubuntu packages for <a href="https://github.com/jauharibill/hx">hx</a> (Linux x86_64).</p>
-<pre><code>curl -fsSL https://raw.githubusercontent.com/jauharibill/hx/gh-pages/deb/hx.asc \
+<pre><code>curl -fsSL https://bill.web.id/hx/deb/hx.asc \
   | sudo tee /usr/share/keyrings/hx.gpg &gt;/dev/null
-echo "deb [signed-by=/usr/share/keyrings/hx.gpg] https://raw.githubusercontent.com/jauharibill/hx/gh-pages/deb stable main" \
+echo "deb [signed-by=/usr/share/keyrings/hx.gpg] https://bill.web.id/hx/deb stable main" \
   | sudo tee /etc/apt/sources.list.d/hx.list
 sudo apt update &amp;&amp; sudo apt install hx</code></pre>
