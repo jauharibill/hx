@@ -26,7 +26,10 @@ sudo apt install --only-upgrade hx   # later, to update
 
 Release binaries and `.deb` packages are on the
 [releases page](https://github.com/jauharibill/hx/releases/latest), with
-SHA-256 checksums in `checksums.txt`.
+SHA-256 checksums in `checksums.txt`. Every release also ships the signed apt
+tree as release assets (`hx.asc`, `InRelease`, `Release`, `Release.gpg`,
+`Packages`, `Packages.gz`, and the `.deb`), so a mirror or air-gapped setup can
+point `apt` at the release download instead of the hosted repo.
 
 Build from source:
 
