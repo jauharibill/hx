@@ -195,6 +195,24 @@ pub fn wrap_line(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// Vertical budget of one frame: `(log box height, approval lines to show)`.
+///
+/// The header, the log box, the approval box and the status + input lines all
+/// have to fit; the approval question is clipped before it can push the input
+/// line off a short terminal, and the log box drops to zero rows only when
+/// there is no room left for its borders.
+fn frame_layout(cols: usize, rows: usize, approval: Option<&str>) -> (usize, Vec<String>) {
+    let inner_w = cols.saturating_sub(4).max(8);
+    let mut lines = approval.map(|a| wrap_line(a, inner_w)).unwrap_or_default();
+    // Keep four rows for the log box when the terminal allows it.
+    let room = rows.saturating_sub(3 + 4).max(1);
+    lines.truncate(room);
+    let approval_h = if approval.is_some() { lines.len() + 2 } else { 0 };
+    let box_h = rows.saturating_sub(3 + approval_h);
+    let box_h = if box_h < 2 { 0 } else { box_h };
+    (box_h, lines)
+}
+
 /// Display width in terminal cells (ANSI escapes count as zero).
 pub fn display_width(s: &str) -> usize {
     let mut w = 0usize;
@@ -369,12 +387,7 @@ impl Live {
         let rows = rows.max(10) as usize;
         let mut out = std::io::stdout();
 
-        let approval_rows = approval
-            .map(|a| wrap_line(a, cols.saturating_sub(4)).len())
-            .unwrap_or(0);
-        let approval_h = if approval.is_some() { approval_rows + 2 + 1 } else { 0 };
-        // header(1) + box + approval + status(1) + input(1)
-        let box_h = rows.saturating_sub(3 + approval_h).max(4);
+        let (box_h, approval_lines) = frame_layout(cols, rows, approval);
         let inner_w = cols.saturating_sub(2);
         let inner_h = box_h.saturating_sub(2);
 
@@ -401,40 +414,41 @@ impl Live {
             let dashes = inner.saturating_sub(display_width(&label) + 1);
             format!("╭─{}{}╮", label, "─".repeat(dashes))
         };
-        queue!(out, MoveTo(0, 1), Print(self.dim(&border(&box_title))))?;
-        for r in 0..inner_h {
-            let y = 2 + r as u16;
-            queue!(out, MoveTo(0, y), Print(self.dim("│")))?;
-            let (text, style) = match snap.rows.get(r) {
-                Some(row) => (row.text.as_str(), row.style.as_deref()),
-                None => ("", None),
-            };
-            let clipped = truncate_display(text, inner_w);
-            let painted = match style {
-                Some(code) if self.color && !clipped.is_empty() => self.sgr(code, &clipped),
-                _ => clipped.clone(),
-            };
-            let w = display_width(&clipped);
-            queue!(
-                out,
-                Print(painted),
-                Print(" ".repeat(inner_w.saturating_sub(w))),
-                Print(self.dim("│"))
-            )?;
+        if box_h >= 2 {
+            queue!(out, MoveTo(0, 1), Print(self.dim(&border(&box_title))))?;
+            for r in 0..inner_h {
+                let y = 2 + r as u16;
+                queue!(out, MoveTo(0, y), Print(self.dim("│")))?;
+                let (text, style) = match snap.rows.get(r) {
+                    Some(row) => (row.text.as_str(), row.style.as_deref()),
+                    None => ("", None),
+                };
+                let clipped = truncate_display(text, inner_w);
+                let painted = match style {
+                    Some(code) if self.color && !clipped.is_empty() => self.sgr(code, &clipped),
+                    _ => clipped.clone(),
+                };
+                let w = display_width(&clipped);
+                queue!(
+                    out,
+                    Print(painted),
+                    Print(" ".repeat(inner_w.saturating_sub(w))),
+                    Print(self.dim("│"))
+                )?;
+            }
+            let bottom_y = box_h as u16;
+            queue!(out, MoveTo(0, bottom_y), Print(self.dim(&format!("╰{}╯", "─".repeat(cols.saturating_sub(2))))))?;
         }
-        let bottom_y = 1 + box_h as u16 - 1;
-        queue!(out, MoveTo(0, bottom_y), Print(self.dim(&format!("╰{}╯", "─".repeat(cols.saturating_sub(2))))))?;
 
-        // ---- approval box
-        let mut y = bottom_y + 1;
-        if let Some(q) = approval {
+        // ---- approval box, above the status/input lines
+        let mut y = box_h as u16 + 1;
+        if approval.is_some() {
             queue!(out, MoveTo(0, y), Print(self.dim(&border(" approval required "))))?;
-            for (i, line) in wrap_line(q, cols.saturating_sub(4)).iter().enumerate() {
+            for (i, line) in approval_lines.iter().enumerate() {
                 queue!(out, MoveTo(2, y + 1 + i as u16), Print(truncate_display(line, cols.saturating_sub(4))))?;
             }
-            let box_bottom = y + approval_rows as u16 + 1;
-            queue!(out, MoveTo(0, box_bottom), Print(self.dim(&format!("╰{}╯", "─".repeat(cols.saturating_sub(2))))))?;
-            y = box_bottom + 1;
+            queue!(out, MoveTo(0, y + approval_lines.len() as u16 + 1), Print(self.dim(&format!("╰{}╯", "─".repeat(cols.saturating_sub(2))))))?;
+            y += approval_lines.len() as u16 + 2;
         }
 
         // ---- status line (spinner + scroll hint)
@@ -582,15 +596,10 @@ impl Live {
                     if req.credential {
                         q.push_str("\nWARNING: this looks like credentials/secrets — approve only if you explicitly asked for it.");
                     }
-                    self.draw("Allow? [y/N] ›", Some(&q))?;
-                    // Read the answer without resetting the frame.
-                    let approved = self.read_approval().await?;
+                    let approved = self.read_approval(&q).await?;
                     let _ = rtx.send(approved);
                 }
-                _ = tokio::time::sleep(TICK) => {
-                    self.spinner += 1;
-                    self.draw("Allow? [y/N] ›", None)?;
-                }
+                _ = tokio::time::sleep(TICK) => {}
             }
             if let Some(out) = result.take() {
                 self.transcript.set_busy(false);
@@ -603,33 +612,42 @@ impl Live {
         }
     }
 
-    /// Minimal y/N line reader used while a turn is in flight.
-    async fn read_approval(&mut self) -> Result<bool> {
+    /// Minimal y/N line reader used while a turn is in flight. Keeps the
+    /// approval question on screen and echoes what the user types next to the
+    /// prompt; Enter with an empty buffer is the safe denial default.
+    async fn read_approval(&mut self, question: &str) -> Result<bool> {
         let mut buf = String::new();
+        self.draw(&approval_prompt(&buf), Some(question))?;
         loop {
             tokio::select! {
                 ev = self.events.next() => {
                     let Some(ev) = ev else { return Ok(false) };
-                    if let Event::Key(KeyEvent { code, kind, .. }) = ev? {
-                        if kind == KeyEventKind::Release {
-                            continue;
-                        }
-                        match code {
-                            KeyCode::Enter => {
-                                let yes = matches!(buf.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "ya");
-                                return Ok(yes);
-                            }
-                            KeyCode::Esc => return Ok(false),
-                            KeyCode::Char('c') if false => return Ok(false),
-                            KeyCode::Backspace => { buf.pop(); }
-                            KeyCode::Char(ch) => buf.push(ch),
-                            _ => {}
-                        }
-                        self.draw("Allow? [y/N] ›", None)?;
+                    let Event::Key(KeyEvent { code, modifiers, kind, .. }) = ev? else {
+                        continue;
+                    };
+                    if kind == KeyEventKind::Release {
+                        continue;
                     }
+                    match (code, modifiers) {
+                        (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(false),
+                        (KeyCode::Enter, _) => {
+                            let yes = matches!(buf.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "ya");
+                            self.draw("›", None)?;
+                            return Ok(yes);
+                        }
+                        (KeyCode::Esc, _) => {
+                            self.draw("›", None)?;
+                            return Ok(false);
+                        }
+                        (KeyCode::Backspace, _) => { buf.pop(); }
+                        (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => buf.push(ch),
+                        _ => {}
+                    }
+                    self.draw(&approval_prompt(&buf), Some(question))?;
                 }
                 _ = tokio::time::sleep(TICK) => {
                     self.spinner += 1;
+                    self.draw(&approval_prompt(&buf), Some(question))?;
                 }
             }
         }
@@ -645,6 +663,11 @@ pub enum PromptResult {
     Line(String),
     Interrupted,
     Eof,
+}
+
+/// Prompt line for an approval answer, echoing what has been typed so far.
+fn approval_prompt(buf: &str) -> String {
+    format!("Allow? [y/N] › {buf}")
 }
 
 /// Slice of the input buffer that keeps the cursor on screen.
@@ -767,5 +790,31 @@ mod tests {
         assert!(display_width(&text) <= 5);
         assert_eq!(col, display_width(&text), "cursor at end of visible tail");
         assert!(text.ends_with('9'));
+    }
+
+    #[test]
+    fn frame_layout_keeps_input_on_last_row() {
+        // header(1) + log box(box_h) + approval(lines+2) + status(1) + input(1)
+        for rows in 10..40usize {
+            for question in [None, Some("one"), Some("tool: bash\nreason: rm -rf")] {
+                let (box_h, lines) = frame_layout(80, rows, question);
+                let approval_h = if question.is_some() { lines.len() + 2 } else { 0 };
+                assert!(
+                    box_h + approval_h + 3 <= rows,
+                    "rows={rows} box={box_h} approval={approval_h}"
+                );
+                if question.is_some() {
+                    assert!(box_h >= 2, "log box keeps its borders when rows={rows}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frame_layout_truncates_long_questions_before_input() {
+        let long = (0..40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let (box_h, lines) = frame_layout(40, 12, Some(&long));
+        assert!(lines.len() <= 5, "question clipped to fit a 12-row terminal");
+        assert!(box_h + lines.len() + 2 + 3 <= 12);
     }
 }
