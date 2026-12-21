@@ -78,7 +78,7 @@ impl Engine {
         input: &str,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnOutcome> {
-        self.turn_with_approver(session_key, model_name, input, emit, None).await
+        self.turn_with_approver(session_key, model_name, input, Vec::new(), emit, None).await
     }
 
     /// One turn with an interactive approval callback (used by `hx run`).
@@ -90,7 +90,20 @@ impl Engine {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Approver,
     ) -> Result<TurnOutcome> {
-        self.turn_with_approver(session_key, model_name, input, emit, Some(approver)).await
+        self.turn_with_approver(session_key, model_name, input, Vec::new(), emit, Some(approver)).await
+    }
+
+    /// One turn with an approval callback and image attachments (used by `hx run --image`).
+    pub async fn turn_approved_images(
+        &self,
+        session_key: &str,
+        model_name: Option<&str>,
+        input: &str,
+        images: Vec<crate::model::Part>,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+        approver: Approver,
+    ) -> Result<TurnOutcome> {
+        self.turn_with_approver(session_key, model_name, input, images, emit, Some(approver)).await
     }
 
     async fn turn_with_approver(
@@ -98,11 +111,12 @@ impl Engine {
         session_key: &str,
         model_name: Option<&str>,
         input: &str,
+        images: Vec<crate::model::Part>,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Option<Approver>,
     ) -> Result<TurnOutcome> {
         let resolved = self.cfg.resolve(model_name)?;
-        self.turn_resolved_inner(session_key, &resolved, input, emit, approver).await
+        self.turn_resolved_inner(session_key, &resolved, input, images, emit, approver).await
     }
 
     /// Run one turn with an already-resolved model and no approver (asks are denied).
@@ -114,10 +128,11 @@ impl Engine {
         input: &str,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnOutcome> {
-        self.turn_resolved_inner(session_key, resolved, input, emit, None).await
+        self.turn_resolved_inner(session_key, resolved, input, Vec::new(), emit, None).await
     }
 
     /// Run one resolved-model turn with an approval callback.
+    #[allow(dead_code)]
     pub async fn turn_resolved_approved(
         &self,
         session_key: &str,
@@ -126,7 +141,20 @@ impl Engine {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Approver,
     ) -> Result<TurnOutcome> {
-        self.turn_resolved_inner(session_key, resolved, input, emit, Some(approver)).await
+        self.turn_resolved_inner(session_key, resolved, input, Vec::new(), emit, Some(approver)).await
+    }
+
+    /// Run one resolved-model turn with an approval callback and image attachments.
+    pub async fn turn_resolved_approved_images(
+        &self,
+        session_key: &str,
+        resolved: &ResolvedModel,
+        input: &str,
+        images: Vec<crate::model::Part>,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+        approver: Approver,
+    ) -> Result<TurnOutcome> {
+        self.turn_resolved_inner(session_key, resolved, input, images, emit, Some(approver)).await
     }
 
     async fn turn_resolved_inner(
@@ -134,6 +162,7 @@ impl Engine {
         session_key: &str,
         resolved: &ResolvedModel,
         input: &str,
+        images: Vec<crate::model::Part>,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Option<Approver>,
     ) -> Result<TurnOutcome> {
@@ -167,7 +196,8 @@ impl Engine {
             self.cfg.limits.max_tokens,
             self.cfg.limits.context_budget,
         )
-        .with_mode(mode);
+        .with_mode(mode)
+        .with_image_history_keep(self.cfg.limits.image_history_keep);
 
         let mut history;
         let mut saved_len;
@@ -177,7 +207,9 @@ impl Engine {
             saved_len = history.len();
         }
 
-        let outcome = agent.turn_with(&mut history, input, emit, approver.as_ref()).await;
+        let outcome = agent
+            .turn_with_images(&mut history, input, images, emit, approver.as_ref())
+            .await;
 
         {
             let mut store = self.store.lock().await;

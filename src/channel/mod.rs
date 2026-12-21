@@ -70,6 +70,9 @@ impl ChannelKit {
                     u.output,
                     cache_pct
                 ));
+                if o.step_limit_hit {
+                    r.push_str("\n\n[hx] step limit reached — the job may be unfinished. Reply \"lanjut\" to continue.");
+                }
                 r
             }
             Err(e) => format!("hx error: {e:#}"),

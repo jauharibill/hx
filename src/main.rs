@@ -3,6 +3,7 @@ mod channel;
 mod config;
 mod engine;
 mod guard;
+mod image;
 mod mcp;
 mod model;
 mod provider;
@@ -69,6 +70,9 @@ enum Cmd {
         session: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Attach an image file (png/jpeg/gif/webp); repeatable
+        #[arg(long = "image", value_name = "PATH")]
+        images: Vec<PathBuf>,
     },
     /// Interactive REPL (slash commands, /menu, /model picker)
     Chat {
@@ -144,7 +148,9 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Stats { session } => cmd_stats(session.as_deref()),
         Cmd::Reset { session } => cmd_reset(&session),
         Cmd::Doctor => cmd_doctor(cfg_arg).await,
-        Cmd::Run { prompt, session, model } => cmd_run(cfg_arg, prompt.join(" "), session, model, mode).await,
+        Cmd::Run { prompt, session, model, images } => {
+            cmd_run(cfg_arg, prompt.join(" "), session, model, images, mode).await
+        }
         Cmd::Chat { session, model } => cmd_chat(cfg_arg, session, model, mode).await,
         Cmd::Update { check, force } => update::run(check, force).await,
         Cmd::Serve { channel, model } => cmd_serve(cfg_arg, &channel, model, mode).await,
@@ -329,13 +335,31 @@ async fn cmd_run(
     prompt: String,
     session: Option<String>,
     model: Option<String>,
+    image_paths: Vec<PathBuf>,
     mode: Option<PermissionMode>,
 ) -> Result<()> {
-    if prompt.trim().is_empty() {
+    if prompt.trim().is_empty() && image_paths.is_empty() {
         bail!("prompt is empty");
     }
-    let allow_shell = Config::load(cfg_arg)?.tools.allow_shell;
+    let cfg = Config::load(cfg_arg)?;
+    let allow_shell = cfg.tools.allow_shell;
+    let workdir = if cfg.tools.workdir.is_empty() {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    } else {
+        PathBuf::from(&cfg.tools.workdir)
+    };
+    let max_bytes = cfg.limits.image_max_bytes;
+    let mut images = Vec::new();
+    for raw in &image_paths {
+        let path = guard::resolve_path(&workdir, &raw.to_string_lossy());
+        images.push(crate::image::load(&path, max_bytes)?);
+    }
     let engine = load_engine(cfg_arg, allow_shell, mode)?;
+    let prompt = if prompt.trim().is_empty() {
+        "Describe the attached image and act on what it shows.".to_string()
+    } else {
+        prompt
+    };
     let lines = Arc::new(tokio::sync::Mutex::new(tokio::io::BufReader::new(tokio::io::stdin()).lines()));
     let approver = guard::interactive_approver(lines, false);
     let key = match &session {
@@ -343,18 +367,24 @@ async fn cmd_run(
         None => format!("run:{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
     };
     let mut out = std::io::stdout();
-    let outcome = engine
-        .turn_approved(&key, model.as_deref(), &prompt, &mut |ev| match ev {
-            AgentEvent::TextDelta(t) => {
-                let _ = out.write_all(t.as_bytes());
-                let _ = out.flush();
-            }
-            AgentEvent::ToolStart { name } => eprintln!("\n[hx → {name}]"),
-            AgentEvent::ToolEnd { name, ok, preview } => {
-                eprintln!("[hx {} {name}] {preview}", if ok { "✓" } else { "✗" })
-            }
-        }, approver)
-        .await;
+    let mut on_event = |ev: AgentEvent| match ev {
+        AgentEvent::TextDelta(t) => {
+            let _ = out.write_all(t.as_bytes());
+            let _ = out.flush();
+        }
+        AgentEvent::ToolStart { name } => eprintln!("\n[hx → {name}]"),
+        AgentEvent::ToolEnd { name, ok, preview } => {
+            eprintln!("[hx {} {name}] {preview}", if ok { "✓" } else { "✗" })
+        }
+        AgentEvent::Warning(w) => eprintln!("\n[hx] {w}"),
+    };
+    let outcome = if images.is_empty() {
+        engine.turn_approved(&key, model.as_deref(), &prompt, &mut on_event, approver).await
+    } else {
+        engine
+            .turn_approved_images(&key, model.as_deref(), &prompt, images, &mut on_event, approver)
+            .await
+    };
     match outcome {
         Ok(o) => {
             println!();
@@ -362,6 +392,18 @@ async fn cmd_run(
                 "[hx] {:.1}s · {} steps · in {} (cache {}) / out {} tokens",
                 o.elapsed.as_secs_f32(), o.steps, o.usage.input, o.usage.cache_read, o.usage.output
             );
+            if o.truncated {
+                eprintln!("[hx] a reply was cut off at max_tokens — raise [limits] max_tokens if this repeats");
+            }
+            if o.step_limit_hit {
+                match &session {
+                    Some(s) => eprintln!(
+                        "[hx] step limit hit — the job may be unfinished. Continue with: \
+                         hx run --session {s} \"lanjut\""
+                    ),
+                    None => eprintln!("[hx] step limit hit — the job may be unfinished."),
+                }
+            }
             Ok(())
         }
         Err(e) => Err(e),

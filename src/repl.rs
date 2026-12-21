@@ -2,6 +2,7 @@ use crate::agent::AgentEvent;
 use crate::config::ResolvedModel;
 use crate::engine::Engine;
 use crate::guard::{self, PermissionMode};
+use crate::model::Part;
 use crate::{setup, update};
 use anyhow::Result;
 use std::io::{IsTerminal, Write};
@@ -27,6 +28,8 @@ pub async fn run(engine: Engine, session: Option<String>, model: Option<String>)
         key,
         current,
         color,
+        pending_images: Vec::new(),
+        pending_names: Vec::new(),
     };
     repl.banner();
     repl.main_loop().await
@@ -38,6 +41,10 @@ struct Repl {
     key: String,
     current: ResolvedModel,
     color: bool,
+    /// Images attached with `/image`, sent with the next message.
+    pending_images: Vec<Part>,
+    /// Human-readable source paths of `pending_images`.
+    pending_names: Vec<String>,
 }
 
 impl Repl {
@@ -65,6 +72,14 @@ impl Repl {
                 continue;
             }
             if let Some(rest) = input.strip_prefix('/') {
+                // A pasted absolute image path starts with `/` too — attach it instead.
+                if matches!(
+                    crate::image::single_path_hint(&input, &self.engine.workdir),
+                    crate::image::PathHint::Single(_)
+                ) {
+                    self.do_turn(&input).await;
+                    continue;
+                }
                 let trimmed = rest.trim_start();
                 let (cmd, arg) = trimmed
                     .split_once(|c: char| c.is_whitespace())
@@ -112,6 +127,7 @@ impl Repl {
             "models" => self.print_models(),
             "mode" => self.handle_mode(arg),
             "skills" => self.print_skills(),
+            "image" | "images" | "img" => self.attach_image(arg),
             "mcp" => self.print_mcp().await?,
             "new" | "clear" | "reset" => self.reset_session().await?,
             "stats" => self.show_stats().await?,
@@ -127,6 +143,41 @@ impl Repl {
         Ok(true)
     }
 
+    fn attach_image(&mut self, arg: &str) {
+        let raw = arg.trim().trim_matches(|c| c == '"' || c == '\'');
+        if raw.is_empty() {
+            self.print_images();
+            return;
+        }
+        if matches!(raw, "clear" | "reset" | "none") {
+            self.pending_images.clear();
+            self.pending_names.clear();
+            println!("images cleared");
+            return;
+        }
+        let path = guard::resolve_path(&self.engine.workdir, raw);
+        match crate::image::load(&path, self.engine.cfg.limits.image_max_bytes) {
+            Ok(part) => {
+                self.pending_images.push(part);
+                self.pending_names.push(path.display().to_string());
+                println!("attached image: {} ({} attached, sent with your next message)", path.display(), self.pending_images.len());
+            }
+            Err(e) => println!("image error: {e}"),
+        }
+    }
+
+    fn print_images(&self) {
+        println!();
+        if self.pending_images.is_empty() {
+            println!("no images attached (use /image <path>)");
+            return;
+        }
+        println!("attached images ({}):", self.pending_images.len());
+        for name in &self.pending_names {
+            println!("  {name}");
+        }
+    }
+
     fn print_help(&self) {
         println!();
         println!("{}", self.paint("1", "Commands"));
@@ -136,6 +187,8 @@ impl Repl {
         println!("  /models         list current model and configured presets");
         println!("  /mode [name]    show or switch guardrail mode (plan | permission | full-access)");
         println!("  /skills         list discovered skills");
+        println!("  /image <path>   attach an image (png/jpeg/gif/webp) to the next message");
+        println!("  /image          list attached images · /image clear removes them");
         println!("  /mcp            list connected MCP servers and tools");
         println!("  /stats          session token usage");
         println!("  /new            clear session history");
@@ -446,9 +499,31 @@ impl Repl {
         let mut out = std::io::stdout();
         let current = self.current.clone();
         let approver = guard::interactive_approver(self.lines.clone(), self.color);
+        // Pending `/image` attachments plus an auto-attached path pasted as text.
+        let mut images = std::mem::take(&mut self.pending_images);
+        let names = std::mem::take(&mut self.pending_names);
+        let mut prompt = input.to_string();
+        if images.is_empty() {
+            if let crate::image::PathHint::Single(path) =
+                crate::image::single_path_hint(input, &self.engine.workdir)
+            {
+                match crate::image::load(&path, self.engine.cfg.limits.image_max_bytes) {
+                    Ok(part) => {
+                        images.push(part);
+                        prompt = format!(
+                            "The attached image is `{}`. Describe it and act on what it shows.",
+                            path.display()
+                        );
+                    }
+                    Err(e) => eprintln!("image error: {e}"),
+                }
+            }
+        } else if !names.is_empty() {
+            eprintln!("[hx image] {}", names.join(", "));
+        }
         let outcome = self
             .engine
-            .turn_resolved_approved(&self.key, &current, input, &mut |ev| match ev {
+            .turn_resolved_approved_images(&self.key, &current, &prompt, images, &mut |ev| match ev {
                 AgentEvent::TextDelta(t) => {
                     let _ = out.write_all(t.as_bytes());
                     let _ = out.flush();
@@ -457,6 +532,7 @@ impl Repl {
                 AgentEvent::ToolEnd { name, ok, preview } => {
                     eprintln!("[hx {} {name}] {preview}", if ok { "✓" } else { "✗" })
                 }
+                AgentEvent::Warning(w) => eprintln!("\n[hx] {w}"),
             }, approver)
             .await;
         match outcome {
@@ -473,6 +549,21 @@ impl Repl {
                     cache_pct
                 );
                 eprintln!("\n{}", self.paint("2", &footer));
+                if o.truncated {
+                    eprintln!(
+                        "{}",
+                        self.paint("33", "[hx] a reply was cut off at max_tokens — raise [limits] max_tokens if this repeats")
+                    );
+                }
+                if o.step_limit_hit {
+                    eprintln!(
+                        "{}",
+                        self.paint(
+                            "33",
+                            "[hx] step limit hit — the job may be unfinished. Type \"lanjut\" to continue."
+                        )
+                    );
+                }
             }
             Err(e) => eprintln!("\nhx error: {e:#}"),
         }

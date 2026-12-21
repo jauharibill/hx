@@ -55,6 +55,7 @@ impl Provider for Anthropic {
             }
             let mut lines = Box::pin(sse_lines(resp));
             let mut usage = Usage::default();
+            let mut truncated = false;
             // index -> (id, name, json args)
             let mut tool_acc: HashMap<usize, (String, String, String)> = HashMap::new();
             while let Some(line) = lines.next().await {
@@ -131,6 +132,9 @@ impl Provider for Anthropic {
                         }
                     }
                     "message_delta" => {
+                        if super::anthropic_stop_truncated(&v["delta"]) {
+                            truncated = true;
+                        }
                         if let Some(o) = v["usage"]["output_tokens"].as_u64() {
                             usage.output = o;
                         }
@@ -142,6 +146,9 @@ impl Provider for Anthropic {
                     }
                     _ => {}
                 }
+            }
+            if truncated {
+                yield Ok(StreamEvent::Truncated);
             }
             yield Ok(StreamEvent::Done(usage));
         })
@@ -215,6 +222,16 @@ fn convert_messages(msgs: &[Message]) -> Vec<Value> {
                         "is_error": is_error
                     }));
                 }
+                Part::Image { media_type, data } => {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": data
+                        }
+                    }));
+                }
             }
         }
         if blocks.is_empty() {
@@ -241,6 +258,22 @@ fn convert_messages(msgs: &[Message]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convert_maps_image_parts_to_base64_blocks() {
+        use crate::model::Message as Msg;
+        let msgs = vec![Msg::user_with_images(
+            "read this log",
+            vec![Part::Image { media_type: "image/jpeg".into(), data: "aGVsbG8=".into() }],
+        )];
+        let out = convert_messages(&msgs);
+        let content = out[0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["type"], "base64");
+        assert_eq!(content[1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(content[1]["source"]["data"], "aGVsbG8=");
+    }
 
     #[test]
     fn convert_merges_same_role_and_adds_tool_blocks() {

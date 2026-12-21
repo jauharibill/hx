@@ -53,6 +53,7 @@ impl Provider for OpenAiCompat {
             }
             let mut lines = Box::pin(sse_lines(resp));
             let mut usage = Usage::default();
+            let mut truncated = false;
             // index -> (id, name, args)
             let mut tool_acc: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
             while let Some(line) = lines.next().await {
@@ -78,6 +79,9 @@ impl Provider for OpenAiCompat {
                     }
                 }
                 if let Some(choice) = v["choices"].get(0) {
+                    if super::openai_finish_truncated(choice) {
+                        truncated = true;
+                    }
                     let delta = &choice["delta"];
                     if let Some(c) = delta["content"].as_str() {
                         if !c.is_empty() {
@@ -117,9 +121,32 @@ impl Provider for OpenAiCompat {
                 let id = if id.is_empty() { format!("call_{idx}") } else { id };
                 yield Ok(StreamEvent::ToolUse { id, name, input });
             }
+            if truncated {
+                yield Ok(StreamEvent::Truncated);
+            }
             yield Ok(StreamEvent::Done(usage));
         })
     }
+}
+
+fn flush_user_message(messages: &mut Vec<Value>, texts: &mut Vec<String>, images: &mut Vec<Value>) {
+    if texts.is_empty() && images.is_empty() {
+        return;
+    }
+    let joined = texts.join("\n\n");
+    let msg = if images.is_empty() {
+        json!({"role": "user", "content": joined})
+    } else {
+        let mut blocks: Vec<Value> = Vec::new();
+        if !joined.is_empty() {
+            blocks.push(json!({"type": "text", "text": joined}));
+        }
+        blocks.append(images);
+        json!({"role": "user", "content": blocks})
+    };
+    messages.push(msg);
+    texts.clear();
+    images.clear();
 }
 
 fn build_body(req: &Request, stream_usage: bool) -> Value {
@@ -127,7 +154,10 @@ fn build_body(req: &Request, stream_usage: bool) -> Value {
     for m in &req.messages {
         match m.role {
             Role::User => {
+                // Text-only user messages keep the plain string content; any
+                // image part switches the message to multimodal content blocks.
                 let mut texts: Vec<String> = Vec::new();
+                let mut images: Vec<Value> = Vec::new();
                 for p in &m.parts {
                     match p {
                         Part::Text { text } => {
@@ -135,19 +165,20 @@ fn build_body(req: &Request, stream_usage: bool) -> Value {
                                 texts.push(text.clone());
                             }
                         }
+                        Part::Image { media_type, data } => {
+                            images.push(json!({
+                                "type": "image_url",
+                                "image_url": {"url": crate::image::data_url(media_type, data)}
+                            }));
+                        }
                         Part::ToolResult { id, content, .. } => {
-                            if !texts.is_empty() {
-                                messages.push(json!({"role": "user", "content": texts.join("\n\n")}));
-                                texts.clear();
-                            }
+                            flush_user_message(&mut messages, &mut texts, &mut images);
                             messages.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
                         }
                         _ => {}
                     }
                 }
-                if !texts.is_empty() {
-                    messages.push(json!({"role": "user", "content": texts.join("\n\n")}));
-                }
+                flush_user_message(&mut messages, &mut texts, &mut images);
             }
             Role::Assistant => {
                 let mut text = String::new();
@@ -203,6 +234,41 @@ mod tests {
 
     fn spec() -> Vec<crate::model::ToolSpec> {
         vec![crate::model::ToolSpec { name: "bash".into(), description: "run".into(), schema: json!({"type": "object"}) }]
+    }
+
+    #[test]
+    fn build_body_sends_image_parts_as_image_url_blocks() {
+        let req = Request {
+            model: "m".into(),
+            system: "sys".into(),
+            messages: vec![Message::user_with_images(
+                "what is this?",
+                vec![Part::Image { media_type: "image/png".into(), data: "aGVsbG8=".into() }],
+            )],
+            tools: Vec::new(),
+            max_tokens: 100,
+        };
+        let v = build_body(&req, false);
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        let content = msgs[1]["content"].as_array().expect("multimodal content array");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "what is this?");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,aGVsbG8=");
+    }
+
+    #[test]
+    fn build_body_keeps_text_only_user_content_as_string() {
+        let req = Request {
+            model: "m".into(),
+            system: "sys".into(),
+            messages: vec![Message::user_text("plain")],
+            tools: Vec::new(),
+            max_tokens: 100,
+        };
+        let v = build_body(&req, false);
+        assert_eq!(v["messages"][1]["content"], "plain");
     }
 
     #[test]

@@ -396,6 +396,8 @@ fn lower_components(path: &Path) -> Vec<String> {
 }
 
 /// Return a short reason when `path` looks like a credential/secret file.
+/// Credential guard for paths that exist only as text (e.g. images attached from
+/// chat); `path` should already be resolved/canonicalized when it exists.
 pub fn credential_path(path: &Path) -> Option<String> {
     let comps = lower_components(path);
     if comps.is_empty() {

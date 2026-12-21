@@ -17,6 +17,7 @@ pub struct Agent {
     max_steps: usize,
     max_tokens: u32,
     context_budget: usize,
+    image_history_keep: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +25,8 @@ pub enum AgentEvent {
     TextDelta(String),
     ToolStart { name: String },
     ToolEnd { name: String, ok: bool, preview: String },
+    /// Non-fatal notice for the user (step limit reached, reply truncated, ...).
+    Warning(String),
 }
 
 #[derive(Debug)]
@@ -31,7 +34,24 @@ pub struct TurnOutcome {
     pub usage: Usage,
     pub steps: usize,
     pub elapsed: std::time::Duration,
+    /// The tool-round budget ran out before the model stopped calling tools,
+    /// so the turn ended with a forced summary instead of finished work.
+    pub step_limit_hit: bool,
+    /// At least one provider round was cut off at `max_tokens`.
+    pub truncated: bool,
 }
+
+/// Injected as a user message when `max_steps` is exhausted: one last round, tools off.
+const STEP_LIMIT_PROMPT: &str =
+    "[hx] tool step limit reached. Do not call tools; summarize what you found and finish.";
+
+/// Injected as a user message when the provider cut a reply off at `max_tokens`.
+const TRUNCATION_CONTINUE_PROMPT: &str =
+    "[hx] your previous reply was cut off at max_tokens. Continue exactly where you stopped; \
+     do not repeat what you already wrote.";
+
+/// Give up after this many truncated rounds in a row instead of burning the whole step budget.
+const MAX_CONSECUTIVE_TRUNCATIONS: usize = 3;
 
 impl Agent {
     #[allow(clippy::too_many_arguments)]
@@ -45,11 +65,17 @@ impl Agent {
         max_tokens: u32,
         context_budget: usize,
     ) -> Self {
-        Agent { provider, model, system, tools, allow_shell, mode: PermissionMode::Permission, max_steps, max_tokens, context_budget }
+        Agent { provider, model, system, tools, allow_shell, mode: PermissionMode::Permission, max_steps, max_tokens, context_budget, image_history_keep: 2 }
     }
 
     pub fn with_mode(mut self, mode: PermissionMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// How many recent images stay inline in history (older ones are dropped).
+    pub fn with_image_history_keep(mut self, keep: usize) -> Self {
+        self.image_history_keep = keep;
         self
     }
 
@@ -67,24 +93,86 @@ impl Agent {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Option<&Approver>,
     ) -> Result<TurnOutcome> {
+        self.run_turn(history, Message::user_text(user_input), user_input, emit, approver).await
+    }
+
+    /// Same as [`Agent::turn_with`], but the user message carries image parts.
+    pub async fn turn_with_images(
+        &self,
+        history: &mut Vec<Message>,
+        user_input: &str,
+        images: Vec<Part>,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+        approver: Option<&Approver>,
+    ) -> Result<TurnOutcome> {
+        let msg = if images.is_empty() {
+            Message::user_text(user_input)
+        } else {
+            Message::user_with_images(user_input, images)
+        };
+        self.run_turn(history, msg, user_input, emit, approver).await
+    }
+
+    async fn run_turn(
+        &self,
+        history: &mut Vec<Message>,
+        user_message: Message,
+        user_input: &str,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+        approver: Option<&Approver>,
+    ) -> Result<TurnOutcome> {
         let started = Instant::now();
-        history.push(Message::user_text(user_input));
+        history.push(user_message);
         let mut usage = Usage::default();
         let mut steps = 0;
         let mut finished = false;
+        let mut step_limit_hit = false;
+        let mut truncated = false;
+        let mut consecutive_truncations = 0usize;
 
         for step in 0..self.max_steps.max(1) {
             steps = step + 1;
             prune_history(history, self.context_budget);
+            prune_images(history, self.image_history_keep);
             let mut specs = self.tools.specs(self.allow_shell);
             if self.mode == PermissionMode::Plan {
                 specs.retain(|s| matches!(s.name.as_str(), "read_file" | "web_fetch"));
             }
-            let (assistant_parts, round_usage) = self.request_round(history, specs, emit).await?;
+            let (mut assistant_parts, round_usage, round_truncated) =
+                self.request_round(history.as_slice(), specs, emit).await?;
             usage.add(&round_usage);
+            if round_truncated {
+                truncated = true;
+                consecutive_truncations += 1;
+                // Partial round: tool arguments may be cut mid-JSON, so keep only the text
+                // and ask the model to continue instead of executing a half-formed call.
+                assistant_parts.retain(|p| matches!(p, Part::Text { .. }));
+                if assistant_parts.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "provider hit max_tokens={} before returning any content; raise [limits] max_tokens",
+                        self.max_tokens
+                    ));
+                }
+                if consecutive_truncations >= MAX_CONSECUTIVE_TRUNCATIONS {
+                    return Err(anyhow::anyhow!(
+                        "provider reply truncated at max_tokens={} {consecutive_truncations} rounds in a row; \
+                         raise [limits] max_tokens",
+                        self.max_tokens
+                    ));
+                }
+                history.push(Message { role: Role::Assistant, parts: assistant_parts });
+                history.push(Message::user_text(TRUNCATION_CONTINUE_PROMPT));
+                emit(AgentEvent::Warning(format!(
+                    "reply cut off at max_tokens={}; continuing",
+                    self.max_tokens
+                )));
+                continue;
+            }
+            consecutive_truncations = 0;
             if assistant_parts.is_empty() {
                 return Err(anyhow::anyhow!("provider returned an empty response"));
             }
+            history.push(Message { role: Role::Assistant, parts: assistant_parts.clone() });
             if assistant_parts.iter().all(|p| matches!(p, Part::Text { .. })) {
                 finished = true;
                 break;
@@ -126,31 +214,40 @@ impl Agent {
         }
         if !finished {
             // Tool-round budget exhausted: ask for one final summary with tools disabled.
+            step_limit_hit = true;
+            emit(AgentEvent::Warning(format!(
+                "step limit reached after {steps} rounds ([limits] max_steps={}); the job may be incomplete",
+                self.max_steps
+            )));
             steps += 1;
-            history.push(Message::user_text("[hx] tool step limit reached. Do not call tools; summarize what you found and finish."));
+            history.push(Message::user_text(STEP_LIMIT_PROMPT));
             prune_history(history, self.context_budget);
-            let (assistant_parts, round_usage) = self.request_round(history, Vec::new(), emit).await?;
+            prune_images(history, self.image_history_keep);
+            let (assistant_parts, round_usage, _) = self.request_round(history.as_slice(), Vec::new(), emit).await?;
             usage.add(&round_usage);
             if assistant_parts.is_empty() {
                 return Err(anyhow::anyhow!("provider returned an empty summary after max steps"));
             }
+            history.push(Message { role: Role::Assistant, parts: assistant_parts });
         }
-        Ok(TurnOutcome { usage, steps, elapsed: started.elapsed() })
+        Ok(TurnOutcome { usage, steps, elapsed: started.elapsed(), step_limit_hit, truncated })
     }
 
-    /// Request one model round, push its assistant message if non-empty, and return its parts.
+    /// Request one model round and return (parts, usage, truncated).
+    /// `truncated` is true when the provider cut the reply off at `max_tokens`.
+    /// Does not touch `history`; the caller decides what to keep.
     /// When `tool_specs` is empty, stray tool calls from the provider are dropped.
     async fn request_round(
         &self,
-        history: &mut Vec<Message>,
+        history: &[Message],
         tool_specs: Vec<crate::model::ToolSpec>,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
-    ) -> Result<(Vec<Part>, Usage)> {
+    ) -> Result<(Vec<Part>, Usage, bool)> {
         let allow_tools = !tool_specs.is_empty();
         let req = Request {
             model: self.model.clone(),
             system: self.system.clone(),
-            messages: history.clone(),
+            messages: history.to_vec(),
             tools: tool_specs,
             max_tokens: self.max_tokens,
         };
@@ -158,6 +255,7 @@ impl Agent {
         let mut assistant_parts: Vec<Part> = Vec::new();
         let mut text_buf = String::new();
         let mut usage = Usage::default();
+        let mut truncated = false;
         loop {
             match stream.next().await {
                 Some(Ok(StreamEvent::Text(t))) => {
@@ -167,16 +265,18 @@ impl Agent {
                 Some(Ok(StreamEvent::ToolUse { id, name, input })) => {
                     assistant_parts.push(Part::ToolUse { id, name, input });
                 }
+                Some(Ok(StreamEvent::Truncated)) => truncated = true,
                 Some(Ok(StreamEvent::Done(u))) => {
                     usage.add(&u);
                     break;
                 }
                 Some(Err(e)) => {
-                    if text_buf.is_empty() {
-                        return Err(e);
-                    }
-                    eprintln!("stream interrupted after partial reply: {e}");
-                    break;
+                    // A partial reply must not look like a finished turn.
+                    return Err(if text_buf.is_empty() {
+                        e
+                    } else {
+                        anyhow::anyhow!("stream interrupted after partial reply: {e}")
+                    });
                 }
                 None => break,
             }
@@ -187,10 +287,25 @@ impl Agent {
         if !text_buf.is_empty() {
             assistant_parts.insert(0, Part::Text { text: text_buf });
         }
-        if !assistant_parts.is_empty() {
-            history.push(Message { role: Role::Assistant, parts: assistant_parts.clone() });
+        Ok((assistant_parts, usage, truncated))
+    }
+}
+
+/// Replace all but the `keep` most recent inline images with a text marker.
+/// Keeps base64 payloads out of every following request (and prompt cache stable).
+pub fn prune_images(history: &mut [Message], keep: usize) {
+    let mut seen = 0usize;
+    for m in history.iter_mut().rev() {
+        for p in m.parts.iter_mut() {
+            if let Part::Image { media_type, .. } = p {
+                if seen < keep {
+                    seen += 1;
+                    continue;
+                }
+                let kind = media_type.clone();
+                *p = Part::Text { text: format!("[hx earlier image omitted: {kind}]") };
+            }
         }
-        Ok((assistant_parts, usage))
     }
 }
 
@@ -248,12 +363,23 @@ mod tests {
 
     struct MockProvider {
         calls: Mutex<Vec<Request>>,
-        rounds: Mutex<VecDeque<Vec<StreamEvent>>>,
+        rounds: Mutex<VecDeque<Vec<Result<StreamEvent>>>>,
     }
 
     impl MockProvider {
         fn new(rounds: Vec<Vec<StreamEvent>>) -> Self {
-            MockProvider { calls: Mutex::new(Vec::new()), rounds: Mutex::new(rounds.into()) }
+            MockProvider {
+                calls: Mutex::new(Vec::new()),
+                rounds: Mutex::new(rounds.into_iter().map(|r| r.into_iter().map(Ok).collect()).collect()),
+            }
+        }
+
+        /// Rounds with per-event results, so a round can error mid-stream.
+        fn with_results(rounds: Vec<Vec<Result<StreamEvent>>>) -> Self {
+            MockProvider {
+                calls: Mutex::new(Vec::new()),
+                rounds: Mutex::new(rounds.into()),
+            }
         }
     }
 
@@ -261,7 +387,7 @@ mod tests {
         fn stream(&self, req: Request) -> crate::provider::EventStream {
             self.calls.lock().unwrap().push(req);
             let events = self.rounds.lock().unwrap().pop_front().unwrap_or_default();
-            Box::pin(futures_util::stream::iter(events.into_iter().map(Ok)))
+            Box::pin(futures_util::stream::iter(events))
         }
     }
 
@@ -281,8 +407,31 @@ mod tests {
     }
 
     #[test]
-    fn prune_noop_under_budget() {
-        let mut history = vec![Message::user_text("hi")];
+    fn prune_images_keeps_recent_and_marks_old() {
+        let img = |mt: &str| Part::Image { media_type: mt.into(), data: "aGVsbG8=".into() };
+        let mut history = vec![
+            Message::user_with_images("one", vec![img("image/png")]),
+            Message::user_with_images("two", vec![img("image/png")]),
+            Message::user_with_images("three", vec![img("image/jpeg")]),
+        ];
+        prune_images(&mut history, 2);
+        assert!(
+            matches!(&history[0].parts[1], Part::Text { text } if text.contains("omitted")),
+            "oldest image should be replaced by a marker"
+        );
+        assert!(matches!(&history[1].parts[1], Part::Image { .. }));
+        assert!(matches!(&history[2].parts[1], Part::Image { .. }));
+    }
+
+    #[test]
+    fn prune_images_noop_when_keep_zero_images() {
+        let mut history = vec![Message::user_text("no images here")];
+        prune_images(&mut history, 2);
+        assert_eq!(history.len(), 1);
+    }
+
+    #[test]
+    fn prune_noop_under_budget() {        let mut history = vec![Message::user_text("hi")];
         prune_history(&mut history, 1000);
         assert_eq!(history.len(), 1);
     }
@@ -330,6 +479,116 @@ mod tests {
         let mut history = Vec::new();
         let err = agent.turn(&mut history, "hi", &mut |_| {}).await.unwrap_err();
         assert!(err.to_string().contains("empty response"));
+    }
+
+    #[tokio::test]
+    async fn truncated_round_continues_instead_of_finishing() {
+        let dir = std::env::temp_dir().join(format!("hx-trunc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let tools = ToolRegistry::new(vec!["read_file".into()], dir.clone(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::new(vec![
+            // cut off mid-round: partial text plus a half-formed tool call
+            vec![
+                StreamEvent::Text("reading ".into()),
+                StreamEvent::ToolUse { id: "c0".into(), name: "read_file".into(), input: serde_json::json!({}) },
+                StreamEvent::Truncated,
+                StreamEvent::Done(Usage::default()),
+            ],
+            // resumed round does the real work
+            vec![
+                StreamEvent::ToolUse { id: "c1".into(), name: "read_file".into(), input: serde_json::json!({"path": "a.txt"}) },
+                StreamEvent::Done(Usage::default()),
+            ],
+            vec![StreamEvent::Text("done".into()), StreamEvent::Done(Usage::default())],
+        ]));
+        let agent = Agent::new(provider.clone(), "m".into(), "sys".into(), tools, false, 5, 64, 80_000)
+            .with_mode(PermissionMode::FullAccess);
+        let mut history = Vec::new();
+        let outcome = agent.turn(&mut history, "read a.txt", &mut |_| {}).await.unwrap();
+        assert!(outcome.truncated, "turn should report truncation");
+        assert!(!outcome.step_limit_hit);
+        // The half-formed call from the truncated round must not run: exactly one tool result.
+        let results = history
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter(|p| matches!(p, Part::ToolResult { .. }))
+            .count();
+        assert_eq!(results, 1);
+        assert!(history
+            .iter()
+            .any(|m| matches!(&m.parts[0], Part::Text { text } if text.contains("cut off at max_tokens"))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn repeated_truncation_fails_fast() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let cut = || vec![StreamEvent::Text("x".into()), StreamEvent::Truncated, StreamEvent::Done(Usage::default())];
+        let provider = Arc::new(MockProvider::new(vec![cut(), cut(), cut(), cut()]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 10, 64, 80_000);
+        let mut history = Vec::new();
+        let err = agent.turn(&mut history, "hi", &mut |_| {}).await.unwrap_err();
+        assert!(err.to_string().contains("in a row"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn truncated_round_without_content_is_an_error() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::new(vec![vec![
+            StreamEvent::ToolUse { id: "c0".into(), name: "bash".into(), input: serde_json::json!({}) },
+            StreamEvent::Truncated,
+            StreamEvent::Done(Usage::default()),
+        ]]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 3, 64, 80_000);
+        let mut history = Vec::new();
+        let err = agent.turn(&mut history, "hi", &mut |_| {}).await.unwrap_err();
+        assert!(err.to_string().contains("max_tokens"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stream_error_after_partial_text_is_propagated() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::with_results(vec![vec![
+            Ok(StreamEvent::Text("partial".into())),
+            Err(anyhow::anyhow!("connection reset")),
+        ]]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 3, 64, 80_000);
+        let mut history = Vec::new();
+        let err = agent.turn(&mut history, "hi", &mut |_| {}).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("stream interrupted after partial reply"), "{msg}");
+        assert!(msg.contains("connection reset"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn step_limit_reports_warning_and_flag() {
+        let dir = std::env::temp_dir().join(format!("hx-steplimit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let tools = ToolRegistry::new(vec!["read_file".into()], dir.clone(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::new(vec![
+            vec![
+                StreamEvent::ToolUse { id: "c1".into(), name: "read_file".into(), input: serde_json::json!({"path": "a.txt"}) },
+                StreamEvent::Done(Usage::default()),
+            ],
+            vec![StreamEvent::Text("summary".into()), StreamEvent::Done(Usage::default())],
+        ]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 1, 64, 80_000)
+            .with_mode(PermissionMode::FullAccess);
+        let mut warnings: Vec<String> = Vec::new();
+        let mut emit = |ev: AgentEvent| {
+            if let AgentEvent::Warning(w) = ev {
+                warnings.push(w);
+            }
+        };
+        let mut history = Vec::new();
+        let outcome = agent.turn(&mut history, "read a.txt", &mut emit).await.unwrap();
+        assert!(outcome.step_limit_hit, "step limit must be reported");
+        assert!(!outcome.truncated);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("step limit"), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

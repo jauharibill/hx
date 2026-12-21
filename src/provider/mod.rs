@@ -4,6 +4,7 @@ pub mod openai;
 use crate::model::{Request, StreamEvent};
 use anyhow::Result;
 use futures_util::Stream;
+use serde_json::Value;
 use std::pin::Pin;
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
@@ -64,6 +65,16 @@ pub fn sse_lines(resp: reqwest::Response) -> impl Stream<Item = Result<String>> 
     }
 }
 
+/// True when an OpenAI-compatible stream chunk reports the reply was cut off at max_tokens.
+pub fn openai_finish_truncated(choice: &Value) -> bool {
+    choice["finish_reason"].as_str() == Some("length")
+}
+
+/// True when an Anthropic `message_delta` reports the reply was cut off at max_tokens.
+pub fn anthropic_stop_truncated(delta: &Value) -> bool {
+    delta["stop_reason"].as_str() == Some("max_tokens")
+}
+
 pub fn truncate(s: &str, limit: usize) -> String {
     if s.len() <= limit {
         return s.to_string();
@@ -96,4 +107,26 @@ fn char_boundary(s: &str, i: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn openai_finish_reason_length_is_truncation() {
+        assert!(openai_finish_truncated(&json!({"finish_reason": "length"})));
+        assert!(!openai_finish_truncated(&json!({"finish_reason": "stop"})));
+        assert!(!openai_finish_truncated(&json!({"finish_reason": "tool_calls"})));
+        assert!(!openai_finish_truncated(&json!({"delta": {"content": "x"}})));
+    }
+
+    #[test]
+    fn anthropic_stop_reason_max_tokens_is_truncation() {
+        assert!(anthropic_stop_truncated(&json!({"stop_reason": "max_tokens"})));
+        assert!(!anthropic_stop_truncated(&json!({"stop_reason": "end_turn"})));
+        assert!(!anthropic_stop_truncated(&json!({"stop_reason": "tool_use"})));
+        assert!(!anthropic_stop_truncated(&json!({})));
+    }
 }

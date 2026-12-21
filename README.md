@@ -61,7 +61,7 @@ hx update --check  # only report current vs latest
 | Section | What it does |
 |---|---|
 | `[model]` | `provider` (`openai_compat` or `anthropic`), `model`, `base_url`, `api_key` / `api_key_env`, `stream_usage` |
-| `[limits]` | `context_budget` (default 80k tokens), `tool_output_limit` (chars), `max_steps`, `max_tokens`, `bash_timeout_secs` |
+| `[limits]` | `context_budget` (default 80k tokens), `tool_output_limit` (chars), `max_steps`, `max_tokens`, `bash_timeout_secs`, `image_max_bytes` (default 5 MB), `image_history_keep` (default 2) |
 | `[tools]` | `enabled` list (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`), `allow_shell`, `allow_shell_in_serve`, `workdir` |
 | `[guardrails]` | `mode`: `plan` \| `permission` (default) \| `full-access`; credential/database guardrails always enforced |
 | `[telegram]` | `enabled`, `bot_token` / `bot_token_env`, `allow_users` (numeric ids, empty = anyone) |
@@ -95,6 +95,39 @@ mode = "permission"   # plan | permission | full-access
   - **Credentials:** never read, print, or exfiltrate credentials/secrets unless the user explicitly requested that credential. This covers `~/.ssh`, `~/.aws`, `.env*`, `~/.hx/config.toml`, `.netrc`, `.npmrc`, `.git-credentials`, cloud config paths, private-key files, secret env vars (`printenv`, `$..._TOKEN`, `$..._API_KEY`, etc.), and MCP inputs touching those paths. In `permission` mode you get an explicit warning prompt; in `full-access` the read is denied unless the user prompt names the credential (or asks with an explicit credential verb).
   - **Databases:** never write, update, delete, truncate, drop, or migrate a database. Database files (`.db`, `.sqlite`, `.sqlite3`, `.duckdb`, `.mdb`, …) cannot be written/edited; SQL mutations (`DROP`, `DELETE FROM`, `UPDATE ... SET`, `INSERT INTO`, `CREATE/ALTER TABLE`, `TRUNCATE`, `GRANT`, etc.), DB CLI scripts/stdin, Redis/Mongo writes, ORM migrations, and MCP database mutation tools are blocked in every mode.
 - If no interactive approver is available (for example Telegram/Slack `hx serve`), `permission`-mode asks are denied. Set `[guardrails] mode = "full-access"` explicitly if a channel should run tools without approval; `tools.allow_shell_in_serve` still gates `bash`. `plan` mode stays read-only.
+
+## Images
+
+Attach a screenshot (a stack trace, an error dialog, a chart) and the agent can
+read it and act on it — for example, paste a screenshot of a failing log and ask
+it to diagnose and fix.
+
+In `hx chat`:
+
+```
+› /image ~/Desktop/error.png
+attached image: /Users/me/Desktop/error.png (1 attached, sent with your next message)
+› why does this fail? fix it and run the tests
+```
+
+- `/image <path>` queues an image for the next message; `/image` lists the queue;
+  `/image clear` drops it. Multiple images can be queued.
+- Pasting just a path (`/tmp/err.png` or `"err.png"`) attaches it automatically
+  and sends a default prompt describing the image.
+- From the CLI: `hx run --image err.png "explain this error and patch the code"`
+  (`--image` is repeatable).
+
+Supported formats: PNG, JPEG, GIF, WebP (detected from magic bytes, not the file
+extension). Limits come from `[limits]`: `image_max_bytes` (default 5 MB — larger
+files are rejected with a message) and `image_history_keep` (default 2 — only the
+most recent N images stay inline in the history, older ones are replaced by a
+short text marker so they are not re-sent on every tool round).
+
+Both providers carry images natively: OpenAI-compatible endpoints get
+`image_url` data URLs, Anthropic gets base64 `image` blocks. `estimate_tokens`
+charges a flat cost per image, so pruning and context budgeting stay accurate.
+Attaching a credential-looking path (`~/.ssh`, `.env`, …) is blocked by the
+credential guardrail.
 
 ## Skills
 
@@ -152,8 +185,9 @@ hx connect [provider] [--force]        connect a provider: pick provider, API ke
 hx setup [telegram|slack|channels] [--force]
                                        set up chat channels; no target = menu
 hx [--mode plan|permission|full-access] <command>
-hx run [--session S] [--model M] TEXT  one-shot prompt (streams to stdout, tool log to stderr; asks in permission mode)
-hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /skills /mcp /stats /new /status /update /help /quit
+hx run [--session S] [--model M] [--image PATH]... TEXT
+                                       one-shot prompt (streams to stdout, tool log to stderr; asks in permission mode)
+hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /image /skills /mcp /stats /new /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
@@ -249,6 +283,7 @@ launchctl load ~/Library/LaunchAgents/com.bill.hx.serve.plist
 
 - **Stable prompt prefix** — system prompt is fixed per workdir; tools come after system, history after tools. Anthropic gets explicit `cache_control` breakpoints (system, last tool, last message); OpenAI-compatible providers cache automatically. `hx stats` shows the cache hit rate.
 - **Local pruning, no LLM compaction** — when a session exceeds `limits.context_budget`, the oldest tool results are collapsed to a one-line marker (last 4 kept). No summarization call is ever made.
+- **Truncation is surfaced, not hidden** — when a reply is cut off at `limits.max_tokens`, the provider's `finish_reason` is read: the agent warns, keeps the text, drops the half-formed tool call, and continues where it stopped (3 cuts in a row → error). Hitting `limits.max_steps` emits a warning and the turn reports `step_limit_hit`, so the CLI/chat says the job may be unfinished instead of passing off the summary as a finished answer.
 - **Tool output cap** — each tool result is clipped to `limits.tool_output_limit` chars (head + tail).
 - **Minimal core** — small system prompt, 5 small tools, no memory/title/telemetry LLM calls, no background agents.
 - **Lean process** — Rust single binary; SQLite (WAL) in `~/.hx/state.db`.

@@ -24,6 +24,11 @@ pub enum Part {
         content: String,
         is_error: bool,
     },
+    /// Inline image attachment: base64 payload without the data-URL prefix.
+    Image {
+        media_type: String,
+        data: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,6 +42,12 @@ impl Message {
         Message { role: Role::User, parts: vec![Part::Text { text: text.into() }] }
     }
 
+    /// User message with a text prompt plus one or more image parts.
+    pub fn user_with_images(text: impl Into<String>, images: Vec<Part>) -> Self {
+        let mut parts = vec![Part::Text { text: text.into() }];
+        parts.extend(images);
+        Message { role: Role::User, parts }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +82,9 @@ impl Usage {
 pub enum StreamEvent {
     Text(String),
     ToolUse { id: String, name: String, input: Value },
+    /// The provider reports the reply was cut off at `max_tokens`.
+    /// May carry partial text or broken tool arguments; treat the round as incomplete.
+    Truncated,
     Done(Usage),
 }
 
@@ -83,6 +97,9 @@ pub struct Request {
     pub max_tokens: u32,
 }
 
+/// Rough token cost of one inline image (vision models bill roughly this).
+pub const IMAGE_TOKEN_ESTIMATE: usize = 1_200;
+
 /// Rough token estimate: ~4 chars per token.
 pub fn estimate_tokens(messages: &[Message]) -> usize {
     let mut chars = 0usize;
@@ -92,8 +109,36 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
                 Part::Text { text } => text.len(),
                 Part::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
                 Part::ToolResult { content, .. } => content.len(),
+                // Images are billed by the provider as a fixed per-image cost,
+                // not by the length of their base64 payload.
+                Part::Image { .. } => IMAGE_TOKEN_ESTIMATE * 4,
             };
         }
     }
     chars / 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_tokens_charges_image_fixed_cost() {
+        let big = vec![Part::Image { media_type: "image/png".into(), data: "A".repeat(400_000) }];
+        let msgs = vec![Message::user_with_images("look", big)];
+        let tokens = estimate_tokens(&msgs);
+        // 1 text token-ish for "look" + fixed image cost, not 100k from base64 length.
+        assert!(tokens >= IMAGE_TOKEN_ESTIMATE, "got {tokens}");
+        assert!(tokens < IMAGE_TOKEN_ESTIMATE + 100, "base64 must not inflate the estimate: {tokens}");
+    }
+
+    #[test]
+    fn user_with_images_puts_text_first() {
+        let msg = Message::user_with_images(
+            "hi",
+            vec![Part::Image { media_type: "image/png".into(), data: "aGVsbG8=".into() }],
+        );
+        assert!(matches!(&msg.parts[0], Part::Text { text } if text == "hi"));
+        assert!(matches!(&msg.parts[1], Part::Image { .. }));
+    }
 }

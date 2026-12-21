@@ -21,6 +21,8 @@ tool_output_limit = 8000            # chars per tool result
 max_steps = 12                      # tool-call rounds per turn
 max_tokens = 4096                   # assistant reply cap
 bash_timeout_secs = 60
+image_max_bytes = 5242880           # max attached image size (bytes)
+image_history_keep = 2              # recent images kept inline; older ones dropped
 
 [tools]
 enabled = ["bash", "read_file", "write_file", "edit_file", "web_fetch"]
@@ -145,6 +147,10 @@ pub struct Limits {
     pub max_steps: usize,
     pub max_tokens: u32,
     pub bash_timeout_secs: u64,
+    /// Max size of an attached image in bytes.
+    pub image_max_bytes: usize,
+    /// How many recent images stay inline in history; older ones are dropped.
+    pub image_history_keep: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -282,7 +288,15 @@ impl Default for ModelSection {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { context_budget: 80_000, tool_output_limit: 8_000, max_steps: 12, max_tokens: 4096, bash_timeout_secs: 60 }
+        Limits {
+            context_budget: 80_000,
+            tool_output_limit: 8_000,
+            max_steps: 12,
+            max_tokens: 4096,
+            bash_timeout_secs: 60,
+            image_max_bytes: crate::image::DEFAULT_MAX_BYTES,
+            image_history_keep: 2,
+        }
     }
 }
 
