@@ -1,8 +1,8 @@
-# hx
+# Helix
 
-Lean multi-model agent harness in Rust: one CLI binary, chat channels (Telegram / Slack), and token-efficient agent loop.
+**A Hermes alternative, built in Rust.** One `hx` binary: token-efficient agent loop, local prompt caching, chat channels (Telegram / Slack), and image attachments.
 
-Built as a faster, cheaper alternative to heavyweight Python gateways: no framework, no auxiliary LLM calls, stable prompt prefix for provider prompt caching, and local pruning of old tool output.
+Lean by design: no framework, no auxiliary LLM calls, stable prompt prefix for provider prompt caching, and local pruning of old tool output.
 
 ## Install
 

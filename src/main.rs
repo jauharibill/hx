@@ -28,7 +28,7 @@ use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 
 #[derive(Parser)]
-#[command(name = "hx", version, about = "hx — lean multi-model agent harness (CLI + Telegram/Slack)")]
+#[command(name = "hx", version, about = "Helix — a Hermes alternative built in Rust (CLI + Telegram/Slack)")]
 struct Cli {
     /// Path to config.toml (default: ~/.hx/config.toml or $HX_CONFIG)
     #[arg(long, global = true)]

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_CONFIG: &str = r#"# hx — lean multi-model agent harness
+pub const DEFAULT_CONFIG: &str = r#"# Helix (hx) — a Hermes alternative built in Rust
 # Default model. Any OpenAI-compatible endpoint works (LiteLLM, OpenRouter,
 # DeepSeek, Groq, Ollama, aswap proxy, ...).
 [model]
@@ -343,7 +343,7 @@ impl Config {
 
     /// Serialize the full config to TOML with private permissions (0600 on Unix).
     pub fn save(path: &Path, cfg: &Config) -> Result<()> {
-        let mut out = String::from("# hx — written by `hx connect` (keep this file private; contains API key)\n");
+        let mut out = String::from("# Helix (hx) — written by `hx connect` (keep this file private; contains API key)\n");
         out.push_str(&toml::to_string_pretty(cfg)?);
         write_private(path, &out)
     }

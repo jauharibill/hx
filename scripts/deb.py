@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a Debian package for hx: python3 scripts/deb.py v0.5.0
+"""Build a Debian package for hx: python3 scripts/deb.py v0.5.1
 
 Writes dist/hx_<version>_amd64.deb from the release binary at
 target/release/hx (run `cargo build --release` first). Only the standard
@@ -20,11 +20,11 @@ DIST = os.path.join(ROOT, "dist")
 EPOCH = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
 
 MAINTAINER = "Bill Tanthowi Jauhari <bill@qiscus.co>"
-HOMEPAGE = "https://github.com/jauharibill/hx"
+HOMEPAGE = "https://helix.bill.web.id"
 
 DESCRIPTION = """\
-hx is a lean multi-model agent harness in Rust: one CLI binary with
-OpenAI-compatible and Anthropic providers, chat channels (Telegram/Slack),
+Helix (binary hx) is a Hermes alternative built in Rust: one CLI binary
+with OpenAI-compatible and Anthropic providers, chat channels (Telegram/Slack),
 local history pruning, prompt caching, skills, an MCP client, and permission
 modes with credential/database guardrails.
 """
@@ -85,7 +85,7 @@ def control_text(version, arch, installed):
         f"Installed-Size: {installed}\n"
         f"Maintainer: {MAINTAINER}\n"
         f"Homepage: {HOMEPAGE}\n"
-        "Description: lean multi-model agent harness with CLI and chat channels\n"
+        "Description: Hermes alternative built in Rust, with CLI and chat channels\n"
         + "".join(" " + line + "\n" for line in DESCRIPTION.splitlines())
     )
 
@@ -133,7 +133,7 @@ def build(version, debarch, binary_path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("tag", help="release tag, for example v0.5.0")
+    ap.add_argument("tag", help="release tag, for example v0.5.1")
     ap.add_argument("--arch", default="amd64", help="Debian architecture (default amd64)")
     ap.add_argument("--binary", default=os.path.join(ROOT, "target", "release", "hx"),
                     help="path to the built hx binary")
