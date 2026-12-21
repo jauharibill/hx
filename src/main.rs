@@ -2,11 +2,13 @@ mod agent;
 mod channel;
 mod config;
 mod engine;
+mod mcp;
 mod model;
 mod provider;
 mod repl;
 mod session;
 mod setup;
+mod skills;
 mod tools;
 mod update;
 
@@ -222,6 +224,9 @@ async fn cmd_doctor(cfg_arg: Option<&std::path::Path>) -> Result<()> {
     println!("state db : {}", state_db_path().display());
     println!("telegram : {}", if cfg.telegram.enabled { "enabled" } else { "disabled" });
     println!("slack    : {}", if cfg.slack.enabled { "enabled" } else { "disabled" });
+    println!("skills   : {}", if cfg.skills.enabled { "enabled" } else { "disabled" });
+    let mcp_enabled = cfg.mcp.servers.iter().filter(|s| s.enabled).count();
+    println!("mcp      : {} enabled server(s)", mcp_enabled);
 
     // reachability probe
     let url = match m.provider.as_str() {

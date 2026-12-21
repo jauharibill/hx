@@ -35,11 +35,61 @@ hx update --check  # only report current vs latest
 | `[tools]` | `enabled` list (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`), `allow_shell`, `allow_shell_in_serve`, `workdir` |
 | `[telegram]` | `enabled`, `bot_token` / `bot_token_env`, `allow_users` (numeric ids, empty = anyone) |
 | `[slack]` | `enabled`, `bot_token` / `app_token` (+ `_env`), `allow_users`, `require_mention` |
+| `[skills]` | `enabled`, `extra_dirs`; scans `~/.hx/skills` and `<workdir>/.hx/skills` for `SKILL.md` |
+| `[[mcp.servers]]` | MCP servers: `name`, `transport` (`stdio` / `http` / `sse`), `command`/`args`/`env` or `url`/`headers`, `enabled_tools`, `disabled_tools`, `timeout_secs` |
 | `[[preset]]` | named models: `hx run --model opus "..."` or `/model opus` in chat |
 
 Any OpenAI-compatible endpoint works: LiteLLM / aswap proxy (`http://127.0.0.1:8787/v1`, model `round-robin`), OpenRouter, DeepSeek, Groq, Ollama, etc. `anthropic` provider talks to the native Messages API (with `cache_control`).
 
 `--config <path>` or `$HX_CONFIG` overrides the config path; `$HX_STATE_DB` overrides the SQLite path.
+
+## Skills
+
+A skill is a folder containing `SKILL.md` with YAML frontmatter (`name`, `description`):
+
+```
+~/.hx/skills/<name>/SKILL.md
+<workdir>/.hx/skills/<name>/SKILL.md
+```
+
+```markdown
+---
+name: review
+description: Review a diff for bugs and risky changes
+---
+1. Read the diff.
+2. List findings with file:line.
+```
+
+`hx` scans these folders at startup. The project skill overrides a global skill with the same name. Only a compact index (name, description, path) is added to the system prompt; the model loads the full `SKILL.md` with `read_file` when needed. Supporting files in the skill folder are read the same way. Add extra roots with `[skills] extra_dirs = ["..."]`, or disable with `enabled = false`. In chat, `/skills` lists what was found.
+
+## MCP servers
+
+`hx` is an MCP client. Servers are configured as `[[mcp.servers]]` tables; enabled servers connect lazily on the first turn.
+
+```toml
+[[mcp.servers]]
+name = "filesystem"
+transport = "stdio"                  # stdio | http | sse
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/project"]
+env = { SOME_TOKEN = "..." }
+enabled_tools = []                   # empty = all tools
+disabled_tools = []
+timeout_secs = 30
+
+[[mcp.servers]]
+name = "remote"
+transport = "http"                   # streamable HTTP; use "sse" for legacy SSE
+url = "https://example.com/mcp"
+headers = { Authorization = "Bearer ..." }
+```
+
+- Tools are registered as `mcp__<server>__<tool>` (sanitized; long names are shortened with a hash to fit the 64-char provider limit).
+- `inputSchema` from the server becomes the tool schema; `tools/call` results are returned as text (non-text blocks are summarized) and clipped by `[limits] tool_output_limit`.
+- `enabled_tools` is an allowlist when non-empty; `disabled_tools` always excludes matching raw tool names.
+- A failed server logs a warning and does not block the rest of `hx`. In chat, `/mcp` lists connected servers and tools.
+- Transport details: `stdio` speaks newline-delimited JSON-RPC over stdin/stdout; `http` uses Streamable HTTP (JSON or SSE responses, `Mcp-Session-Id`); `sse` uses the legacy SSE endpoint event + POST flow.
 
 ## CLI
 
@@ -47,7 +97,7 @@ Any OpenAI-compatible endpoint works: LiteLLM / aswap proxy (`http://127.0.0.1:8
 hx init [--force]                      write default config
 hx setup [--force]                     interactive provider/API-key/model wizard (alias: hx connect)
 hx run [--session S] [--model M] TEXT  one-shot prompt (streams to stdout, tool log to stderr)
-hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /stats /new /status /update /help /quit
+hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /skills /mcp /stats /new /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
@@ -130,13 +180,15 @@ src/repl.rs        interactive REPL: slash commands, /menu, /model picker, color
 src/update.rs      GitHub release check + self-update binary installer
 src/config.rs      config.toml load/save/resolve (defaults, presets, env keys)
 src/setup.rs       interactive provider API-key + model picker wizard
+src/skills.rs      SKILL.md discovery/frontmatter parser + system prompt index
+src/mcp.rs         MCP client: stdio, Streamable HTTP, legacy SSE, tool routing
 src/model.rs       normalized Message / Part / ToolSpec / Usage
 src/provider/      Provider trait + anthropic.rs (Messages API SSE) + openai.rs (Chat Completions SSE)
 src/agent.rs       agent loop, tool rounds, prune_history, default_system
-src/tools.rs       bash / read_file / write_file / edit_file / web_fetch
+src/tools.rs       bash / read_file / write_file / edit_file / web_fetch + MCP tool routing
 src/session.rs     SQLite store: sessions, messages, usage
 src/engine.rs      ties config + provider + agent + store for a session key
 src/channel/       channel kit (per-session locks, chunking) + telegram.rs + slack.rs
 ```
 
-Tests: `cargo test` (unit tests for pruning, clipping, chunking, message conversion, config parsing).
+Tests: `cargo test` (unit tests for pruning, clipping, chunking, message conversion, config parsing, skills, MCP stdio/HTTP mock servers).

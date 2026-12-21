@@ -105,6 +105,8 @@ impl Repl {
                 }
             }
             "models" => self.print_models(),
+            "skills" => self.print_skills(),
+            "mcp" => self.print_mcp().await?,
             "new" | "clear" | "reset" => self.reset_session().await?,
             "stats" => self.show_stats().await?,
             "status" | "doctor" => self.print_status(),
@@ -126,6 +128,8 @@ impl Repl {
         println!("  /model          pick a model interactively (presets + provider models)");
         println!("  /model <name>   switch directly to a preset name or model id");
         println!("  /models         list current model and configured presets");
+        println!("  /skills         list discovered skills");
+        println!("  /mcp            list connected MCP servers and tools");
         println!("  /stats          session token usage");
         println!("  /new            clear session history");
         println!("  /update         check and install latest hx release");
@@ -152,6 +156,39 @@ impl Repl {
                 Err(e) => println!("preset  : {} (error: {e})", p.name),
             }
         }
+    }
+
+    fn print_skills(&self) {
+        println!();
+        if !self.engine.cfg.skills.enabled {
+            println!("skills disabled in config ([skills] enabled = false)");
+            return;
+        }
+        if self.engine.skills.is_empty() {
+            println!(
+                "no skills found (put SKILL.md in ~/.hx/skills/<name>/ or <workdir>/.hx/skills/<name>/)"
+            );
+            return;
+        }
+        for s in &self.engine.skills {
+            println!("{}: {}", s.name, s.description);
+            println!("  {}", s.path.display());
+        }
+    }
+
+    async fn print_mcp(&self) -> Result<()> {
+        println!();
+        let mcp = self.engine.mcp().await;
+        for line in mcp.summary_lines() {
+            println!("{line}");
+        }
+        if !mcp.tools().is_empty() {
+            println!("tools:");
+            for t in mcp.tools() {
+                println!("  {} <- {}/{}", t.name, t.server, t.raw_name);
+            }
+        }
+        Ok(())
     }
 
     fn print_status(&self) {

@@ -1,5 +1,6 @@
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CONFIG: &str = r#"# hx — lean multi-model agent harness
@@ -41,6 +42,35 @@ app_token_env = "HX_SLACK_APP_TOKEN"
 allow_users = []                    # empty = anyone
 require_mention = true              # in channels; DMs always answered
 
+# Skills: folders containing SKILL.md (YAML frontmatter: name, description).
+# Scanned from ~/.hx/skills/<name>/SKILL.md and <workdir>/.hx/skills/<name>/SKILL.md.
+# The model gets a compact index and loads the body with read_file on demand.
+[skills]
+enabled = true
+extra_dirs = []
+
+# MCP servers (Model Context Protocol). Transport: stdio | http | sse.
+[mcp]
+# [[mcp.servers]]
+# name = "filesystem"
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"]
+# env = { SOME_TOKEN = "..." }
+# enabled = true
+# timeout_secs = 30
+# enabled_tools = []                # empty = all tools
+# disabled_tools = []
+#
+# [[mcp.servers]]
+# name = "remote"
+# transport = "http"                # streamable HTTP; use "sse" for legacy SSE
+# url = "https://example.com/mcp"
+# headers = { Authorization = "Bearer ..." }
+# enabled = true
+# enabled_tools = []
+# disabled_tools = []
+
 # Named models: `hx run --model opus`, `/model opus` in chat.
 # [[preset]]
 # name = "opus"
@@ -72,6 +102,8 @@ pub struct Config {
     pub tools: ToolsSection,
     pub telegram: TelegramSection,
     pub slack: SlackSection,
+    pub skills: SkillsSection,
+    pub mcp: McpSection,
     pub preset: Vec<Preset>,
 }
 
@@ -114,6 +146,59 @@ pub struct ToolsSection {
     pub allow_shell: bool,
     pub allow_shell_in_serve: bool,
     pub workdir: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillsSection {
+    pub enabled: bool,
+    pub extra_dirs: Vec<String>,
+}
+
+impl Default for SkillsSection {
+    fn default() -> Self {
+        SkillsSection { enabled: true, extra_dirs: Vec::new() }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpSection {
+    pub servers: Vec<McpServerConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub transport: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub enabled: bool,
+    pub timeout_secs: u64,
+    pub enabled_tools: Vec<String>,
+    pub disabled_tools: Vec<String>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        McpServerConfig {
+            name: String::new(),
+            transport: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: String::new(),
+            headers: BTreeMap::new(),
+            enabled: true,
+            timeout_secs: 30,
+            enabled_tools: Vec::new(),
+            disabled_tools: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -378,6 +463,51 @@ mod tests {
         assert_eq!(c.slack.app_token_env, "HX_SLACK_APP_TOKEN");
         assert!(c.slack.require_mention);
         assert_eq!(c.tools.enabled.len(), 5);
+        assert!(c.skills.enabled);
+        assert!(c.skills.extra_dirs.is_empty());
+        assert!(c.mcp.servers.is_empty());
+    }
+
+    #[test]
+    fn parses_skills_and_mcp_config() {
+        let raw = r#"
+[skills]
+enabled = false
+extra_dirs = ["/tmp/skills"]
+
+[[mcp.servers]]
+name = "fs"
+transport = "stdio"
+command = "npx"
+args = ["-y", "pkg"]
+env = { TOKEN = "x" }
+enabled_tools = ["read"]
+disabled_tools = ["write"]
+timeout_secs = 12
+
+[[mcp.servers]]
+name = "remote"
+transport = "http"
+url = "https://example.com/mcp"
+headers = { Authorization = "Bearer x" }
+enabled = false
+"#;
+        let c: Config = toml::from_str(raw).unwrap();
+        assert!(!c.skills.enabled);
+        assert_eq!(c.skills.extra_dirs, vec!["/tmp/skills"]);
+        assert_eq!(c.mcp.servers.len(), 2);
+        let fs = &c.mcp.servers[0];
+        assert_eq!(fs.name, "fs");
+        assert!(fs.enabled);
+        assert_eq!(fs.timeout_secs, 12);
+        assert_eq!(fs.args.len(), 2);
+        assert_eq!(fs.env.get("TOKEN").map(String::as_str), Some("x"));
+        assert_eq!(fs.enabled_tools, vec!["read"]);
+        assert_eq!(fs.disabled_tools, vec!["write"]);
+        let remote = &c.mcp.servers[1];
+        assert_eq!(remote.transport, "http");
+        assert!(!remote.enabled);
+        assert_eq!(remote.headers.get("Authorization").map(String::as_str), Some("Bearer x"));
     }
 
     #[test]

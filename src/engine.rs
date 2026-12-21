@@ -1,26 +1,47 @@
 use crate::agent::{default_system, Agent, AgentEvent, TurnOutcome};
 use crate::config::{Config, ResolvedModel};
+use crate::mcp::McpManager;
 use crate::provider::{anthropic::Anthropic, openai::OpenAiCompat, Provider};
 use crate::session::Store;
+use crate::skills::{self, Skill};
 use crate::tools::ToolRegistry;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 pub struct Engine {
     pub cfg: Config,
     pub store: Arc<AsyncMutex<Store>>,
     pub workdir: PathBuf,
     pub allow_shell: bool,
+    pub skills: Vec<Skill>,
     providers: Mutex<HashMap<String, Arc<dyn Provider>>>,
+    mcp: OnceCell<Arc<McpManager>>,
 }
 
 impl Engine {
     pub fn new(cfg: Config, store: Store, workdir: Option<PathBuf>, allow_shell: bool) -> Self {
         let wd = workdir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        Engine { cfg, store: Arc::new(AsyncMutex::new(store)), workdir: wd, allow_shell, providers: Mutex::new(HashMap::new()) }
+        let skills = skills::discover(&wd, &cfg.skills);
+        Engine {
+            cfg,
+            store: Arc::new(AsyncMutex::new(store)),
+            workdir: wd,
+            allow_shell,
+            skills,
+            providers: Mutex::new(HashMap::new()),
+            mcp: OnceCell::new(),
+        }
+    }
+
+    /// Connect configured MCP servers once (lazy), sharing handles across turns.
+    pub async fn mcp(&self) -> Arc<McpManager> {
+        self.mcp
+            .get_or_init(|| async { McpManager::connect(&self.cfg.mcp.servers).await })
+            .await
+            .clone()
     }
 
     pub fn provider(&self, m: &ResolvedModel) -> Result<Arc<dyn Provider>> {
@@ -66,11 +87,18 @@ impl Engine {
             sid
         };
         let provider = self.provider(resolved)?;
-        let tools = ToolRegistry::new(self.cfg.tools.enabled.clone(), self.workdir.clone(), self.cfg.limits.clone());
+        let mcp = self.mcp().await;
+        let tools = ToolRegistry::new(self.cfg.tools.enabled.clone(), self.workdir.clone(), self.cfg.limits.clone())
+            .with_mcp(mcp);
+        let mut system = default_system(&self.workdir.display().to_string());
+        if let Some(section) = skills::prompt_section(&self.skills) {
+            system.push_str("\n\n");
+            system.push_str(&section);
+        }
         let agent = Agent::new(
             provider,
             resolved.model.clone(),
-            default_system(&self.workdir.display().to_string()),
+            system,
             tools,
             self.allow_shell,
             self.cfg.limits.max_steps,
@@ -131,5 +159,26 @@ mod tests {
         assert_eq!(store.model_for(&sid).unwrap().as_deref(), Some("new-model"));
         drop(store);
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn engine_discovers_project_skills_and_injects_prompt() {
+        let dir = std::env::temp_dir().join(format!("hx-engine-skills-{}", uuid::Uuid::new_v4()));
+        let skill_dir = dir.join(".hx").join("skills").join("review");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: review\ndescription: review code carefully\n---\nRead the diff first.\n",
+        )
+        .unwrap();
+        let cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        let db = dir.join("state.db");
+        let store = Store::open(&db).unwrap();
+        let engine = Engine::new(cfg, store, Some(dir.clone()), false);
+        let review = engine.skills.iter().find(|s| s.name == "review").expect("project skill discovered");
+        assert_eq!(review.description, "review code carefully");
+        let section = skills::prompt_section(&engine.skills).unwrap();
+        assert!(section.contains("review: review code carefully"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

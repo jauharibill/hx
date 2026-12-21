@@ -1,7 +1,9 @@
 use crate::config::Limits;
+use crate::mcp::McpManager;
 use crate::model::ToolSpec;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -14,11 +16,17 @@ pub struct ToolRegistry {
     pub enabled: Vec<String>,
     pub workdir: PathBuf,
     pub limits: Limits,
+    pub mcp: Option<Arc<McpManager>>,
 }
 
 impl ToolRegistry {
     pub fn new(enabled: Vec<String>, workdir: PathBuf, limits: Limits) -> Self {
-        ToolRegistry { enabled, workdir, limits }
+        ToolRegistry { enabled, workdir, limits, mcp: None }
+    }
+
+    pub fn with_mcp(mut self, mcp: Arc<McpManager>) -> Self {
+        self.mcp = Some(mcp);
+        self
     }
 
     pub fn specs(&self, allow_shell: bool) -> Vec<ToolSpec> {
@@ -90,11 +98,17 @@ impl ToolRegistry {
                 _ => {}
             }
         }
+        if let Some(mcp) = &self.mcp {
+            out.extend(mcp.specs());
+        }
         out
     }
 
     pub fn has_tool(&self, name: &str, allow_shell: bool) -> bool {
-        self.specs(allow_shell).iter().any(|t| t.name == name)
+        if self.specs(allow_shell).iter().any(|t| t.name == name) {
+            return true;
+        }
+        self.mcp.as_ref().map(|m| m.has_tool(name)).unwrap_or(false)
     }
 
     pub async fn execute(&self, name: &str, input: &Value, allow_shell: bool) -> ToolResult {
@@ -107,7 +121,10 @@ impl ToolRegistry {
             "write_file" => self.write_file(input),
             "edit_file" => self.edit_file(input),
             "web_fetch" => self.web_fetch(input).await,
-            _ => Err(format!("unknown tool `{name}`")),
+            _ => match &self.mcp {
+                Some(mcp) if mcp.has_tool(name) => mcp.call(name, input).await,
+                _ => Err(format!("unknown tool `{name}`")),
+            },
         };
         match res {
             Ok(content) => ToolResult { content: clip(&content, self.limits.tool_output_limit), is_error: false },
