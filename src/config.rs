@@ -311,7 +311,7 @@ impl Config {
     pub fn load(config_arg: Option<&Path>) -> Result<Self> {
         let path = Self::path(config_arg);
         if !path.exists() {
-            bail!("no config at {} — run `hx setup` or `hx init` first", path.display());
+            bail!("no config at {} — run `hx connect provider` or `hx init` first", path.display());
         }
         let raw = std::fs::read_to_string(&path)?;
         let cfg: Config = toml::from_str(&raw).map_err(|e| anyhow!("invalid config {}: {e}", path.display()))?;
@@ -329,7 +329,7 @@ impl Config {
 
     /// Serialize the full config to TOML with private permissions (0600 on Unix).
     pub fn save(path: &Path, cfg: &Config) -> Result<()> {
-        let mut out = String::from("# hx — written by `hx setup` (keep this file private; contains API key)\n");
+        let mut out = String::from("# hx — written by `hx connect` (keep this file private; contains API key)\n");
         out.push_str(&toml::to_string_pretty(cfg)?);
         write_private(path, &out)
     }

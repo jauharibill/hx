@@ -42,10 +42,10 @@ that package manager; `hx update` installs the release binary in place.
 ## Quick start
 
 ```sh
-hx setup           # interactive menu: provider/model, Telegram, Slack
-hx setup provider  # pick provider, paste API key, choose model
-hx setup telegram  # Telegram bot wizard (verifies token)
-hx setup slack     # Slack Socket Mode wizard (verifies tokens)
+hx connect           # interactive menu: provider/model, Telegram, Slack
+hx connect provider  # pick provider, paste API key, choose model
+hx connect telegram  # Telegram bot wizard (verifies token)
+hx connect slack     # Slack Socket Mode wizard (verifies tokens)
 hx doctor          # checks config, key, provider reachability
 hx run "say hi"    # one-shot
 hx chat            # interactive REPL: /help, /menu, /model, /update
@@ -53,7 +53,7 @@ hx update          # check GitHub release and install the latest binary
 hx update --check  # only report current vs latest
 ```
 
-`hx setup` (alias `hx connect`) opens a menu: provider/model, Telegram, Slack, both channels, or everything. `hx setup provider` connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx init` still writes the commented default template if you prefer editing manually.
+`hx connect` opens a menu: provider/model, Telegram, Slack, both channels, or everything. `hx connect provider` connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx init` still writes the commented default template if you prefer editing manually.
 
 ## Config (`~/.hx/config.toml`)
 
@@ -147,8 +147,8 @@ headers = { Authorization = "Bearer ..." }
 
 ```
 hx init [--force]                      write default config
-hx setup [provider|telegram|slack|channels|all] [--force]
-                                       interactive wizard; no target = menu (alias: hx connect)
+hx connect [provider|telegram|slack|channels|all] [--force]
+                                       interactive wizard; no target = menu
 hx [--mode plan|permission|full-access] <command>
 hx run [--session S] [--model M] TEXT  one-shot prompt (streams to stdout, tool log to stderr; asks in permission mode)
 hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /skills /mcp /stats /new /status /update /help /quit
@@ -170,7 +170,7 @@ Session keys: `cli:<name>` for chat/run `--session`, `run:<rand>` for throwaway 
 Fastest path: run the interactive wizard, then start the gateway.
 
 ```sh
-hx setup telegram      # or: hx setup slack, hx setup channels (both)
+hx connect telegram      # or: hx connect slack, hx connect channels (both)
 hx doctor
 hx --mode full-access serve --channel telegram   # or --mode plan for read-only
 ```

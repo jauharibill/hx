@@ -139,7 +139,7 @@ pub async fn run(cfg_arg: Option<&Path>, target: Option<SetupTarget>, force: boo
 }
 
 fn choose_target() -> Result<Option<SetupTarget>> {
-    println!("hx setup — provider and chat-channel setup\n");
+    println!("hx connect — provider and chat-channel setup\n");
     println!("  1) Provider / model / API key");
     println!("  2) Telegram channel");
     println!("  3) Slack channel");
@@ -550,7 +550,7 @@ fn print_summary(cfg: &Config) {
         if cfg.resolve(None).map(|m| !m.api_key.is_empty()).unwrap_or(false) {
             "set"
         } else {
-            "missing (run `hx setup provider` or set env)"
+            "missing (run `hx connect provider` or set env)"
         }
     );
     if cfg.telegram.enabled {
