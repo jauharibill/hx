@@ -1,0 +1,14 @@
+Origin: hx
+Label: hx
+Suite: stable
+Codename: stable
+Date: Mon, 21 Dec 2026 08:36:30 GMT
+Architectures: amd64
+Components: main
+Description: hx package repository
+MD5Sum:
+ 449af49987f61454ee8e5a2b900a2d95              761 main/binary-amd64/Packages
+ 7f4afd64d1a34867d6d40f4c3f105a1c              530 main/binary-amd64/Packages.gz
+SHA256:
+ 49c62cb5a177b1663c30e1a2fb03d896e87d4cdee9024132e74d0ae50fc3e3af              761 main/binary-amd64/Packages
+ 7083e9d7630eeba9f39d2180506ac4d7517de83b39964b53c20c03398761d59a              530 main/binary-amd64/Packages.gz
