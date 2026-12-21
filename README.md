@@ -138,6 +138,41 @@ prompts answered inline just above the input line. On a pipe or non-terminal
 stdout it degrades to plain lines, so `hx chat | tee log.txt` and CI keep
 working.
 
+### Log scopes and markup
+
+Every transcript line carries a scope, so the prompt, the answer, tool
+activity and system notes are visually distinct and line up in the same
+columns:
+
+```
+│ ▸ you   │ what does this stack trace mean?
+│   hx    │ It is a **NullPointerException** in `parse()`.
+│   hx    │
+│   hx    │ ```java
+│ ⎘ code  │ at Foo.parse(Foo.java:42)
+│ ⎘ code  │ ```
+│ → bash  │ cat build.log
+│ ✓ bash  │ 120 lines
+│ · sys   │ 1.2s · 2 steps · in 840 (cache 0) / out 96 tokens
+```
+
+| Scope | Gutter | Label | Colour |
+|---|---|---|---|
+| user prompt | `▸` | `you` | bright cyan, bold |
+| agent answer | | `hx` | default |
+| tool execution | `│` | `tool` | dim magenta |
+| code block | `⎘` | `code` | cyan |
+| system note | `·` | `sys` | dim |
+| error | `✗` | `err` | bold red |
+
+- The label column has a fixed width, so the vertical rule and the right
+  border always line up, no matter how long a line is.
+- `**bold**`, `*italic*` and `` `code` `` from the model are rendered as real
+  styling; fenced blocks (```` ``` ````) get their own scope. Markers that
+  have no partner stay literal, so `2 * 3 = 6` is never mangled.
+- On a pipe (no TTY) the same scopes are printed as `label │ body`, with the
+  markdown markers stripped.
+
 ### Command completion
 
 Typing `/` opens a completion popup above the input line listing every chat

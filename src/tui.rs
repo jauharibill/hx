@@ -81,23 +81,94 @@ pub fn matching_commands(input: &str) -> Vec<&'static SlashCommand> {
 }
 
 
-/// An entry in the transcript: plain text plus an optional SGR style code.
+/// Visual scope of a transcript entry. Drives colour, gutter and label so the
+/// prompt, the answer, tool logs and system notes are told apart at a glance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// What the user typed.
+    User,
+    /// The agent's answer (streamed).
+    Assistant,
+    /// Tool execution logs.
+    Tool,
+    /// Fenced code blocks from the model.
+    Code,
+    /// System notes: banner, usage footer, warnings.
+    System,
+    /// Failures.
+    Error,
+}
+
+impl Scope {
+    /// Gutter character printed before every line of this scope.
+    pub fn gutter(self) -> &'static str {
+        match self {
+            Scope::User => "▸",
+            Scope::Assistant => " ",
+            Scope::Tool => "│",
+            Scope::System => "·",
+            Scope::Code => "⎘",
+            Scope::Error => "✗",
+        }
+    }
+
+    /// Short label shown in the left column (fixed width, so scopes line up).
+    pub fn label(self) -> &'static str {
+        match self {
+            Scope::User => "you",
+            Scope::Assistant => "hx",
+            Scope::Tool => "tool",
+            Scope::System => "sys",
+            Scope::Code => "code",
+            Scope::Error => "err",
+        }
+    }
+
+    /// SGR code for the gutter + label.
+    pub fn sgr(self) -> &'static str {
+        match self {
+            Scope::User => "1;36",
+            Scope::Assistant => "",
+            Scope::Tool => "2;35",
+            Scope::System => "2",
+            Scope::Code => "36",
+            Scope::Error => "1;31",
+        }
+    }
+
+    /// SGR code for the body text.
+    pub fn body_sgr(self) -> &'static str {
+        match self {
+            Scope::User => "1",
+            Scope::Assistant => "",
+            Scope::Tool => "2",
+            Scope::System => "2",
+            Scope::Code => "36",
+            Scope::Error => "31",
+        }
+    }
+}
+
+/// An entry in the transcript: body text plus its scope.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogLine {
     pub text: String,
-    pub style: Option<String>,
+    pub scope: Scope,
+    /// True when this row continues the previous one (no gutter/label).
+    pub continuation: bool,
 }
 
 impl LogLine {
-    pub fn new(text: impl Into<String>, style: Option<&str>) -> Self {
-        LogLine { text: text.into(), style: style.map(str::to_string) }
+    pub fn new(text: impl Into<String>, scope: Scope) -> Self {
+        LogLine { text: text.into(), scope, continuation: false }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct Row {
     pub text: String,
-    pub style: Option<String>,
+    pub scope: Scope,
+    pub continuation: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -112,6 +183,10 @@ struct Inner {
     lines: Vec<LogLine>,
     /// Line currently being streamed (no trailing newline yet).
     partial: String,
+    /// Scope of the streamed line.
+    partial_scope: Option<Scope>,
+    /// True while inside a fenced code block.
+    in_code: bool,
     scroll: usize,
     content_rows: usize,
     busy: bool,
@@ -129,22 +204,79 @@ impl Transcript {
     }
 
     /// Append one logical line (wrapped later at render width) and re-pin to the bottom.
-    pub fn push(&self, text: impl Into<String>, style: Option<&str>) {
+    pub fn push(&self, text: impl Into<String>, scope: Scope) {
         let mut g = self.inner.lock().unwrap();
-        g.lines.push(LogLine::new(text, style));
+        g.lines.push(LogLine::new(text, scope));
     }
+
 
     /// Feed streamed text: complete rows become log lines, the tail stays as a
     /// partial row until a newline (or `finish_partial`) arrives.
     pub fn push_text(&self, chunk: &str) {
+        self.push_text_scoped(chunk, Scope::Assistant);
+    }
+
+    /// Like [`Transcript::push_text`] but with an explicit scope.
+    ///
+    /// Fenced code blocks are split into their own scope so they render as a
+    /// separate block instead of being mixed into the prose.
+    pub fn push_text_scoped(&self, chunk: &str, scope: Scope) {
         let mut g = self.inner.lock().unwrap();
-        for (i, part) in chunk.split('\n').enumerate() {
-            if i > 0 {
-                let done = std::mem::take(&mut g.partial);
-                g.lines.push(LogLine::new(done, None));
-            }
-            g.partial.push_str(part);
+        if g.partial_scope.is_none() {
+            g.partial_scope = Some(scope);
         }
+        let mut in_code = g.in_code;
+
+        let mut lines = chunk.split('\n').peekable();
+        while let Some(raw_line) = lines.next() {
+            // A line may open and/or close a fence; process it segment by segment.
+            let mut seg = raw_line;
+            loop {
+                let fence = seg.find("```");
+                let (before, after) = match fence {
+                    Some(p) => (&seg[..p], Some(&seg[p + 3..])),
+                    None => (seg, None),
+                };
+
+                if !before.is_empty() {
+                    g.partial.push_str(before);
+                }
+
+                let Some(rest) = after else { break };
+
+                if in_code {
+                    // closing fence: end of the code block
+                    let done = std::mem::take(&mut g.partial);
+                    if !done.trim().is_empty() {
+                        g.lines.push(LogLine::new(done, Scope::Code));
+                    }
+                    in_code = false;
+                    g.partial_scope = Some(scope);
+                } else {
+                    // opening fence: prose ends, code starts
+                    let done = std::mem::take(&mut g.partial);
+                    if !done.trim().is_empty() {
+                        let sc = g.partial_scope.unwrap_or(scope);
+                        g.lines.push(LogLine::new(done, sc));
+                    }
+                    in_code = true;
+                    g.partial_scope = Some(Scope::Code);
+                }
+
+                seg = rest;
+                if seg.is_empty() {
+                    break;
+                }
+            }
+
+            // The newline after this line terminates the row.
+            if lines.peek().is_some() {
+                let done = std::mem::take(&mut g.partial);
+                let sc = g.partial_scope.unwrap_or(scope);
+                g.lines.push(LogLine::new(done, sc));
+            }
+        }
+        g.in_code = in_code;
     }
 
     /// Flush a pending partial row into a normal line.
@@ -152,7 +284,10 @@ impl Transcript {
         let mut g = self.inner.lock().unwrap();
         if !g.partial.is_empty() {
             let done = std::mem::take(&mut g.partial);
-            g.lines.push(LogLine::new(done, None));
+            let sc = g.partial_scope.take().unwrap_or(Scope::Assistant);
+            g.lines.push(LogLine::new(done, sc));
+        } else {
+            g.partial_scope = None;
         }
     }
 
@@ -203,14 +338,16 @@ impl Transcript {
             for (i, part) in wrap_line(&line.text, width).into_iter().enumerate() {
                 rows.push(Row {
                     text: part,
-                    // continuation rows of a wrapped line stay unstyled
-                    style: if i == 0 { line.style.clone() } else { None },
+                    scope: line.scope,
+                    // only the first row of an entry carries the gutter/label
+                    continuation: line.continuation || i > 0,
                 });
             }
         }
         if !g.partial.is_empty() {
-            for part in wrap_line(&g.partial, width) {
-                rows.push(Row { text: part, style: None });
+            let sc = g.partial_scope.unwrap_or(Scope::Assistant);
+            for (i, part) in wrap_line(&g.partial, width).into_iter().enumerate() {
+                rows.push(Row { text: part, scope: sc, continuation: i > 0 });
             }
         }
         g.content_rows = rows.len();
@@ -347,6 +484,209 @@ pub fn truncate_display(s: &str, width: usize) -> String {
     }
     out.push('…');
     out
+}
+
+/// A styled span of text: either plain or bold.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Span {
+    Plain(String),
+    Bold(String),
+}
+
+impl Span {
+    pub fn text(&self) -> &str {
+        match self {
+            Span::Plain(t) | Span::Bold(t) => t,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_bold(&self) -> bool {
+        matches!(self, Span::Bold(_))
+    }
+}
+
+/// Parse lightweight markdown into spans.
+///
+/// Supported: `**bold**`, `*italic*`, `` `code` ``. Everything else stays
+/// literal, so a lone `*` or a stray backtick never eats the rest of a line.
+pub fn parse_spans(text: &str) -> Vec<Span> {
+    let mut spans: Vec<Span> = Vec::new();
+    let mut plain = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        // bold: **text**
+        if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            if let Some(end) = find_close(&chars, i + 2, &['*', '*']) {
+                let inner: String = chars[i + 2..end].iter().collect();
+                if !inner.is_empty() && !inner.contains('*') {
+                    if !plain.is_empty() {
+                        spans.push(Span::Plain(std::mem::take(&mut plain)));
+                    }
+                    spans.push(Span::Bold(inner));
+                    i = end + 2;
+                    continue;
+                }
+            }
+        }
+        // italic: *text*  (only when the pair is on the same line and the
+        // content has no spaces-only/marker leftovers)
+        if c == '*' {
+            if let Some(end) = find_close(&chars, i + 1, &['*']) {
+                let inner: String = chars[i + 1..end].iter().collect();
+                // Italic is only recognised for a single word without spaces:
+                // `*italic*` yes, but `2 * 3 = 6` must stay literal.
+                let sane = !inner.is_empty()
+                    && !inner.contains('*')
+                    && !inner.contains('\n')
+                    && !inner.contains(' ');
+                if sane {
+                    if !plain.is_empty() {
+                        spans.push(Span::Plain(std::mem::take(&mut plain)));
+                    }
+                    spans.push(Span::Bold(inner));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        // code: `text`
+        if c == '`' {
+            if let Some(end) = find_close(&chars, i + 1, &['`']) {
+                let inner: String = chars[i + 1..end].iter().collect();
+                if !inner.is_empty() {
+                    if !plain.is_empty() {
+                        spans.push(Span::Plain(std::mem::take(&mut plain)));
+                    }
+                    spans.push(Span::Bold(inner));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        plain.push(c);
+        i += 1;
+    }
+    if !plain.is_empty() {
+        spans.push(Span::Plain(plain));
+    }
+    if spans.is_empty() {
+        spans.push(Span::Plain(String::new()));
+    }
+    spans
+}
+
+/// Index of the closing marker sequence, honouring backslash escapes.
+fn find_close(chars: &[char], from: usize, close: &[char]) -> Option<usize> {
+    let mut i = from;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if close.len() == 1 && chars[i] == close[0] {
+            return Some(i);
+        }
+        if close.len() == 2 && i + 1 < chars.len() && chars[i] == close[0] && chars[i + 1] == close[1] {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Render spans to a plain string (used for piped output, no ANSI).
+pub fn spans_plain(spans: &[Span]) -> String {
+    spans.iter().map(|s| s.text()).collect()
+}
+
+/// Render spans to ANSI text; `base` is the SGR code applied to plain spans.
+pub fn spans_ansi(spans: &[Span], base: &str) -> String {
+    let mut out = String::new();
+    for s in spans {
+        match s {
+            Span::Plain(t) => {
+                if base.is_empty() {
+                    out.push_str(t);
+                } else {
+                    out.push_str(&format!("\x1b[{base}m{t}\x1b[0m"));
+                }
+            }
+            Span::Bold(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                out.push_str(&format!("\x1b[1m{t}\x1b[0m"));
+            }
+        }
+    }
+    out
+}
+
+/// Trim a span list to `width` visible cells, keeping bold/plain structure.
+pub fn trim_spans(spans: &[Span], width: usize) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    let mut used = 0usize;
+    for span in spans {
+        if used >= width {
+            break;
+        }
+        let mut kept = String::new();
+        for ch in span.text().chars() {
+            let w = ch.width().unwrap_or(1);
+            if used + w > width {
+                break;
+            }
+            used += w;
+            kept.push(ch);
+        }
+        if !kept.is_empty() {
+            match span {
+                Span::Plain(_) => out.push(Span::Plain(kept)),
+                Span::Bold(_) => out.push(Span::Bold(kept)),
+            }
+        }
+    }
+    out
+}
+
+/// Strip markdown markers from text for plain output.
+///
+/// Streaming splits the reply into chunks, so a `*` may arrive in one chunk
+/// and its partner in the next. This removes the markers without pairing them.
+pub fn strip_markdown(text: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            // drop the backticks, keep the content
+            i += 1;
+            continue;
+        }
+        if chars[i] == '*' {
+            // collapse runs of '*' (2 = bold, 1 = italic) into nothing
+            while i < chars.len() && chars[i] == '*' {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Format one line for plain (non-TUI) output: `label │ body`.
+/// Keeps the piped mode readable without any ANSI escapes.
+pub fn scope_prefix(scope: Scope, text: &str) -> String {
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    let label = scope.label();
+    format!("{label} │ {}", strip_markdown(text))
 }
 
 /// One-line input buffer with a byte cursor.
@@ -643,23 +983,68 @@ impl Live {
         };
         if box_h >= 2 {
             queue!(out, MoveTo(0, 1), Print(self.dim(&border(&box_title))))?;
+            // Left column: gutter + right-aligned scope label, then a separator.
+            // Width is fixed so every scope lines up in the same columns.
+            // gutter + space + label + space + separator + space
+            let label_w = 6usize;
+            let head_w = label_w + 3;
+            let body_w = inner_w.saturating_sub(head_w);
             for r in 0..inner_h {
                 let y = 2 + r as u16;
                 queue!(out, MoveTo(0, y), Print(self.dim("│")))?;
-                let (text, style) = match snap.rows.get(r) {
-                    Some(row) => (row.text.as_str(), row.style.as_deref()),
-                    None => ("", None),
+                let row = snap.rows.get(r);
+                let (text, scope, cont) = match row {
+                    Some(row) => (row.text.as_str(), row.scope, row.continuation),
+                    None => ("", Scope::System, true),
                 };
-                let clipped = truncate_display(text, inner_w);
-                let painted = match style {
-                    Some(code) if self.color && !clipped.is_empty() => self.sgr(code, &clipped),
-                    _ => clipped.clone(),
+                if cont || text.trim().is_empty() {
+                    // continuation/blank row: no gutter or label, just the bar
+                    queue!(
+                        out,
+                        Print(" ".repeat(head_w - 1)),
+                        Print(self.dim("│")),
+                        Print(" ")
+                    )?;
+                } else {
+                    let gutter = scope.gutter();
+                    let label = scope.label();
+                    let pad = label_w.saturating_sub(display_width(label) + 1);
+                    let code = scope.sgr();
+                    let head = format!("{gutter} {label}");
+                    let painted_head = if self.color && !code.is_empty() {
+                        format!("\x1b[{}m{head}\x1b[0m", code)
+                    } else {
+                        head.clone()
+                    };
+                    queue!(
+                        out,
+                        Print(painted_head),
+                        Print(" ".repeat(pad)),
+                        Print(self.dim("│")),
+                        Print(" ")
+                    )?;
+                }
+                // Body: light markdown (bold/italic/code) with the scope colour
+                // as the base style; padding is measured on visible width so the
+                // right border always lines up.
+                let spans = parse_spans(text);
+                let plain = spans_plain(&spans);
+                let clipped = truncate_display(&plain, body_w);
+                let body_code = scope.body_sgr();
+                let painted = if self.color && !clipped.is_empty() {
+                    let styled = spans_ansi(&spans, body_code);
+                    // re-apply the clip on the styled string by trimming spans
+                    let trimmed: Vec<Span> = trim_spans(&spans, body_w);
+                    let _ = styled;
+                    spans_ansi(&trimmed, body_code)
+                } else {
+                    clipped.clone()
                 };
                 let w = display_width(&clipped);
                 queue!(
                     out,
                     Print(painted),
-                    Print(" ".repeat(inner_w.saturating_sub(w))),
+                    Print(" ".repeat(body_w.saturating_sub(w))),
                     Print(self.dim("│"))
                 )?;
             }
@@ -1024,7 +1409,7 @@ mod tests {
     fn transcript_scrolls_within_content() {
         let t = Transcript::new();
         for i in 0..20 {
-            t.push(format!("line {i}"), None);
+            t.push(format!("line {i}"), Scope::Assistant);
         }
         let snap = t.snapshot(40, 5);
         assert_eq!(snap.scroll, 0);
@@ -1041,9 +1426,75 @@ mod tests {
     }
 
     #[test]
+    fn parse_spans_handles_bold_italic_and_code() {
+        let spans = parse_spans("plain **bold** text");
+        assert_eq!(spans_plain(&spans), "plain bold text");
+        assert!(spans.iter().any(|s| s.is_bold() && s.text() == "bold"));
+
+        let spans = parse_spans("a `code` b");
+        assert_eq!(spans_plain(&spans), "a code b");
+        assert!(spans.iter().any(|s| s.is_bold() && s.text() == "code"));
+
+        let spans = parse_spans("*italic*");
+        assert_eq!(spans_plain(&spans), "italic");
+
+        // unmatched markers stay literal
+        let spans = parse_spans("2 * 3 = 6 and ** unmatched");
+        assert_eq!(spans_plain(&spans), "2 * 3 = 6 and ** unmatched");
+        assert!(!spans.iter().any(|s| s.is_bold()));
+    }
+
+    #[test]
+    fn spans_ansi_marks_bold() {
+        let spans = parse_spans("**hi**");
+        let ansi = spans_ansi(&spans, "2");
+        assert!(ansi.contains("\x1b[1mhi\x1b[0m"), "{ansi:?}");
+    }
+
+    #[test]
+    fn trim_spans_respects_width() {
+        let spans = parse_spans("**bold** tail");
+        let trimmed = trim_spans(&spans, 4);
+        assert_eq!(spans_plain(&trimmed), "bold");
+    }
+
+    #[test]
+    fn strip_markdown_removes_markers_anywhere() {
+        assert_eq!(strip_markdown("**bold** and *italic*"), "bold and italic");
+        assert_eq!(strip_markdown("`code` here"), "code here");
+        // markers split across chunks are still removed
+        assert_eq!(strip_markdown("bo"), "bo");
+        assert_eq!(strip_markdown("*ld*"), "ld");
+        // arithmetic keeps its asterisks out of the way
+        assert_eq!(strip_markdown("2 * 3 = 6"), "2  3 = 6");
+    }
+
+    #[test]
+    fn scope_metadata_differs_per_scope() {
+        assert_ne!(Scope::User.gutter(), Scope::Tool.gutter());
+        assert_eq!(Scope::User.label(), "you");
+        assert_eq!(Scope::Tool.label(), "tool");
+        assert_eq!(Scope::Code.label(), "code");
+        assert_ne!(Scope::Tool.sgr(), Scope::User.sgr());
+        assert!(Scope::Error.sgr().contains("31"));
+    }
+
+    #[test]
+    fn transcript_splits_code_blocks_into_own_scope() {
+        let t = Transcript::new();
+        t.push_text_scoped("before\n```\nlet x = 1;\n```\nafter\n", Scope::Assistant);
+        let snap = t.snapshot(40, 10);
+        let scopes: Vec<Scope> = snap.rows.iter().map(|r| r.scope).collect();
+        assert!(scopes.contains(&Scope::Code), "{scopes:?}");
+        assert!(scopes.contains(&Scope::Assistant), "{scopes:?}");
+        let texts: Vec<&str> = snap.rows.iter().map(|r| r.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains("let x = 1;")), "{texts:?}");
+    }
+
+    #[test]
     fn transcript_wraps_long_lines_before_scrolling() {
         let t = Transcript::new();
-        t.push("x".repeat(100), None);
+        t.push("x".repeat(100), Scope::Assistant);
         let snap = t.snapshot(20, 10);
         assert_eq!(snap.rows.len(), 5, "100 cells / 20 per row");
     }

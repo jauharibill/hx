@@ -3,6 +3,7 @@ use crate::config::ResolvedModel;
 use crate::engine::Engine;
 use crate::guard::{self, PermissionMode};
 use crate::model::Part;
+use crate::tui::Scope;
 use crate::tui::display_width;
 use crate::{setup, update};
 use anyhow::Result;
@@ -70,19 +71,27 @@ struct Repl {
 impl Repl {
     /// Emit one log line to the transcript (TUI) or straight to stdout (piped).
     fn say(&self, line: impl Into<String>) {
+        self.say_scoped(line, Scope::System);
+    }
+
+    /// Emit one log line with an explicit scope (drives colour + gutter).
+    fn say_scoped(&self, line: impl Into<String>, scope: Scope) {
         let line = line.into();
-        self.transcript.push(line.clone(), None);
+        self.transcript.push(line.clone(), scope);
         if self.live.is_none() {
-            println!("{line}");
+            println!("{}", crate::tui::scope_prefix(scope, &line));
         }
     }
 
     fn banner(&self) {
-        self.say(format!("{}", self.paint("1", "hx chat")));
-        self.say(format!("  {} {}", self.paint("2", "session"), self.key));
-        self.say(format!("  {} {}", self.paint("2", "model  "), self.current.describe()));
-        self.say(format!("  {} {}", self.paint("2", "mode   "), self.engine.mode()));
-        self.say(format!("  {}", self.paint("2", "/help commands · /menu menu · /model switch model · /mode guardrails")));
+        self.say_scoped("hx chat", Scope::System);
+        self.say_scoped(format!("session  {}", self.key), Scope::System);
+        self.say_scoped(format!("model    {}", self.current.describe()), Scope::System);
+        self.say_scoped(format!("mode     {}", self.engine.mode()), Scope::System);
+        self.say_scoped(
+            "commands /help · /menu · /model · /mode · /image — or just type a task",
+            Scope::System,
+        );
         self.say("");
     }
 
@@ -92,10 +101,6 @@ impl Repl {
 
     async fn main_loop(&mut self) -> Result<()> {
         loop {
-            if self.live.is_none() {
-                print!("\n{} ", self.paint("36", "›"));
-                std::io::stdout().flush()?;
-            }
             let next = self.read_input("›").await?;
             let line = match next {
                 crate::tui::PromptResult::Line(l) => l,
@@ -556,29 +561,43 @@ impl Repl {
                             path.display()
                         );
                     }
-                    Err(e) => self.say(format!("image error: {e}")),
+                    Err(e) => self.say_scoped(format!("image error: {e}"), Scope::Error),
                 }
             }
         } else if !names.is_empty() {
-            self.say(format!("[hx image] {}", names.join(", ")));
+            self.say_scoped(format!("image  {}", names.join(", ")), Scope::Tool);
         }
-        self.say(format!("{} {input}", self.paint("36", "›")));
+        let shown = input.trim_start_matches('\u{203a}').trim_start();
+        if self.live.is_none() {
+            // piped: the prompt line already shows the text
+            self.transcript.push(shown.to_string(), Scope::User);
+        } else {
+            self.say_scoped(shown.to_string(), Scope::User);
+        }
 
         let transcript = self.transcript.clone();
+        let piped = self.live.is_none();
         let mut emit = move |ev: AgentEvent| match ev {
-            AgentEvent::TextDelta(t) => transcript.push_text(&t),
+            AgentEvent::TextDelta(t) => {
+                transcript.push_text(&t);
+                // In piped mode there is no renderer, so mirror the stream to stdout.
+                if piped {
+                    print!("{}", crate::tui::strip_markdown(&t));
+                    let _ = std::io::stdout().flush();
+                }
+            }
             AgentEvent::ToolStart { name } => {
                 transcript.finish_partial();
-                transcript.push(format!("[hx → {name}]"), Some("2"));
+                transcript.push(format!("→ {name}"), Scope::Tool);
             }
             AgentEvent::ToolEnd { name, ok, preview } => {
                 transcript.finish_partial();
                 let mark = if ok { "✓" } else { "✗" };
-                transcript.push(format!("[hx {mark} {name}] {preview}"), Some("2"));
+                transcript.push(format!("{mark} {name}  {preview}"), Scope::Tool);
             }
             AgentEvent::Warning(w) => {
                 transcript.finish_partial();
-                transcript.push(format!("[hx] {w}"), Some("33"));
+                transcript.push(w, Scope::Error);
             }
         };
 
@@ -602,7 +621,7 @@ impl Repl {
                 let u = &o.usage;
                 let cache_pct = if u.input == 0 { 0.0 } else { u.cache_read as f64 / u.input as f64 * 100.0 };
                 let footer = format!(
-                    "[hx] {:.1}s · {} steps · in {} (cache {}) / out {} tokens · cache {:.0}%",
+                    "{:.1}s · {} steps · in {} (cache {}) / out {} tokens · cache {:.0}%",
                     o.elapsed.as_secs_f32().max(0.1),
                     o.steps,
                     fmt_count(u.input as i64),
@@ -610,24 +629,21 @@ impl Repl {
                     fmt_count(u.output as i64),
                     cache_pct
                 );
-                self.say(format!("\n{}", self.paint("2", &footer)));
+                self.say_scoped(footer, Scope::System);
                 if o.truncated {
-                    self.say(format!(
-                        "{}",
-                        self.paint("33", "[hx] a reply was cut off at max_tokens — raise [limits] max_tokens if this repeats")
-                    ));
+                    self.say_scoped(
+                        "reply cut off at max_tokens — raise [limits] max_tokens if this repeats",
+                        Scope::Error,
+                    );
                 }
                 if o.step_limit_hit {
-                    self.say(format!(
-                        "{}",
-                        self.paint(
-                            "33",
-                            "[hx] step limit hit — the job may be unfinished. Type \"lanjut\" to continue."
-                        )
-                    ));
+                    self.say_scoped(
+                        "step limit hit — the job may be unfinished. Type \"lanjut\" to continue.",
+                        Scope::Error,
+                    );
                 }
             }
-            Err(e) => self.say(format!("\nhx error: {e:#}")),
+            Err(e) => self.say_scoped(format!("error: {e:#}"), Scope::Error),
         }
     }
 }
