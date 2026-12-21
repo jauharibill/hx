@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a Debian package for hx: python3 scripts/deb.py v0.3.0
+"""Build a Debian package for hx: python3 scripts/deb.py v0.4.0
 
 Writes dist/hx_<version>_amd64.deb from the release binary at
 target/release/hx (run `cargo build --release` first). Only the standard
@@ -133,7 +133,7 @@ def build(version, debarch, binary_path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("tag", help="release tag, for example v0.3.0")
+    ap.add_argument("tag", help="release tag, for example v0.4.0")
     ap.add_argument("--arch", default="amd64", help="Debian architecture (default amd64)")
     ap.add_argument("--binary", default=os.path.join(ROOT, "target", "release", "hx"),
                     help="path to the built hx binary")

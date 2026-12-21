@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build release artifacts for a tag: sh scripts/release.sh v0.3.0
+# Build release artifacts for a tag: sh scripts/release.sh v0.4.0
 # Output: dist/hx_<version>_linux_amd64.tar.gz, dist/hx-linux-x86_64 (+ .sha256),
 # dist/checksums.txt, dist/*.deb and the apt repository in dist/apt (signed
 # with the "hx apt" GPG key, or unsigned with HX_APT_UNSIGNED=1).

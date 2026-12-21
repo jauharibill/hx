@@ -1,6 +1,6 @@
 [package]
 name = "hx"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "hx — lean multi-model agent harness with CLI and chat channels"
 
