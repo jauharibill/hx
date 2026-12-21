@@ -1,0 +1,134 @@
+# hx
+
+Lean multi-model agent harness in Rust: one CLI binary, chat channels (Telegram / Slack), and token-efficient agent loop.
+
+Built as a faster, cheaper alternative to heavyweight Python gateways: no framework, no auxiliary LLM calls, stable prompt prefix for provider prompt caching, and local pruning of old tool output.
+
+## Build & install
+
+```sh
+cargo build --release
+cp target/release/hx ~/.local/bin/hx
+```
+
+Requires Rust stable. Single binary (~9 MB), no runtime dependencies.
+
+## Quick start
+
+```sh
+hx init            # writes ~/.hx/config.toml (chmod 600 it)
+# edit ~/.hx/config.toml: model, base_url, api_key (or export HX_API_KEY)
+hx doctor          # checks config, key, provider reachability
+hx run "say hi"    # one-shot
+hx chat            # interactive REPL
+```
+
+## Config (`~/.hx/config.toml`)
+
+| Section | What it does |
+|---|---|
+| `[model]` | `provider` (`openai_compat` or `anthropic`), `model`, `base_url`, `api_key` / `api_key_env`, `stream_usage` |
+| `[limits]` | `context_budget` (default 80k tokens), `tool_output_limit` (chars), `max_steps`, `max_tokens`, `bash_timeout_secs` |
+| `[tools]` | `enabled` list (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`), `allow_shell`, `allow_shell_in_serve`, `workdir` |
+| `[telegram]` | `enabled`, `bot_token` / `bot_token_env`, `allow_users` (numeric ids, empty = anyone) |
+| `[slack]` | `enabled`, `bot_token` / `app_token` (+ `_env`), `allow_users`, `require_mention` |
+| `[[preset]]` | named models: `hx run --model opus "..."` or `/model opus` in chat |
+
+Any OpenAI-compatible endpoint works: LiteLLM / aswap proxy (`http://127.0.0.1:8787/v1`, model `round-robin`), OpenRouter, DeepSeek, Groq, Ollama, etc. `anthropic` provider talks to the native Messages API (with `cache_control`).
+
+`--config <path>` or `$HX_CONFIG` overrides the config path; `$HX_STATE_DB` overrides the SQLite path.
+
+## CLI
+
+```
+hx init [--force]                      write default config
+hx run [--session S] [--model M] TEXT  one-shot prompt (streams to stdout, tool log to stderr)
+hx chat [--session S] [--model M]      REPL: /new /model [name] /stats /quit
+hx serve [--channel telegram|slack|all] [--model M]
+hx models                              list default + presets, key present?
+hx sessions                            sessions with msgs/turns/tokens/cache%
+hx stats [--session KEY]               token totals + cache hit rate
+hx reset --session KEY                 clear a session's history
+hx doctor                              config + reachability probe
+```
+
+Session keys: `cli:<name>` for chat/run `--session`, `run:<rand>` for throwaway runs, `tg:<chat_id>` for Telegram, `slack:<channel>[:<thread_ts>]` for Slack.
+
+## Channels
+
+### Telegram
+
+1. Create a bot with @BotFather, copy the token.
+2. In `~/.hx/config.toml`:
+   ```toml
+   [telegram]
+   enabled = true
+   bot_token_env = "HX_TELEGRAM_TOKEN"   # or bot_token = "..."
+   allow_users = [123456789]             # your numeric Telegram user id
+   ```
+3. `export HX_TELEGRAM_TOKEN=...` and run `hx serve --channel telegram`.
+
+Uses Bot API long polling (`getUpdates`), no public IP/webhook needed. Each chat is its own session; replies are chunked at 4000 chars. Shell tool is disabled in serve mode unless `tools.allow_shell_in_serve = true`.
+
+### Slack (Socket Mode)
+
+1. Create a Slack app (from scratch) for your workspace.
+2. Enable **Socket Mode** → generate an app-level token with `connections:write` (`xapp-...`).
+3. Bot token scopes: `chat:write`, `app_mentions:read`, `channels:history`, `groups:history`, `im:history`, `mpim:history`.
+4. Event subscriptions: `message.channels`, `message.groups`, `message.im`, `message.mpim`. Install the app to the workspace and copy the bot token (`xoxb-...`).
+5. In `~/.hx/config.toml`:
+   ```toml
+   [slack]
+   enabled = true
+   app_token_env = "HX_SLACK_APP_TOKEN"
+   bot_token_env = "HX_SLACK_BOT_TOKEN"
+   allow_users = ["U01234567"]   # empty = anyone in the workspace
+   require_mention = true        # in channels; DMs are always answered
+   ```
+6. `export HX_SLACK_APP_TOKEN=xapp-... HX_SLACK_BOT_TOKEN=xoxb-...` and run `hx serve --channel slack`.
+
+DMs get their own session; channel threads share a session per thread and replies go in-thread. Messages from bots are ignored; duplicate events are de-duplicated.
+
+### Autostart (macOS launchd example)
+
+```sh
+cat > ~/Library/LaunchAgents/com.bill.hx.serve.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.bill.hx.serve</string>
+  <key>ProgramArguments</key><array><string>/Users/bill/.local/bin/hx</string><string>serve</string></array>
+  <key>EnvironmentVariables</key><dict>
+    <key>HX_TELEGRAM_TOKEN</key><string>...</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>/tmp/hx-serve.err.log</string>
+</dict></plist>
+PLIST
+launchctl load ~/Library/LaunchAgents/com.bill.hx.serve.plist
+```
+
+## How it saves tokens & time
+
+- **Stable prompt prefix** — system prompt is fixed per workdir; tools come after system, history after tools. Anthropic gets explicit `cache_control` breakpoints (system, last tool, last message); OpenAI-compatible providers cache automatically. `hx stats` shows the cache hit rate.
+- **Local pruning, no LLM compaction** — when a session exceeds `limits.context_budget`, the oldest tool results are collapsed to a one-line marker (last 4 kept). No summarization call is ever made.
+- **Tool output cap** — each tool result is clipped to `limits.tool_output_limit` chars (head + tail).
+- **Minimal core** — small system prompt, 5 small tools, no memory/title/telemetry LLM calls, no background agents.
+- **Lean process** — Rust single binary; SQLite (WAL) in `~/.hx/state.db`.
+
+## Layout
+
+```
+src/main.rs        CLI (clap) — init/run/chat/serve/models/sessions/stats/reset/doctor
+src/config.rs      config.toml load/resolve (defaults, presets, env keys)
+src/model.rs       normalized Message / Part / ToolSpec / Usage
+src/provider/      Provider trait + anthropic.rs (Messages API SSE) + openai.rs (Chat Completions SSE)
+src/agent.rs       agent loop, tool rounds, prune_history, default_system
+src/tools.rs       bash / read_file / write_file / edit_file / web_fetch
+src/session.rs     SQLite store: sessions, messages, usage
+src/engine.rs      ties config + provider + agent + store for a session key
+src/channel/       channel kit (per-session locks, chunking) + telegram.rs + slack.rs
+```
+
+Tests: `cargo test` (unit tests for pruning, clipping, chunking, message conversion, config parsing).

@@ -1,0 +1,122 @@
+pub mod slack;
+pub mod telegram;
+
+use crate::agent::AgentEvent;
+use crate::engine::Engine;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+/// Serialize processing per session key so channel messages don't interleave.
+pub struct KeyLocks {
+    map: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+}
+
+impl KeyLocks {
+    pub fn new() -> Self {
+        KeyLocks { map: Mutex::new(HashMap::new()) }
+    }
+
+    pub async fn lock(&self, key: &str) -> OwnedMutexGuard<()> {
+        let arc = self
+            .map
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone();
+        arc.lock_owned().await
+    }
+}
+
+impl Default for KeyLocks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Shared plumbing for channel handlers.
+pub struct ChannelKit {
+    pub engine: Arc<Engine>,
+    pub locks: Arc<KeyLocks>,
+}
+
+impl ChannelKit {
+    /// Handle one inbound user message: run the agent turn and return reply chunks.
+    pub async fn handle(&self, session_key: &str, model_name: Option<&str>, text: &str) -> Vec<String> {
+        let _guard = self.locks.lock(session_key).await;
+        let mut reply = String::new();
+        let outcome = self
+            .engine
+            .turn(session_key, model_name, text, &mut |ev| {
+                if let AgentEvent::TextDelta(t) = ev {
+                    reply.push_str(&t);
+                }
+            })
+            .await;
+        let reply = match outcome {
+            Ok(o) => {
+                let mut r = reply.trim().to_string();
+                if r.is_empty() {
+                    r = "(empty reply)".into();
+                }
+                let u = &o.usage;
+                let cache_pct = if u.input == 0 { 0.0 } else { u.cache_read as f64 / u.input as f64 * 100.0 };
+                r.push_str(&format!(
+                    "\n\n· {}s · {} steps · in {}/out {} tokens · cache {:.0}%",
+                    o.elapsed.as_secs_f32().max(0.1),
+                    o.steps,
+                    u.input,
+                    u.output,
+                    cache_pct
+                ));
+                r
+            }
+            Err(e) => format!("hx error: {e:#}"),
+        };
+        chunk_text(&reply, 4000)
+    }
+}
+
+pub fn chunk_text(s: &str, size: usize) -> Vec<String> {
+    if s.len() <= size {
+        return vec![s.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let mut n = size.min(rest.len());
+        while n > 0 && !rest.is_char_boundary(n) {
+            n -= 1;
+        }
+        // prefer splitting at a newline
+        let cut = rest[..n].rfind('\n').map(|i| i + 1).filter(|i| *i > size / 2).unwrap_or(n);
+        out.push(rest[..cut].trim_end().to_string());
+        rest = &rest[cut..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_short() {
+        let v = chunk_text("hi", 10);
+        assert_eq!(v, vec!["hi".to_string()]);
+    }
+
+    #[test]
+    fn chunk_splits_and_keeps_all_text() {
+        let s = "alpha\nbeta\ngamma\ndelta";
+        let v = chunk_text(s, 6);
+        assert!(v.len() > 1);
+        assert!(v.iter().all(|c| c.len() <= 6));
+        let joined: String = v.join("
+");
+        for word in ["alpha", "beta", "gamma", "delta"] {
+            assert!(joined.contains(word), "missing {word} in {joined}");
+        }
+    }
+}
