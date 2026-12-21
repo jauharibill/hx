@@ -4,14 +4,40 @@ Lean multi-model agent harness in Rust: one CLI binary, chat channels (Telegram 
 
 Built as a faster, cheaper alternative to heavyweight Python gateways: no framework, no auxiliary LLM calls, stable prompt prefix for provider prompt caching, and local pruning of old tool output.
 
-## Build & install
+## Install
+
+Homebrew (Linux x86_64):
+
+```sh
+brew install jauharibill/tap/hx
+brew upgrade jauharibill/tap/hx   # later, to update
+```
+
+Debian or Ubuntu (apt repository, Linux x86_64):
+
+```sh
+curl -fsSL https://jauharibill.github.io/hx/deb/hx.asc \
+  | sudo tee /usr/share/keyrings/hx.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/hx.gpg] https://jauharibill.github.io/hx/deb stable main" \
+  | sudo tee /etc/apt/sources.list.d/hx.list
+sudo apt update && sudo apt install hx
+sudo apt install --only-upgrade hx   # later, to update
+```
+
+Release binaries and `.deb` packages are on the
+[releases page](https://github.com/jauharibill/hx/releases/latest), with
+SHA-256 checksums in `checksums.txt`.
+
+Build from source:
 
 ```sh
 cargo build --release
 cp target/release/hx ~/.local/bin/hx
 ```
 
-Requires Rust stable. Single binary (~9 MB), no runtime dependencies.
+Requires Rust stable. Single binary, no runtime dependencies beyond libc and
+`ca-certificates`. If `hx` was installed by apt or Homebrew, upgrade it with
+that package manager; `hx update` installs the release binary in place.
 
 ## Quick start
 
@@ -216,6 +242,12 @@ src/tools.rs       bash / read_file / write_file / edit_file / web_fetch + MCP t
 src/session.rs     SQLite store: sessions, messages, usage
 src/engine.rs      ties config + provider + agent + store for a session key
 src/channel/       channel kit (per-session locks, chunking) + telegram.rs + slack.rs
+scripts/           release.sh + deb.py + apt.py (tarball, raw binary, .deb, signed apt repo)
+LICENSE            MIT
 ```
 
 Tests: `cargo test` (unit tests for pruning, clipping, chunking, message conversion, config parsing, guardrails/permission modes, skills, MCP stdio/HTTP mock servers).
+
+## License
+
+MIT — see `LICENSE`.
