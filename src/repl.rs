@@ -336,25 +336,29 @@ impl Repl {
             println!("{}", self.paint("1", "hx menu"));
             println!("  1) Switch model");
             println!("  2) Show current model & presets");
-            println!("  3) Session stats");
-            println!("  4) New session (clear history)");
-            println!("  5) Check & install update");
-            println!("  6) Help");
-            println!("  7) Quit");
+            println!("  3) Skills");
+            println!("  4) MCP servers & tools");
+            println!("  5) Session stats");
+            println!("  6) New session (clear history)");
+            println!("  7) Check & install update");
+            println!("  8) Help");
+            println!("  9) Quit");
             println!("  0) Back to chat");
             let Some(choice) = self.prompt("menu › ").await? else { return Ok(false) };
             match choice.trim() {
                 "1" => self.pick_model().await?,
                 "2" => self.print_models(),
-                "3" => self.show_stats().await?,
-                "4" => self.reset_session().await?,
-                "5" => {
+                "3" => self.print_skills(),
+                "4" => self.print_mcp().await?,
+                "5" => self.show_stats().await?,
+                "6" => self.reset_session().await?,
+                "7" => {
                     if let Err(e) = update::run(false, false).await {
                         eprintln!("update error: {e:#}");
                     }
                 }
-                "6" => self.print_help(),
-                "7" => {
+                "8" => self.print_help(),
+                "9" => {
                     println!("bye");
                     return Ok(true);
                 }

@@ -77,6 +77,10 @@ enum Cmd {
     },
     /// List configured models / presets
     Models,
+    /// List discovered skills
+    Skills,
+    /// List MCP servers and their tools
+    Mcp,
     /// List sessions with token usage
     Sessions,
     /// Token usage stats (all sessions or one)
@@ -116,6 +120,8 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Cmd::Setup { force } => setup::run(cfg_arg, force).await,
         Cmd::Models => cmd_models(cfg_arg),
+        Cmd::Skills => cmd_skills(cfg_arg),
+        Cmd::Mcp => cmd_mcp(cfg_arg).await,
         Cmd::Sessions => cmd_sessions(),
         Cmd::Stats { session } => cmd_stats(session.as_deref()),
         Cmd::Reset { session } => cmd_reset(&session),
@@ -143,6 +149,46 @@ fn cmd_models(cfg_arg: Option<&std::path::Path>) -> Result<()> {
         println!("preset   {}  key:{}", r.describe(), if r.api_key.is_empty() { "missing" } else { "ok" });
     }
     println!("\nuse: hx run --model <preset|model-id> \"...\"  or  /model <name> in chat");
+    Ok(())
+}
+
+fn cmd_skills(cfg_arg: Option<&std::path::Path>) -> Result<()> {
+    let cfg = Config::load(cfg_arg)?;
+    if !cfg.skills.enabled {
+        println!("skills disabled in config ([skills] enabled = false)");
+        return Ok(());
+    }
+    let workdir = if cfg.tools.workdir.is_empty() {
+        std::env::current_dir()?
+    } else {
+        PathBuf::from(&cfg.tools.workdir)
+    };
+    let found = skills::discover(&workdir, &cfg.skills);
+    if found.is_empty() {
+        println!(
+            "no skills found (put SKILL.md in ~/.hx/skills/<name>/ or {}/.hx/skills/<name>/)",
+            workdir.display()
+        );
+        return Ok(());
+    }
+    for s in found {
+        println!("{}: {}\n  {}", s.name, s.description, s.path.display());
+    }
+    Ok(())
+}
+
+async fn cmd_mcp(cfg_arg: Option<&std::path::Path>) -> Result<()> {
+    let cfg = Config::load(cfg_arg)?;
+    let manager = mcp::McpManager::connect(&cfg.mcp.servers).await;
+    for line in manager.summary_lines() {
+        println!("{line}");
+    }
+    if !manager.tools().is_empty() {
+        println!("tools:");
+        for t in manager.tools() {
+            println!("  {} <- {}/{}", t.name, t.server, t.raw_name);
+        }
+    }
     Ok(())
 }
 

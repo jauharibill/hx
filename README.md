@@ -101,6 +101,8 @@ hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /s
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
+hx skills                              list discovered skills (~/.hx/skills, project)
+hx mcp                                 connect configured MCP servers and list tools
 hx sessions                            sessions with msgs/turns/tokens/cache%
 hx stats [--session KEY]               token totals + cache hit rate
 hx reset --session KEY                 clear a session's history
