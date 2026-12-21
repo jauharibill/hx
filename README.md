@@ -29,7 +29,11 @@ Release binaries and `.deb` packages are on the
 SHA-256 checksums in `checksums.txt`. Every release also ships the signed apt
 tree as release assets (`hx.asc`, `InRelease`, `Release`, `Release.gpg`,
 `Packages`, `Packages.gz`, and the `.deb`), so a mirror or air-gapped setup can
-point `apt` at the release download instead of the hosted repo.
+point `apt` at the release download instead of the hosted repo. Linux assets
+(`hx-linux-x86_64`, tarball, `.deb`) come from `scripts/release.sh` on the
+homeserver; macOS assets (`hx-macos-aarch64`, `hx-macos-x86_64`) are built on a
+Mac with `scripts/release-macos.sh` and uploaded to the same release, which is
+what makes `hx update` work on macOS.
 
 Build from source:
 
@@ -375,7 +379,7 @@ src/tools.rs       bash / read_file / write_file / edit_file / web_fetch + MCP t
 src/session.rs     SQLite store: sessions, messages, usage
 src/engine.rs      ties config + provider + agent + store for a session key
 src/channel/       channel kit (per-session locks, chunking) + telegram.rs + slack.rs
-scripts/           release.sh + deb.py + apt.py (tarball, raw binary, .deb, signed apt repo)
+scripts/           release.sh + deb.py + apt.py (tarball, raw binary, .deb, signed apt repo) + release-macos.sh (macOS assets)
 LICENSE            MIT
 ```
 
