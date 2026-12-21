@@ -3,6 +3,7 @@ use crate::config::ResolvedModel;
 use crate::engine::Engine;
 use crate::guard::{self, PermissionMode};
 use crate::model::Part;
+use crate::tui::display_width;
 use crate::{setup, update};
 use anyhow::Result;
 use std::io::{IsTerminal, Write};
@@ -234,22 +235,13 @@ impl Repl {
     fn print_help(&self) {
         self.say("");
         self.say(format!("{}", self.paint("1", "Commands")));
-        self.say("  /menu           interactive menu (switch model, stats, update, ...)");
-        self.say("  /model          pick a model interactively (presets + provider models)");
-        self.say("  /model <name>   switch directly to a preset name or model id");
-        self.say("  /models         list current model and configured presets");
-        self.say("  /mode [name]    show or switch guardrail mode (plan | permission | full-access)");
-        self.say("  /skills         list discovered skills");
-        self.say("  /image <path>   attach an image (png/jpeg/gif/webp) to the next message");
-        self.say("  /image          list attached images · /image clear removes them");
-        self.say("  /mcp            list connected MCP servers and tools");
-        self.say("  /stats          session token usage");
-        self.say("  /new            clear session history");
-        self.say("  /update         check and install latest hx release");
-        self.say("  /update check   only check for updates");
-        self.say("  /status         show session, provider, base URL, and model");
-        self.say("  /help           show this help");
-        self.say("  /quit           exit");
+        for cmd in crate::tui::SLASH_COMMANDS {
+            let sig = cmd.signature();
+            let pad = 18usize.saturating_sub(display_width(&sig));
+            self.say(format!("  {}{}{}", sig, " ".repeat(pad), cmd.desc));
+        }
+        self.say("");
+        self.say("  Type / to see the command list with arrow-key completion.");
     }
 
     fn print_models(&self) {

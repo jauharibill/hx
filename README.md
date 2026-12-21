@@ -138,6 +138,28 @@ prompts answered inline just above the input line. On a pipe or non-terminal
 stdout it degrades to plain lines, so `hx chat | tee log.txt` and CI keep
 working.
 
+### Command completion
+
+Typing `/` opens a completion popup above the input line listing every chat
+command with its arguments and a short description:
+
+```
+╭─ commands · 13 matches · ↑↓ select · Tab/Enter run · Esc close ─╮
+▸ /menu            interactive menu (switch model, stats, update, ...)
+  /model [name]    pick a model interactively, or switch by preset/model id
+  /models          list current model and configured presets
+  /mode [name]     show or switch guardrail mode (plan | permission | …)
+  /image <path>    attach an image (png/jpeg/gif/webp) to the next message
+  …
+╰──────────────────────────────────────────────────────────────────╯
+```
+
+- `↑` / `↓` move the highlight (wrapping around), `Tab` fills the input with
+  the highlighted command, `Enter` runs it, `Esc` closes the popup.
+- The list narrows as you type (`/im` → `/image`) and disappears once the
+  input contains a space, so `/image /tmp/err.png` keeps working normally.
+- `/help` prints the same list, so the popup and the help text never drift.
+
 ## Skills
 
 A skill is a folder containing `SKILL.md` with YAML frontmatter (`name`, `description`):

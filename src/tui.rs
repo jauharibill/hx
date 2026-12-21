@@ -24,6 +24,62 @@ use unicode_width::UnicodeWidthChar;
 
 const SPINNER: [&str; 6] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴"];
 const TICK: Duration = Duration::from_millis(90);
+/// Rows of the slash-command popup that are visible at once.
+const POPUP_ROWS: usize = 6;
+
+/// One slash command, shown in `/help` and in the completion popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlashCommand {
+    pub name: &'static str,
+    pub args: &'static str,
+    pub desc: &'static str,
+}
+
+impl SlashCommand {
+    /// The command as typed, e.g. `/image <path>`.
+    pub fn signature(&self) -> String {
+        if self.args.is_empty() {
+            format!("/{}", self.name)
+        } else {
+            format!("/{} {}", self.name, self.args)
+        }
+    }
+}
+
+/// Every command the chat prompt understands. Single source of truth for the
+/// popup, `/help`, and tests.
+pub const SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand { name: "menu", args: "", desc: "interactive menu (switch model, stats, update, ...)" },
+    SlashCommand { name: "model", args: "[name]", desc: "pick a model interactively, or switch by preset/model id" },
+    SlashCommand { name: "models", args: "", desc: "list current model and configured presets" },
+    SlashCommand { name: "mode", args: "[name]", desc: "show or switch guardrail mode (plan | permission | full-access)" },
+    SlashCommand { name: "image", args: "<path>", desc: "attach an image (png/jpeg/gif/webp) to the next message" },
+    SlashCommand { name: "skills", args: "", desc: "list discovered skills" },
+    SlashCommand { name: "mcp", args: "", desc: "list connected MCP servers and tools" },
+    SlashCommand { name: "stats", args: "", desc: "session token usage" },
+    SlashCommand { name: "new", args: "", desc: "clear session history" },
+    SlashCommand { name: "update", args: "[check]", desc: "check and install the latest hx release" },
+    SlashCommand { name: "status", args: "", desc: "show session, provider, base URL, and model" },
+    SlashCommand { name: "help", args: "", desc: "show this help" },
+    SlashCommand { name: "quit", args: "", desc: "exit" },
+];
+
+/// Commands matching what the user typed after `/`.
+/// Empty unless the input is a bare `/command` prefix (no space yet).
+pub fn matching_commands(input: &str) -> Vec<&'static SlashCommand> {
+    let Some(rest) = input.strip_prefix('/') else {
+        return Vec::new();
+    };
+    if rest.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let needle = rest.to_ascii_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .filter(|c| c.name.starts_with(&needle) || c.name.contains(&needle))
+        .collect()
+}
+
 
 /// An entry in the transcript: plain text plus an optional SGR style code.
 #[derive(Clone, Debug, PartialEq)]
@@ -201,14 +257,26 @@ pub fn wrap_line(text: &str, width: usize) -> Vec<String> {
 /// have to fit; the approval question is clipped before it can push the input
 /// line off a short terminal, and the log box drops to zero rows only when
 /// there is no room left for its borders.
+#[cfg(test)]
 fn frame_layout(cols: usize, rows: usize, approval: Option<&str>) -> (usize, Vec<String>) {
+    frame_layout_with_popup(cols, rows, approval, 0)
+}
+
+/// Same as [`frame_layout`], but reserving `popup_h` rows for the completion
+/// popup above the input line.
+fn frame_layout_with_popup(
+    cols: usize,
+    rows: usize,
+    approval: Option<&str>,
+    popup_h: usize,
+) -> (usize, Vec<String>) {
     let inner_w = cols.saturating_sub(4).max(8);
     let mut lines = approval.map(|a| wrap_line(a, inner_w)).unwrap_or_default();
     // Keep four rows for the log box when the terminal allows it.
-    let room = rows.saturating_sub(3 + 4).max(1);
+    let room = rows.saturating_sub(3 + 4 + popup_h).max(1);
     lines.truncate(room);
     let approval_h = if approval.is_some() { lines.len() + 2 } else { 0 };
-    let box_h = rows.saturating_sub(3 + approval_h);
+    let box_h = rows.saturating_sub(3 + approval_h + popup_h);
     let box_h = if box_h < 2 { 0 } else { box_h };
     (box_h, lines)
 }
@@ -236,6 +304,27 @@ pub fn display_width(s: &str) -> usize {
         w += c.width().unwrap_or(1);
     }
     w
+}
+
+/// Remove ANSI escape sequences from a string.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for n in it.by_ref() {
+                    if n.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Cut `s` to at most `width` display cells, ending with an ellipsis when cut.
@@ -300,6 +389,78 @@ impl InputState {
     }
 }
 
+/// Slash-command completion state for the input line.
+#[derive(Debug, Default, Clone)]
+pub struct Completion {
+    /// Commands matching the current input.
+    pub items: Vec<&'static SlashCommand>,
+    /// Index of the highlighted item.
+    pub selected: usize,
+    /// Scroll offset of the popup window.
+    pub offset: usize,
+}
+
+impl Completion {
+    /// Recompute the item list for `input`; keeps the selection when possible.
+    pub fn refresh(&mut self, input: &str) {
+        let items = matching_commands(input);
+        if items.len() != self.items.len() {
+            self.selected = 0;
+            self.offset = 0;
+        } else if self.selected >= items.len() {
+            self.selected = items.len().saturating_sub(1);
+        }
+        self.items = items;
+    }
+
+    pub fn is_open(&self) -> bool {
+        !self.items.is_empty()
+    }
+
+    pub fn current(&self) -> Option<&'static SlashCommand> {
+        self.items.get(self.selected).copied()
+    }
+
+    /// Move the highlight by `delta`, wrapping around.
+    pub fn move_by(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let n = self.items.len() as isize;
+        let next = (self.selected as isize + delta).rem_euclid(n) as usize;
+        self.selected = next;
+        self.ensure_visible();
+    }
+
+    /// Keep the selected row inside the visible window.
+    pub fn ensure_visible(&mut self) {
+        if self.items.is_empty() {
+            self.offset = 0;
+            return;
+        }
+        if self.selected < self.offset {
+            self.offset = self.selected;
+        } else if self.selected >= self.offset + POPUP_ROWS {
+            self.offset = self.selected + 1 - POPUP_ROWS;
+        }
+        let max_offset = self.items.len().saturating_sub(POPUP_ROWS);
+        if self.offset > max_offset {
+            self.offset = max_offset;
+        }
+    }
+
+    /// Rows to draw: (command, is_selected).
+    pub fn visible(&self) -> Vec<(&'static SlashCommand, bool)> {
+        self.items
+            .iter()
+            .enumerate()
+            .skip(self.offset)
+            .take(POPUP_ROWS)
+            .map(|(i, c)| (*c, i == self.selected))
+            .collect()
+    }
+}
+
 /// Terminal mode guard: raw mode, alt screen, mouse capture, hidden cursor.
 pub struct Screen {
     active: bool,
@@ -340,6 +501,8 @@ pub struct Live {
     title: String,
     events: EventStream,
     input: InputState,
+    /// Slash-command completion popup state.
+    completion: Completion,
     spinner: usize,
     last_tick: Instant,
 }
@@ -353,6 +516,7 @@ impl Live {
             title,
             events: EventStream::new(),
             input: InputState::default(),
+            completion: Completion::default(),
             spinner: 0,
             last_tick: Instant::now(),
         })
@@ -380,6 +544,64 @@ impl Live {
         self.draw(prompt, None)
     }
 
+    /// Number of rows the completion popup needs (0 when closed).
+    fn completion_popup_h(&self) -> usize {
+        if self.completion.is_open() {
+            // border + visible rows + border
+            self.completion.visible().len() + 2
+        } else {
+            0
+        }
+    }
+
+    /// Draw the slash-command popup above the input line.
+    fn draw_completion(&self, out: &mut std::io::Stdout, top: u16, cols: usize) -> Result<()> {
+        let rows = self.completion.visible();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let title = if self.completion.items.len() > POPUP_ROWS {
+            format!(" commands · {} matches · ↑↓ select · Tab/Enter run · Esc close ", self.completion.items.len())
+        } else {
+            " commands · ↑↓ select · Tab/Enter run · Esc close ".to_string()
+        };
+        let border = |label: &str| -> String {
+            let inner = cols.saturating_sub(2);
+            let label = truncate_display(label, inner.saturating_sub(2));
+            let dashes = inner.saturating_sub(display_width(&label) + 1);
+            format!("╭─{}{}╮", label, "─".repeat(dashes))
+        };
+        queue!(out, MoveTo(0, top), Print(self.dim(&border(&title))))?;
+        for (i, (cmd, selected)) in rows.iter().enumerate() {
+            let y = top + 1 + i as u16;
+            queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
+            let marker = if *selected { "▸" } else { " " };
+            let sig = cmd.signature();
+            let desc = cmd.desc;
+            let desc_w = desc.len();
+            let sig_w = display_width(&sig);
+            let avail = cols.saturating_sub(4);
+            let text = format!("{marker} {sig}");
+            let pad = avail.saturating_sub(sig_w + 2 + desc_w);
+            let line = format!("{text}{}{}", " ".repeat(pad), desc);
+            let clipped = truncate_display(&line, avail);
+            if *selected {
+                // highlight the whole row
+                let plain = strip_ansi(&clipped);
+                queue!(out, MoveTo(1, y), Print(self.sgr("7", &plain)))?;
+                let w = display_width(&plain);
+                if w < cols.saturating_sub(2) {
+                    queue!(out, MoveTo(1 + w as u16, y), Print(self.sgr("7", &" ".repeat(cols.saturating_sub(2) - w))))?;
+                }
+            } else {
+                queue!(out, MoveTo(1, y), Print(&clipped))?;
+            }
+        }
+        let bottom = top + rows.len() as u16 + 1;
+        queue!(out, MoveTo(0, bottom), Print(self.dim(&format!("╰{}╯", "─".repeat(cols.saturating_sub(2))))))?;
+        Ok(())
+    }
+
     /// Repaint everything: header, log box, optional approval box, status, input.
     fn draw(&mut self, prompt: &str, approval: Option<&str>) -> Result<()> {
         let (cols, rows) = terminal::size()?;
@@ -387,7 +609,12 @@ impl Live {
         let rows = rows.max(10) as usize;
         let mut out = std::io::stdout();
 
-        let (box_h, approval_lines) = frame_layout(cols, rows, approval);
+        let (box_h, approval_lines) = frame_layout_with_popup(
+            cols,
+            rows,
+            approval,
+            self.completion_popup_h(),
+        );
         let inner_w = cols.saturating_sub(2);
         let inner_h = box_h.saturating_sub(2);
 
@@ -469,6 +696,12 @@ impl Live {
         }
         y += 1;
 
+        // ---- slash-command popup (between status and input)
+        if self.completion.is_open() {
+            self.draw_completion(&mut out, y, cols)?;
+            y += self.completion_popup_h() as u16;
+        }
+
         // ---- input line
         queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
         let label = format!("{prompt} ");
@@ -506,6 +739,7 @@ impl Live {
     /// Ctrl-C yields `Interrupted` (caller decides), Ctrl-D on empty yields `Eof`.
     pub async fn read_line(&mut self, prompt: &str, approval: Option<&str>) -> Result<PromptResult> {
         self.input = InputState::default();
+        self.completion = Completion::default();
         self.draw(prompt, approval)?;
         self.last_tick = Instant::now();
         loop {
@@ -517,6 +751,39 @@ impl Live {
                             if kind == KeyEventKind::Release {
                                 continue;
                             }
+                            // Slash-command popup owns the arrow keys while it is open.
+                            if self.completion.is_open() {
+                                match (code, modifiers) {
+                                    (KeyCode::Up, KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                                        self.completion.move_by(-1);
+                                        self.draw(prompt, approval)?;
+                                        continue;
+                                    }
+                                    (KeyCode::Down, KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                                        self.completion.move_by(1);
+                                        self.draw(prompt, approval)?;
+                                        continue;
+                                    }
+                                    (KeyCode::Tab, _) => {
+                                        // Fill the input with the highlighted command.
+                                        if let Some(cmd) = self.completion.current() {
+                                            let sig = cmd.signature();
+                                            let suffix = if cmd.args.is_empty() { "".to_string() } else { " ".to_string() };
+                                            self.input.buf = format!("{sig}{suffix}");
+                                            self.input.cursor = self.input.buf.len();
+                                            self.completion.refresh(&self.input.buf);
+                                        }
+                                        self.draw(prompt, approval)?;
+                                        continue;
+                                    }
+                                    (KeyCode::Esc, _) => {
+                                        self.completion = Completion::default();
+                                        self.draw(prompt, approval)?;
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             match (code, modifiers) {
                                 (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                                     self.input = InputState::default();
@@ -527,14 +794,34 @@ impl Live {
                                     return Ok(PromptResult::Eof);
                                 }
                                 (KeyCode::Enter, _) => {
+                                    // Enter runs the highlighted command when the popup is open.
+                                    if self.completion.is_open() {
+                                        if let Some(cmd) = self.completion.current() {
+                                            let line = cmd.signature();
+                                            self.input = InputState::default();
+                                            self.completion = Completion::default();
+                                            self.draw(prompt, approval)?;
+                                            return Ok(PromptResult::Line(line));
+                                        }
+                                    }
                                     let line = std::mem::take(&mut self.input.buf);
                                     self.input = InputState::default();
+                                    self.completion = Completion::default();
                                     self.draw(prompt, approval)?;
                                     return Ok(PromptResult::Line(line));
                                 }
-                                (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.input.kill_to_start(),
-                                (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => self.input.insert(ch),
-                                (KeyCode::Backspace, _) => self.input.backspace(),
+                                (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                                    self.input.kill_to_start();
+                                    self.completion.refresh(&self.input.buf);
+                                }
+                                (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                                    self.input.insert(ch);
+                                    self.completion.refresh(&self.input.buf);
+                                }
+                                (KeyCode::Backspace, _) => {
+                                    self.input.backspace();
+                                    self.completion.refresh(&self.input.buf);
+                                }
                                 (KeyCode::Left, _) => self.input.left(),
                                 (KeyCode::Right, _) => self.input.right(),
                                 (KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End, _) => {
@@ -778,6 +1065,94 @@ mod tests {
         s.kill_to_start();
         assert_eq!(s.buf, "bXc");
         assert_eq!(s.cursor, 0);
+    }
+
+    #[test]
+    fn matching_commands_filters_by_prefix_and_substring() {
+        assert_eq!(matching_commands("").len(), 0);
+        assert_eq!(matching_commands("hello").len(), 0);
+        let all = matching_commands("/");
+        assert_eq!(all.len(), SLASH_COMMANDS.len());
+        let im = matching_commands("/im");
+        assert_eq!(im.len(), 1);
+        assert_eq!(im[0].name, "image");
+        let m = matching_commands("/m");
+        let names: Vec<&str> = m.iter().map(|c| c.name).collect();
+        assert!(names.contains(&"menu"), "{names:?}");
+        assert!(names.contains(&"model"), "{names:?}");
+        assert!(names.contains(&"mcp"), "{names:?}");
+        assert!(!names.contains(&"stats"), "{names:?}");
+    }
+
+    #[test]
+    fn matching_commands_closes_after_space() {
+        assert!(matching_commands("/image ").is_empty());
+        assert!(matching_commands("/image /tmp/a.png").is_empty());
+        assert!(matching_commands("/help").len() == 1);
+    }
+
+    #[test]
+    fn completion_moves_and_wraps() {
+        let mut c = Completion::default();
+        c.refresh("/m");
+        assert!(c.is_open());
+        assert_eq!(c.selected, 0);
+        c.move_by(1);
+        assert_eq!(c.selected, 1);
+        c.move_by(-1);
+        assert_eq!(c.selected, 0);
+        c.move_by(-1);
+        assert_eq!(c.selected, c.items.len() - 1, "wraps to the last item");
+        c.move_by(1);
+        assert_eq!(c.selected, 0, "wraps back to the first item");
+    }
+
+    #[test]
+    fn completion_keeps_selection_window_in_view() {
+        let mut c = Completion::default();
+        c.refresh("/");
+        assert_eq!(c.items.len(), SLASH_COMMANDS.len());
+        for _ in 0..(SLASH_COMMANDS.len() + 2) {
+            c.move_by(1);
+        }
+        let visible = c.visible();
+        assert!(visible.len() <= POPUP_ROWS, "popup shows at most {POPUP_ROWS} rows");
+        assert!(
+            visible.iter().any(|(cmd, sel)| *sel && cmd.name == c.items[c.selected].name),
+            "selected row is visible"
+        );
+        assert!(c.offset + POPUP_ROWS >= c.selected + 1);
+    }
+
+    #[test]
+    fn completion_refresh_resets_when_list_changes() {
+        let mut c = Completion::default();
+        c.refresh("/");
+        c.move_by(3);
+        c.refresh("/im");
+        assert_eq!(c.selected, 0);
+        assert_eq!(c.items.len(), 1);
+    }
+
+    #[test]
+    fn completion_closed_when_no_match() {
+        let mut c = Completion::default();
+        c.refresh("/zzz");
+        assert!(!c.is_open());
+        assert!(c.current().is_none());
+    }
+
+    #[test]
+    fn strip_ansi_removes_escape_sequences() {
+        assert_eq!(strip_ansi("\x1b[7mhello\x1b[0m"), "hello");
+        assert_eq!(strip_ansi("plain"), "plain");
+    }
+
+    #[test]
+    fn frame_layout_reserves_popup_rows() {
+        let (box_h, lines) = frame_layout_with_popup(80, 24, None, 8);
+        assert!(box_h + 8 + 3 <= 24, "box={box_h}");
+        assert!(lines.is_empty());
     }
 
     #[test]
