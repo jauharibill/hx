@@ -45,20 +45,15 @@ impl Engine {
         input: &str,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnOutcome> {
-        let mut resolved = self.cfg.resolve(model_name)?;
-        {
+        let resolved = self.cfg.resolve(model_name)?;
+        let sid = {
             let mut store = self.store.lock().await;
             let sid = store.session_id(session_key, &resolved.name)?;
-            if model_name.is_some() {
+            if store.model_for(&sid)?.as_deref() != Some(resolved.name.as_str()) {
                 store.set_model(&sid, &resolved.name)?;
-            } else if let Some(saved) = store.model_for(&sid)? {
-                if saved != resolved.name {
-                    if let Ok(next) = self.cfg.resolve(Some(&saved)) {
-                        resolved = next;
-                    }
-                }
             }
-        }
+            sid
+        };
         let provider = self.provider(&resolved)?;
         let tools = ToolRegistry::new(self.cfg.tools.enabled.clone(), self.workdir.clone(), self.cfg.limits.clone());
         let agent = Agent::new(
@@ -73,11 +68,9 @@ impl Engine {
         );
 
         let mut history;
-        let sid;
         let mut saved_len;
         {
-            let mut store = self.store.lock().await;
-            sid = store.session_id(session_key, &resolved.name)?;
+            let store = self.store.lock().await;
             history = store.load(&sid)?;
             saved_len = history.len();
         }
@@ -97,5 +90,35 @@ impl Engine {
             }
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_CONFIG;
+
+    #[tokio::test]
+    async fn config_default_replaces_stale_session_model() {
+        let mut cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        cfg.model.model = "new-model".into();
+        cfg.model.base_url = "invalid-url".into();
+        cfg.model.api_key = String::new();
+        cfg.model.api_key_env = "HX_TEST_UNSET_KEY".into();
+        let db = std::env::temp_dir().join(format!("hx-engine-{}.db", uuid::Uuid::new_v4()));
+        let store = Store::open(&db).unwrap();
+        let workdir = std::env::temp_dir();
+        let engine = Engine::new(cfg, store, Some(workdir), false);
+        let sid = {
+            let mut store = engine.store.lock().await;
+            store.session_id("cli:default", "claude-opus-5-5").unwrap()
+        };
+        // Provider call fails on invalid URL, but the session must use config's model first.
+        let res = engine.turn("cli:default", None, "hi", &mut |_| {}).await;
+        assert!(res.is_err());
+        let store = engine.store.lock().await;
+        assert_eq!(store.model_for(&sid).unwrap().as_deref(), Some("new-model"));
+        drop(store);
+        let _ = std::fs::remove_file(&db);
     }
 }
