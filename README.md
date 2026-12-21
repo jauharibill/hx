@@ -33,6 +33,7 @@ hx update --check  # only report current vs latest
 | `[model]` | `provider` (`openai_compat` or `anthropic`), `model`, `base_url`, `api_key` / `api_key_env`, `stream_usage` |
 | `[limits]` | `context_budget` (default 80k tokens), `tool_output_limit` (chars), `max_steps`, `max_tokens`, `bash_timeout_secs` |
 | `[tools]` | `enabled` list (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`), `allow_shell`, `allow_shell_in_serve`, `workdir` |
+| `[guardrails]` | `mode`: `plan` \| `permission` (default) \| `full-access`; credential/database guardrails always enforced |
 | `[telegram]` | `enabled`, `bot_token` / `bot_token_env`, `allow_users` (numeric ids, empty = anyone) |
 | `[slack]` | `enabled`, `bot_token` / `app_token` (+ `_env`), `allow_users`, `require_mention` |
 | `[skills]` | `enabled`, `extra_dirs`; scans `~/.hx/skills` and `<workdir>/.hx/skills` for `SKILL.md` |
@@ -42,6 +43,28 @@ hx update --check  # only report current vs latest
 Any OpenAI-compatible endpoint works: LiteLLM / aswap proxy (`http://127.0.0.1:8787/v1`, model `round-robin`), OpenRouter, DeepSeek, Groq, Ollama, etc. `anthropic` provider talks to the native Messages API (with `cache_control`).
 
 `--config <path>` or `$HX_CONFIG` overrides the config path; `$HX_STATE_DB` overrides the SQLite path.
+
+## Guardrails & permission modes
+
+`hx` enforces a permission mode and hard guardrails on every tool call. Default is `permission`.
+
+| Mode | Behavior |
+|---|---|
+| `plan` | Planning only: `read_file` and `web_fetch` are allowed; writes, `edit_file`, `bash`, and MCP tools are denied. |
+| `permission` | Ask before every write or access (`read_file`, `write_file`, `edit_file`, `bash`, `web_fetch`, MCP tools). A denied call returns a guardrail error to the model. |
+| `full-access` | No approval prompts for normal tools. Credential and database guardrails still apply. |
+
+```toml
+[guardrails]
+mode = "permission"   # plan | permission | full-access
+```
+
+- Override per command: `hx --mode plan run "..."` or `hx chat --mode full-access` (also works after the subcommand).
+- In chat: `/mode` shows the current mode and options; `/mode plan`, `/mode permission`, `/mode full-access` switches; `/menu` → `m` has the same picker.
+- Hard guardrails (all modes, including `full-access`):
+  - **Credentials:** never read, print, or exfiltrate credentials/secrets unless the user explicitly requested that credential. This covers `~/.ssh`, `~/.aws`, `.env*`, `~/.hx/config.toml`, `.netrc`, `.npmrc`, `.git-credentials`, cloud config paths, private-key files, secret env vars (`printenv`, `$..._TOKEN`, `$..._API_KEY`, etc.), and MCP inputs touching those paths. In `permission` mode you get an explicit warning prompt; in `full-access` the read is denied unless the user prompt names the credential (or asks with an explicit credential verb).
+  - **Databases:** never write, update, delete, truncate, drop, or migrate a database. Database files (`.db`, `.sqlite`, `.sqlite3`, `.duckdb`, `.mdb`, …) cannot be written/edited; SQL mutations (`DROP`, `DELETE FROM`, `UPDATE ... SET`, `INSERT INTO`, `CREATE/ALTER TABLE`, `TRUNCATE`, `GRANT`, etc.), DB CLI scripts/stdin, Redis/Mongo writes, ORM migrations, and MCP database mutation tools are blocked in every mode.
+- If no interactive approver is available (for example Telegram/Slack `hx serve`), `permission`-mode asks are denied. Set `[guardrails] mode = "full-access"` explicitly if a channel should run tools without approval; `tools.allow_shell_in_serve` still gates `bash`. `plan` mode stays read-only.
 
 ## Skills
 
@@ -96,8 +119,9 @@ headers = { Authorization = "Bearer ..." }
 ```
 hx init [--force]                      write default config
 hx setup [--force]                     interactive provider/API-key/model wizard (alias: hx connect)
-hx run [--session S] [--model M] TEXT  one-shot prompt (streams to stdout, tool log to stderr)
-hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /skills /mcp /stats /new /status /update /help /quit
+hx [--mode plan|permission|full-access] <command>
+hx run [--session S] [--model M] TEXT  one-shot prompt (streams to stdout, tool log to stderr; asks in permission mode)
+hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /skills /mcp /stats /new /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
@@ -183,6 +207,7 @@ src/update.rs      GitHub release check + self-update binary installer
 src/config.rs      config.toml load/save/resolve (defaults, presets, env keys)
 src/setup.rs       interactive provider API-key + model picker wizard
 src/skills.rs      SKILL.md discovery/frontmatter parser + system prompt index
+src/guard.rs       permission modes, approval prompts, credential/database guardrails
 src/mcp.rs         MCP client: stdio, Streamable HTTP, legacy SSE, tool routing
 src/model.rs       normalized Message / Part / ToolSpec / Usage
 src/provider/      Provider trait + anthropic.rs (Messages API SSE) + openai.rs (Chat Completions SSE)
@@ -193,4 +218,4 @@ src/engine.rs      ties config + provider + agent + store for a session key
 src/channel/       channel kit (per-session locks, chunking) + telegram.rs + slack.rs
 ```
 
-Tests: `cargo test` (unit tests for pruning, clipping, chunking, message conversion, config parsing, skills, MCP stdio/HTTP mock servers).
+Tests: `cargo test` (unit tests for pruning, clipping, chunking, message conversion, config parsing, guardrails/permission modes, skills, MCP stdio/HTTP mock servers).

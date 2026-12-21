@@ -2,6 +2,7 @@ mod agent;
 mod channel;
 mod config;
 mod engine;
+mod guard;
 mod mcp;
 mod model;
 mod provider;
@@ -17,11 +18,13 @@ use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand};
 use config::{hx_dir, state_db_path, Config};
 use engine::Engine;
+use guard::PermissionMode;
 use session::Store;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncBufReadExt;
 
 #[derive(Parser)]
 #[command(name = "hx", version, about = "hx — lean multi-model agent harness (CLI + Telegram/Slack)")]
@@ -29,6 +32,9 @@ struct Cli {
     /// Path to config.toml (default: ~/.hx/config.toml or $HX_CONFIG)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Guardrail permission mode: plan | permission | full-access
+    #[arg(long, global = true, value_enum)]
+    mode: Option<PermissionMode>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -111,6 +117,7 @@ fn main() -> Result<()> {
 
 async fn async_main(cli: Cli) -> Result<()> {
     let cfg_arg = cli.config.as_deref();
+    let mode = cli.mode;
     match cli.cmd {
         Cmd::Init { force } => {
             let path = Config::write_default(cfg_arg, force)?;
@@ -126,18 +133,26 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Stats { session } => cmd_stats(session.as_deref()),
         Cmd::Reset { session } => cmd_reset(&session),
         Cmd::Doctor => cmd_doctor(cfg_arg).await,
-        Cmd::Run { prompt, session, model } => cmd_run(cfg_arg, prompt.join(" "), session, model).await,
-        Cmd::Chat { session, model } => cmd_chat(cfg_arg, session, model).await,
+        Cmd::Run { prompt, session, model } => cmd_run(cfg_arg, prompt.join(" "), session, model, mode).await,
+        Cmd::Chat { session, model } => cmd_chat(cfg_arg, session, model, mode).await,
         Cmd::Update { check, force } => update::run(check, force).await,
-        Cmd::Serve { channel, model } => cmd_serve(cfg_arg, &channel, model).await,
+        Cmd::Serve { channel, model } => cmd_serve(cfg_arg, &channel, model, mode).await,
     }
 }
 
-fn load_engine(cfg_arg: Option<&std::path::Path>, allow_shell: bool) -> Result<Engine> {
+fn load_engine(
+    cfg_arg: Option<&std::path::Path>,
+    allow_shell: bool,
+    mode: Option<PermissionMode>,
+) -> Result<Engine> {
     let cfg = Config::load(cfg_arg)?;
     let store = Store::open(&state_db_path())?;
     let workdir = if cfg.tools.workdir.is_empty() { None } else { Some(PathBuf::from(&cfg.tools.workdir)) };
-    Ok(Engine::new(cfg, store, workdir, allow_shell))
+    let mut engine = Engine::new(cfg, store, workdir, allow_shell);
+    if let Some(mode) = mode {
+        engine.set_mode(mode);
+    }
+    Ok(engine)
 }
 
 fn cmd_models(cfg_arg: Option<&std::path::Path>) -> Result<()> {
@@ -268,6 +283,8 @@ async fn cmd_doctor(cfg_arg: Option<&std::path::Path>) -> Result<()> {
     println!("model    : {}", m.describe());
     println!("api key  : {}", if m.api_key.is_empty() { "missing" } else { "ok" });
     println!("state db : {}", state_db_path().display());
+    println!("mode     : {} ({})", cfg.guardrails.mode, cfg.guardrails.mode.describe());
+    println!("guardrail: credentials + database writes/drops blocked unless explicitly requested");
     println!("telegram : {}", if cfg.telegram.enabled { "enabled" } else { "disabled" });
     println!("slack    : {}", if cfg.slack.enabled { "enabled" } else { "disabled" });
     println!("skills   : {}", if cfg.skills.enabled { "enabled" } else { "disabled" });
@@ -296,19 +313,27 @@ async fn cmd_doctor(cfg_arg: Option<&std::path::Path>) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_run(cfg_arg: Option<&std::path::Path>, prompt: String, session: Option<String>, model: Option<String>) -> Result<()> {
+async fn cmd_run(
+    cfg_arg: Option<&std::path::Path>,
+    prompt: String,
+    session: Option<String>,
+    model: Option<String>,
+    mode: Option<PermissionMode>,
+) -> Result<()> {
     if prompt.trim().is_empty() {
         bail!("prompt is empty");
     }
     let allow_shell = Config::load(cfg_arg)?.tools.allow_shell;
-    let engine = load_engine(cfg_arg, allow_shell)?;
+    let engine = load_engine(cfg_arg, allow_shell, mode)?;
+    let lines = Arc::new(tokio::sync::Mutex::new(tokio::io::BufReader::new(tokio::io::stdin()).lines()));
+    let approver = guard::interactive_approver(lines, false);
     let key = match &session {
         Some(s) => format!("cli:{s}"),
         None => format!("run:{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
     };
     let mut out = std::io::stdout();
     let outcome = engine
-        .turn(&key, model.as_deref(), &prompt, &mut |ev| match ev {
+        .turn_approved(&key, model.as_deref(), &prompt, &mut |ev| match ev {
             AgentEvent::TextDelta(t) => {
                 let _ = out.write_all(t.as_bytes());
                 let _ = out.flush();
@@ -317,7 +342,7 @@ async fn cmd_run(cfg_arg: Option<&std::path::Path>, prompt: String, session: Opt
             AgentEvent::ToolEnd { name, ok, preview } => {
                 eprintln!("[hx {} {name}] {preview}", if ok { "✓" } else { "✗" })
             }
-        })
+        }, approver)
         .await;
     match outcome {
         Ok(o) => {
@@ -332,18 +357,32 @@ async fn cmd_run(cfg_arg: Option<&std::path::Path>, prompt: String, session: Opt
     }
 }
 
-async fn cmd_chat(cfg_arg: Option<&std::path::Path>, session: Option<String>, model: Option<String>) -> Result<()> {
+async fn cmd_chat(
+    cfg_arg: Option<&std::path::Path>,
+    session: Option<String>,
+    model: Option<String>,
+    mode: Option<PermissionMode>,
+) -> Result<()> {
     let allow_shell = Config::load(cfg_arg)?.tools.allow_shell;
-    let engine = load_engine(cfg_arg, allow_shell)?;
+    let engine = load_engine(cfg_arg, allow_shell, mode)?;
     repl::run(engine, session, model).await
 }
 
-async fn cmd_serve(cfg_arg: Option<&std::path::Path>, channel: &str, model: Option<String>) -> Result<()> {
+async fn cmd_serve(
+    cfg_arg: Option<&std::path::Path>,
+    channel: &str,
+    model: Option<String>,
+    mode: Option<PermissionMode>,
+) -> Result<()> {
     let cfg = Config::load(cfg_arg)?;
     let store = Store::open(&state_db_path())?;
     let workdir = if cfg.tools.workdir.is_empty() { None } else { Some(PathBuf::from(&cfg.tools.workdir)) };
     let allow_shell = cfg.tools.allow_shell_in_serve;
-    let engine = Arc::new(Engine::new(cfg.clone(), store, workdir, allow_shell));
+    let mut engine = Engine::new(cfg.clone(), store, workdir, allow_shell);
+    if let Some(mode) = mode {
+        engine.set_mode(mode);
+    }
+    let engine = Arc::new(engine);
     let kit = Arc::new(channel::ChannelKit { engine, locks: Arc::new(channel::KeyLocks::new()) });
     let mut started = 0;
 

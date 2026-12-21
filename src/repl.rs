@@ -1,9 +1,11 @@
 use crate::agent::AgentEvent;
 use crate::config::ResolvedModel;
 use crate::engine::Engine;
+use crate::guard::{self, PermissionMode};
 use crate::{setup, update};
 use anyhow::Result;
 use std::io::{IsTerminal, Write};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 
 type LineReader = Lines<BufReader<Stdin>>;
@@ -21,7 +23,7 @@ pub async fn run(engine: Engine, session: Option<String>, model: Option<String>)
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let mut repl = Repl {
         engine,
-        lines: BufReader::new(tokio::io::stdin()).lines(),
+        lines: Arc::new(tokio::sync::Mutex::new(BufReader::new(tokio::io::stdin()).lines())),
         key,
         current,
         color,
@@ -32,7 +34,7 @@ pub async fn run(engine: Engine, session: Option<String>, model: Option<String>)
 
 struct Repl {
     engine: Engine,
-    lines: LineReader,
+    lines: Arc<tokio::sync::Mutex<LineReader>>,
     key: String,
     current: ResolvedModel,
     color: bool,
@@ -43,7 +45,8 @@ impl Repl {
         println!("{}", self.paint("1", "hx chat"));
         println!("  {} {}", self.paint("2", "session"), self.key);
         println!("  {} {}", self.paint("2", "model  "), self.current.describe());
-        println!("  {}", self.paint("2", "/help commands · /menu menu · /model switch model"));
+        println!("  {} {}", self.paint("2", "mode   "), self.engine.mode());
+        println!("  {}", self.paint("2", "/help commands · /menu menu · /model switch model · /mode guardrails"));
         println!();
     }
 
@@ -55,7 +58,8 @@ impl Repl {
         loop {
             print!("\n{} ", self.paint("36", "›"));
             std::io::stdout().flush()?;
-            let Some(line) = self.lines.next_line().await? else { break };
+            let next = { self.lines.lock().await.next_line().await? };
+            let Some(line) = next else { break };
             let input = line.trim().to_string();
             if input.is_empty() {
                 continue;
@@ -79,7 +83,8 @@ impl Repl {
     async fn prompt(&mut self, label: &str) -> Result<Option<String>> {
         print!("{label}");
         std::io::stdout().flush()?;
-        let Some(line) = self.lines.next_line().await? else { return Ok(None) };
+        let next = { self.lines.lock().await.next_line().await? };
+        let Some(line) = next else { return Ok(None) };
         Ok(Some(line.trim().to_string()))
     }
 
@@ -105,6 +110,7 @@ impl Repl {
                 }
             }
             "models" => self.print_models(),
+            "mode" => self.handle_mode(arg),
             "skills" => self.print_skills(),
             "mcp" => self.print_mcp().await?,
             "new" | "clear" | "reset" => self.reset_session().await?,
@@ -128,6 +134,7 @@ impl Repl {
         println!("  /model          pick a model interactively (presets + provider models)");
         println!("  /model <name>   switch directly to a preset name or model id");
         println!("  /models         list current model and configured presets");
+        println!("  /mode [name]    show or switch guardrail mode (plan | permission | full-access)");
         println!("  /skills         list discovered skills");
         println!("  /mcp            list connected MCP servers and tools");
         println!("  /stats          session token usage");
@@ -155,6 +162,33 @@ impl Repl {
                 Ok(r) => println!("preset  : {}", r.describe()),
                 Err(e) => println!("preset  : {} (error: {e})", p.name),
             }
+        }
+    }
+
+    fn print_mode(&self) {
+        let current = self.engine.mode();
+        println!();
+        println!("mode    : {current} ({})", current.describe());
+        for m in [PermissionMode::Plan, PermissionMode::Permission, PermissionMode::FullAccess] {
+            let mark = if m == current { "*" } else { " " };
+            println!("  {mark} {:<11} {}", m.label(), m.describe());
+        }
+        println!("guardrails: credential reads and database writes/drops are blocked");
+        println!("switch: /mode plan | /mode permission | /mode full-access");
+    }
+
+    fn handle_mode(&mut self, arg: &str) {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            self.print_mode();
+            return;
+        }
+        match arg.parse::<PermissionMode>() {
+            Ok(mode) => {
+                self.engine.set_mode(mode);
+                println!("mode → {} ({})", mode, mode.describe());
+            }
+            Err(e) => println!("{e}"),
         }
     }
 
@@ -199,6 +233,7 @@ impl Repl {
         println!("model    : {}", self.current.model);
         println!("name     : {}", self.current.name);
         println!("api key  : {}", if self.current.api_key.is_empty() { "missing" } else { "set" });
+        println!("mode     : {}", self.engine.mode());
         println!("presets  : {}", self.engine.cfg.preset.len());
     }
 
@@ -343,6 +378,7 @@ impl Repl {
             println!("  7) Check & install update");
             println!("  8) Help");
             println!("  9) Quit");
+            println!("  m) Permission mode (current: {})", self.engine.mode());
             println!("  0) Back to chat");
             let Some(choice) = self.prompt("menu › ").await? else { return Ok(false) };
             match choice.trim() {
@@ -358,6 +394,13 @@ impl Repl {
                     }
                 }
                 "8" => self.print_help(),
+                "m" | "mode" => {
+                    self.handle_mode("");
+                    let Some(choice) = self.prompt("mode (plan|permission|full-access) › ").await? else {
+                        return Ok(false);
+                    };
+                    self.handle_mode(&choice);
+                }
                 "9" => {
                     println!("bye");
                     return Ok(true);
@@ -402,9 +445,10 @@ impl Repl {
     async fn do_turn(&mut self, input: &str) {
         let mut out = std::io::stdout();
         let current = self.current.clone();
+        let approver = guard::interactive_approver(self.lines.clone(), self.color);
         let outcome = self
             .engine
-            .turn_resolved(&self.key, &current, input, &mut |ev| match ev {
+            .turn_resolved_approved(&self.key, &current, input, &mut |ev| match ev {
                 AgentEvent::TextDelta(t) => {
                     let _ = out.write_all(t.as_bytes());
                     let _ = out.flush();
@@ -413,7 +457,7 @@ impl Repl {
                 AgentEvent::ToolEnd { name, ok, preview } => {
                     eprintln!("[hx {} {name}] {preview}", if ok { "✓" } else { "✗" })
                 }
-            })
+            }, approver)
             .await;
         match outcome {
             Ok(o) => {

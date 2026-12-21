@@ -1,5 +1,6 @@
 use crate::agent::{default_system, Agent, AgentEvent, TurnOutcome};
 use crate::config::{Config, ResolvedModel};
+use crate::guard::{self, Approver, PermissionMode};
 use crate::mcp::McpManager;
 use crate::provider::{anthropic::Anthropic, openai::OpenAiCompat, Provider};
 use crate::session::Store;
@@ -17,6 +18,7 @@ pub struct Engine {
     pub workdir: PathBuf,
     pub allow_shell: bool,
     pub skills: Vec<Skill>,
+    mode: PermissionMode,
     providers: Mutex<HashMap<String, Arc<dyn Provider>>>,
     mcp: OnceCell<Arc<McpManager>>,
 }
@@ -25,15 +27,25 @@ impl Engine {
     pub fn new(cfg: Config, store: Store, workdir: Option<PathBuf>, allow_shell: bool) -> Self {
         let wd = workdir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let skills = skills::discover(&wd, &cfg.skills);
+        let mode = cfg.guardrails.mode;
         Engine {
             cfg,
             store: Arc::new(AsyncMutex::new(store)),
             workdir: wd,
             allow_shell,
             skills,
+            mode,
             providers: Mutex::new(HashMap::new()),
             mcp: OnceCell::new(),
         }
+    }
+
+    pub fn mode(&self) -> PermissionMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: PermissionMode) {
+        self.mode = mode;
     }
 
     /// Connect configured MCP servers once (lazy), sharing handles across turns.
@@ -66,17 +78,64 @@ impl Engine {
         input: &str,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnOutcome> {
-        let resolved = self.cfg.resolve(model_name)?;
-        self.turn_resolved(session_key, &resolved, input, emit).await
+        self.turn_with_approver(session_key, model_name, input, emit, None).await
     }
 
-    /// Run one turn with an already-resolved model (used by the REPL after `/model`).
+    /// One turn with an interactive approval callback (used by `hx run`).
+    pub async fn turn_approved(
+        &self,
+        session_key: &str,
+        model_name: Option<&str>,
+        input: &str,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+        approver: Approver,
+    ) -> Result<TurnOutcome> {
+        self.turn_with_approver(session_key, model_name, input, emit, Some(approver)).await
+    }
+
+    async fn turn_with_approver(
+        &self,
+        session_key: &str,
+        model_name: Option<&str>,
+        input: &str,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+        approver: Option<Approver>,
+    ) -> Result<TurnOutcome> {
+        let resolved = self.cfg.resolve(model_name)?;
+        self.turn_resolved_inner(session_key, &resolved, input, emit, approver).await
+    }
+
+    /// Run one turn with an already-resolved model and no approver (asks are denied).
+    #[allow(dead_code)]
     pub async fn turn_resolved(
         &self,
         session_key: &str,
         resolved: &ResolvedModel,
         input: &str,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<TurnOutcome> {
+        self.turn_resolved_inner(session_key, resolved, input, emit, None).await
+    }
+
+    /// Run one resolved-model turn with an approval callback.
+    pub async fn turn_resolved_approved(
+        &self,
+        session_key: &str,
+        resolved: &ResolvedModel,
+        input: &str,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+        approver: Approver,
+    ) -> Result<TurnOutcome> {
+        self.turn_resolved_inner(session_key, resolved, input, emit, Some(approver)).await
+    }
+
+    async fn turn_resolved_inner(
+        &self,
+        session_key: &str,
+        resolved: &ResolvedModel,
+        input: &str,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+        approver: Option<Approver>,
     ) -> Result<TurnOutcome> {
         let sid = {
             let mut store = self.store.lock().await;
@@ -90,11 +149,14 @@ impl Engine {
         let mcp = self.mcp().await;
         let tools = ToolRegistry::new(self.cfg.tools.enabled.clone(), self.workdir.clone(), self.cfg.limits.clone())
             .with_mcp(mcp);
+        let mode = self.mode();
         let mut system = default_system(&self.workdir.display().to_string());
         if let Some(section) = skills::prompt_section(&self.skills) {
             system.push_str("\n\n");
             system.push_str(&section);
         }
+        system.push_str("\n\n");
+        system.push_str(&guard::prompt_section(mode));
         let agent = Agent::new(
             provider,
             resolved.model.clone(),
@@ -104,7 +166,8 @@ impl Engine {
             self.cfg.limits.max_steps,
             self.cfg.limits.max_tokens,
             self.cfg.limits.context_budget,
-        );
+        )
+        .with_mode(mode);
 
         let mut history;
         let mut saved_len;
@@ -114,7 +177,7 @@ impl Engine {
             saved_len = history.len();
         }
 
-        let outcome = agent.turn(&mut history, input, emit).await;
+        let outcome = agent.turn_with(&mut history, input, emit, approver.as_ref()).await;
 
         {
             let mut store = self.store.lock().await;

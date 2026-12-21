@@ -1,3 +1,4 @@
+use crate::guard::PermissionMode;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,6 +27,12 @@ enabled = ["bash", "read_file", "write_file", "edit_file", "web_fetch"]
 allow_shell = true                  # shell in `hx chat` / `hx run`
 allow_shell_in_serve = false        # shell when driven from Telegram/Slack
 workdir = ""                        # empty = current dir at start
+
+[guardrails]
+# plan        = planning only (read/research; no writes, shell, or MCP)
+# permission  = ask before every write/access (default, safest)
+# full-access = no approval prompts; credential + database guardrails still enforced
+mode = "permission"
 
 [telegram]
 enabled = false
@@ -100,6 +107,7 @@ pub struct Config {
     pub model: ModelSection,
     pub limits: Limits,
     pub tools: ToolsSection,
+    pub guardrails: GuardrailsSection,
     pub telegram: TelegramSection,
     pub slack: SlackSection,
     pub skills: SkillsSection,
@@ -146,6 +154,18 @@ pub struct ToolsSection {
     pub allow_shell: bool,
     pub allow_shell_in_serve: bool,
     pub workdir: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardrailsSection {
+    pub mode: PermissionMode,
+}
+
+impl Default for GuardrailsSection {
+    fn default() -> Self {
+        GuardrailsSection { mode: PermissionMode::Permission }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -466,6 +486,18 @@ mod tests {
         assert!(c.skills.enabled);
         assert!(c.skills.extra_dirs.is_empty());
         assert!(c.mcp.servers.is_empty());
+        assert_eq!(c.guardrails.mode, PermissionMode::Permission);
+    }
+
+    #[test]
+    fn parses_guardrails_mode() {
+        let c: Config = toml::from_str("[guardrails]\nmode = \"plan\"\n").unwrap();
+        assert_eq!(c.guardrails.mode, PermissionMode::Plan);
+        let c: Config = toml::from_str("[guardrails]\nmode = \"full-access\"\n").unwrap();
+        assert_eq!(c.guardrails.mode, PermissionMode::FullAccess);
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.guardrails.mode, PermissionMode::Permission);
+        assert!(toml::from_str::<Config>("[guardrails]\nmode = \"bogus\"\n").is_err());
     }
 
     #[test]

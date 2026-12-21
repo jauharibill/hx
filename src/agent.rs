@@ -1,6 +1,7 @@
+use crate::guard::{self, Approver, Decision, PermissionMode};
 use crate::model::{estimate_tokens, Message, Part, Request, Role, StreamEvent, Usage};
 use crate::provider::Provider;
-use crate::tools::ToolRegistry;
+use crate::tools::{ToolRegistry, ToolResult};
 use anyhow::Result;
 use futures_util::StreamExt;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ pub struct Agent {
     system: String,
     tools: ToolRegistry,
     allow_shell: bool,
+    mode: PermissionMode,
     max_steps: usize,
     max_tokens: u32,
     context_budget: usize,
@@ -43,11 +45,28 @@ impl Agent {
         max_tokens: u32,
         context_budget: usize,
     ) -> Self {
-        Agent { provider, model, system, tools, allow_shell, max_steps, max_tokens, context_budget }
+        Agent { provider, model, system, tools, allow_shell, mode: PermissionMode::Permission, max_steps, max_tokens, context_budget }
     }
 
-    /// Run one user turn. `history` is appended in place (user msg + assistant/tool rounds).
+    pub fn with_mode(mut self, mode: PermissionMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Run one user turn without an interactive approver (permission asks are denied).
+    #[allow(dead_code)]
     pub async fn turn(&self, history: &mut Vec<Message>, user_input: &str, emit: &mut (dyn FnMut(AgentEvent) + Send)) -> Result<TurnOutcome> {
+        self.turn_with(history, user_input, emit, None).await
+    }
+
+    /// Run one user turn with optional interactive approval for guarded tool calls.
+    pub async fn turn_with(
+        &self,
+        history: &mut Vec<Message>,
+        user_input: &str,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+        approver: Option<&Approver>,
+    ) -> Result<TurnOutcome> {
         let started = Instant::now();
         history.push(Message::user_text(user_input));
         let mut usage = Usage::default();
@@ -57,7 +76,10 @@ impl Agent {
         for step in 0..self.max_steps.max(1) {
             steps = step + 1;
             prune_history(history, self.context_budget);
-            let specs = self.tools.specs(self.allow_shell);
+            let mut specs = self.tools.specs(self.allow_shell);
+            if self.mode == PermissionMode::Plan {
+                specs.retain(|s| matches!(s.name.as_str(), "read_file" | "web_fetch"));
+            }
             let (assistant_parts, round_usage) = self.request_round(history, specs, emit).await?;
             usage.add(&round_usage);
             if assistant_parts.is_empty() {
@@ -72,7 +94,30 @@ impl Agent {
             for p in &assistant_parts {
                 let Part::ToolUse { id, name, input } = p else { continue };
                 emit(AgentEvent::ToolStart { name: name.clone() });
-                let res = self.tools.execute(name, input, self.allow_shell).await;
+                let res = match guard::check(self.mode, &self.tools.workdir, name, input, user_input) {
+                    Decision::Allow => self.tools.execute(name, input, self.allow_shell).await,
+                    Decision::Deny(reason) => ToolResult {
+                        content: format!("guardrail: {reason}"),
+                        is_error: true,
+                    },
+                    Decision::Ask(req) => {
+                        let approved = match approver {
+                            Some(approver) => approver(req.clone()).await,
+                            None => false,
+                        };
+                        if approved {
+                            self.tools.execute(name, input, self.allow_shell).await
+                        } else {
+                            let what = if req.credential { "credential access" } else { "tool access" };
+                            ToolResult {
+                                content: format!(
+                                    "guardrail: {what} for `{name}` was not approved (permission mode). Ask the user to approve interactively or use `--mode full-access`."
+                                ),
+                                is_error: true,
+                            }
+                        }
+                    }
+                };
                 let preview = crate::tools::clip(&res.content, 160).replace('\n', " ");
                 emit(AgentEvent::ToolEnd { name: name.clone(), ok: !res.is_error, preview });
                 results.push(Part::ToolResult { id: id.clone(), content: res.content, is_error: res.is_error });
@@ -259,7 +304,8 @@ mod tests {
             ],
             vec![StreamEvent::Text("summary".into()), StreamEvent::Done(Usage::default())],
         ]));
-        let agent = Agent::new(provider.clone(), "m".into(), "sys".into(), tools, false, 1, 100, 80_000);
+        let agent = Agent::new(provider.clone(), "m".into(), "sys".into(), tools, false, 1, 100, 80_000)
+            .with_mode(PermissionMode::FullAccess);
         let mut history = Vec::new();
         let outcome = agent.turn(&mut history, "read a.txt", &mut |_| {}).await.unwrap();
         assert_eq!(outcome.steps, 2);
@@ -284,5 +330,61 @@ mod tests {
         let mut history = Vec::new();
         let err = agent.turn(&mut history, "hi", &mut |_| {}).await.unwrap_err();
         assert!(err.to_string().contains("empty response"));
+    }
+
+    #[tokio::test]
+    async fn plan_mode_blocks_write_and_permission_uses_approver() {
+        let dir = std::env::temp_dir().join(format!("hx-agent-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_round = || {
+            vec![
+                vec![
+                    StreamEvent::ToolUse {
+                        id: "c1".into(),
+                        name: "write_file".into(),
+                        input: serde_json::json!({"path": "out.txt", "content": "hello"}),
+                    },
+                    StreamEvent::Done(Usage::default()),
+                ],
+                vec![StreamEvent::Text("done".into()), StreamEvent::Done(Usage::default())],
+            ]
+        };
+        let tools = ToolRegistry::new(
+            vec!["read_file".into(), "write_file".into()],
+            dir.clone(),
+            crate::config::Limits::default(),
+        );
+        let provider = Arc::new(MockProvider::new(write_round()));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 2, 100, 80_000)
+            .with_mode(PermissionMode::Plan);
+        let mut history = Vec::new();
+        agent.turn(&mut history, "write out.txt", &mut |_| {}).await.unwrap();
+        assert!(!dir.join("out.txt").exists(), "plan mode must not write");
+        assert!(history.iter().any(|m| m.parts.iter().any(|p| matches!(
+            p,
+            Part::ToolResult { content, is_error: true, .. } if content.contains("guardrail")
+        ))));
+
+        let tools = ToolRegistry::new(
+            vec!["read_file".into(), "write_file".into()],
+            dir.clone(),
+            crate::config::Limits::default(),
+        );
+        let provider = Arc::new(MockProvider::new(write_round()));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 2, 100, 80_000)
+            .with_mode(PermissionMode::Permission);
+        let approver: Approver = Arc::new(|req| {
+            Box::pin(async move {
+                assert!(req.reason.contains("permission mode"));
+                true
+            })
+        });
+        let mut history = Vec::new();
+        agent
+            .turn_with(&mut history, "write out.txt", &mut |_| {}, Some(&approver))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("out.txt")).unwrap(), "hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
