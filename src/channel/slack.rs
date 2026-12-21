@@ -87,16 +87,26 @@ async fn connect_once(
         };
         let kind = v["type"].as_str().unwrap_or("");
         if kind == "hello" {
-            tracing::debug!("slack: {}", v["url_timeout"].as_u64().unwrap_or(0));
+            tracing::info!("slack: hello url_timeout={}s", v["url_timeout"].as_u64().unwrap_or(0));
             continue;
         }
         if kind == "disconnect" {
             tracing::info!("slack: server requested reconnect");
             return Ok(());
         }
-        if kind != "events" {
+        if !event_envelope(kind) {
+            tracing::debug!("slack: envelope kind={kind} envelope_id={}", v["envelope_id"].as_str().unwrap_or("-"));
             continue;
         }
+        let event_dbg = v["payload"]["event"].clone();
+        tracing::debug!(
+            "slack: event type={} user={} channel={} subtype={:?} bot_id={:?}",
+            event_dbg["type"].as_str().unwrap_or("?"),
+            event_dbg["user"].as_str().unwrap_or("-"),
+            event_dbg["channel"].as_str().unwrap_or("-"),
+            event_dbg.get("subtype"),
+            event_dbg.get("bot_id")
+        );
         let envelope_id = v["envelope_id"].as_str().unwrap_or("").to_string();
         // ack immediately
         if let Err(e) = sender.send(tokio_tungstenite::tungstenite::Message::text(json!({"envelope_id": envelope_id}).to_string())).await {
@@ -120,11 +130,13 @@ async fn connect_once(
             }
         }
         if event.get("bot_id").is_some() || event.get("subtype").is_some() {
+            tracing::debug!("slack: skip bot/subtype message");
             continue;
         }
         let Some(text) = event["text"].as_str().map(str::to_string) else { continue };
         let user = event["user"].as_str().unwrap_or("").to_string();
         if !allow_users.is_empty() && !allow_users.iter().any(|u| u == &user) {
+            tracing::debug!("slack: skip user {user} (not in allowlist of {})", allow_users.len());
             continue;
         }
         let channel = event["channel"].as_str().unwrap_or("");
@@ -135,6 +147,7 @@ async fn connect_once(
             let mention = format!("<@{bot_user_id}>");
             let mention_named = format!("<@{bot_user_id}|");
             if !clean.contains(&mention) && !clean.contains(&mention_named) {
+                tracing::debug!("slack: skip channel message without mention");
                 continue;
             }
         }
@@ -168,6 +181,12 @@ async fn connect_once(
         });
     }
     Ok(())
+}
+
+/// Socket Mode delivers event callbacks as `events_api` envelopes; `events` is
+/// accepted too so older/alternate servers keep working.
+fn event_envelope(kind: &str) -> bool {
+    kind == "events_api" || kind == "events"
 }
 
 /// Channel threads use a session per thread root; top-level channel messages start
@@ -235,6 +254,15 @@ async fn send_slack_message(client: &reqwest::Client, bot_token: &str, channel: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_envelope_accepts_socket_mode_event_kinds() {
+        assert!(event_envelope("events_api"));
+        assert!(event_envelope("events"));
+        assert!(!event_envelope("hello"));
+        assert!(!event_envelope("disconnect"));
+        assert!(!event_envelope(""));
+    }
 
     #[test]
     fn top_level_message_and_thread_reply_share_session_key() {

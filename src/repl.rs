@@ -22,6 +22,14 @@ pub async fn run(engine: Engine, session: Option<String>, model: Option<String>)
     let key = format!("cli:{}", session.as_deref().unwrap_or("default"));
     let current = engine.cfg.resolve(model.as_deref())?;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    // Full-screen log box when attached to a terminal; plain lines when piped/CI.
+    let transcript = crate::tui::Transcript::new();
+    let title = format!("hx chat · {} · {}", key, current.describe());
+    let live = if std::io::stdout().is_terminal() {
+        Some(crate::tui::Live::start(transcript.clone(), color, title)?)
+    } else {
+        None
+    };
     let mut repl = Repl {
         engine,
         lines: Arc::new(tokio::sync::Mutex::new(BufReader::new(tokio::io::stdin()).lines())),
@@ -30,9 +38,16 @@ pub async fn run(engine: Engine, session: Option<String>, model: Option<String>)
         color,
         pending_images: Vec::new(),
         pending_names: Vec::new(),
+        transcript,
+        live,
     };
     repl.banner();
-    repl.main_loop().await
+    let res = repl.main_loop().await;
+    if let Some(live) = repl.live.as_mut() {
+        let _ = live.draw_once("");
+        live.shutdown();
+    }
+    res
 }
 
 struct Repl {
@@ -45,16 +60,29 @@ struct Repl {
     pending_images: Vec<Part>,
     /// Human-readable source paths of `pending_images`.
     pending_names: Vec<String>,
+    /// Log sink shared with the renderer.
+    transcript: crate::tui::Transcript,
+    /// Present only when stdout is a terminal.
+    live: Option<crate::tui::Live>,
 }
 
 impl Repl {
+    /// Emit one log line to the transcript (TUI) or straight to stdout (piped).
+    fn say(&self, line: impl Into<String>) {
+        let line = line.into();
+        self.transcript.push(line.clone(), None);
+        if self.live.is_none() {
+            println!("{line}");
+        }
+    }
+
     fn banner(&self) {
-        println!("{}", self.paint("1", "hx chat"));
-        println!("  {} {}", self.paint("2", "session"), self.key);
-        println!("  {} {}", self.paint("2", "model  "), self.current.describe());
-        println!("  {} {}", self.paint("2", "mode   "), self.engine.mode());
-        println!("  {}", self.paint("2", "/help commands · /menu menu · /model switch model · /mode guardrails"));
-        println!();
+        self.say(format!("{}", self.paint("1", "hx chat")));
+        self.say(format!("  {} {}", self.paint("2", "session"), self.key));
+        self.say(format!("  {} {}", self.paint("2", "model  "), self.current.describe()));
+        self.say(format!("  {} {}", self.paint("2", "mode   "), self.engine.mode()));
+        self.say(format!("  {}", self.paint("2", "/help commands · /menu menu · /model switch model · /mode guardrails")));
+        self.say("");
     }
 
     fn paint(&self, code: &str, text: &str) -> String {
@@ -63,10 +91,21 @@ impl Repl {
 
     async fn main_loop(&mut self) -> Result<()> {
         loop {
-            print!("\n{} ", self.paint("36", "›"));
-            std::io::stdout().flush()?;
-            let next = { self.lines.lock().await.next_line().await? };
-            let Some(line) = next else { break };
+            if self.live.is_none() {
+                print!("\n{} ", self.paint("36", "›"));
+                std::io::stdout().flush()?;
+            }
+            let next = self.read_input("›").await?;
+            let line = match next {
+                crate::tui::PromptResult::Line(l) => l,
+                // Ctrl-C at an idle prompt leaves the chat.
+                crate::tui::PromptResult::Interrupted => {
+                    self.say("");
+                    self.say("bye");
+                    break;
+                }
+                crate::tui::PromptResult::Eof => break,
+            };
             let input = line.trim().to_string();
             if input.is_empty() {
                 continue;
@@ -96,17 +135,31 @@ impl Repl {
     }
 
     async fn prompt(&mut self, label: &str) -> Result<Option<String>> {
-        print!("{label}");
+        match self.read_input(label.trim_end()).await? {
+            crate::tui::PromptResult::Line(l) => Ok(Some(l.trim().to_string())),
+            crate::tui::PromptResult::Interrupted => Ok(Some(String::new())),
+            crate::tui::PromptResult::Eof => Ok(None),
+        }
+    }
+
+    /// Read one line: through the TUI when active, otherwise from piped stdin.
+    async fn read_input(&mut self, label: &str) -> Result<crate::tui::PromptResult> {
+        if let Some(live) = self.live.as_mut() {
+            return live.read_line(label, None).await;
+        }
+        print!("{label} ");
         std::io::stdout().flush()?;
         let next = { self.lines.lock().await.next_line().await? };
-        let Some(line) = next else { return Ok(None) };
-        Ok(Some(line.trim().to_string()))
+        Ok(match next {
+            Some(l) => crate::tui::PromptResult::Line(l),
+            None => crate::tui::PromptResult::Eof,
+        })
     }
 
     async fn handle_slash(&mut self, cmd: &str, arg: &str) -> Result<bool> {
         match cmd {
             "quit" | "exit" | "q" => {
-                println!("bye");
+                self.say("bye");
                 return Ok(false);
             }
             "help" | "h" | "?" => self.print_help(),
@@ -135,10 +188,10 @@ impl Repl {
             "update" => {
                 let check_only = arg.trim() == "check";
                 if let Err(e) = update::run(check_only, false).await {
-                    eprintln!("update error: {e:#}");
+                    self.say(format!("update error: {e:#}"));
                 }
             }
-            other => println!("unknown command /{other} (try /help or /menu)"),
+            other => self.say(format!("unknown command /{other} (try /help or /menu)")),
         }
         Ok(true)
     }
@@ -152,7 +205,7 @@ impl Repl {
         if matches!(raw, "clear" | "reset" | "none") {
             self.pending_images.clear();
             self.pending_names.clear();
-            println!("images cleared");
+            self.say("images cleared");
             return;
         }
         let path = guard::resolve_path(&self.engine.workdir, raw);
@@ -160,50 +213,50 @@ impl Repl {
             Ok(part) => {
                 self.pending_images.push(part);
                 self.pending_names.push(path.display().to_string());
-                println!("attached image: {} ({} attached, sent with your next message)", path.display(), self.pending_images.len());
+                self.say(format!("attached image: {} ({} attached, sent with your next message)", path.display(), self.pending_images.len()));
             }
-            Err(e) => println!("image error: {e}"),
+            Err(e) => self.say(format!("image error: {e}")),
         }
     }
 
     fn print_images(&self) {
-        println!();
+        self.say("");
         if self.pending_images.is_empty() {
-            println!("no images attached (use /image <path>)");
+            self.say("no images attached (use /image <path>)");
             return;
         }
-        println!("attached images ({}):", self.pending_images.len());
+        self.say(format!("attached images ({}):", self.pending_images.len()));
         for name in &self.pending_names {
-            println!("  {name}");
+            self.say(format!("  {name}"));
         }
     }
 
     fn print_help(&self) {
-        println!();
-        println!("{}", self.paint("1", "Commands"));
-        println!("  /menu           interactive menu (switch model, stats, update, ...)");
-        println!("  /model          pick a model interactively (presets + provider models)");
-        println!("  /model <name>   switch directly to a preset name or model id");
-        println!("  /models         list current model and configured presets");
-        println!("  /mode [name]    show or switch guardrail mode (plan | permission | full-access)");
-        println!("  /skills         list discovered skills");
-        println!("  /image <path>   attach an image (png/jpeg/gif/webp) to the next message");
-        println!("  /image          list attached images · /image clear removes them");
-        println!("  /mcp            list connected MCP servers and tools");
-        println!("  /stats          session token usage");
-        println!("  /new            clear session history");
-        println!("  /update         check and install latest hx release");
-        println!("  /update check   only check for updates");
-        println!("  /status         show session, provider, base URL, and model");
-        println!("  /help           show this help");
-        println!("  /quit           exit");
+        self.say("");
+        self.say(format!("{}", self.paint("1", "Commands")));
+        self.say("  /menu           interactive menu (switch model, stats, update, ...)");
+        self.say("  /model          pick a model interactively (presets + provider models)");
+        self.say("  /model <name>   switch directly to a preset name or model id");
+        self.say("  /models         list current model and configured presets");
+        self.say("  /mode [name]    show or switch guardrail mode (plan | permission | full-access)");
+        self.say("  /skills         list discovered skills");
+        self.say("  /image <path>   attach an image (png/jpeg/gif/webp) to the next message");
+        self.say("  /image          list attached images · /image clear removes them");
+        self.say("  /mcp            list connected MCP servers and tools");
+        self.say("  /stats          session token usage");
+        self.say("  /new            clear session history");
+        self.say("  /update         check and install latest hx release");
+        self.say("  /update check   only check for updates");
+        self.say("  /status         show session, provider, base URL, and model");
+        self.say("  /help           show this help");
+        self.say("  /quit           exit");
     }
 
     fn print_models(&self) {
-        println!();
-        println!("current : {}", self.current.describe());
+        self.say("");
+        self.say(format!("current : {}", self.current.describe()));
         if self.engine.cfg.preset.is_empty() {
-            println!("presets : none (use /model to fetch models from the provider)");
+            self.say("presets : none (use /model to fetch models from the provider)");
             return;
         }
         self.print_presets();
@@ -212,22 +265,22 @@ impl Repl {
     fn print_presets(&self) {
         for p in &self.engine.cfg.preset {
             match self.engine.cfg.resolve(Some(&p.name)) {
-                Ok(r) => println!("preset  : {}", r.describe()),
-                Err(e) => println!("preset  : {} (error: {e})", p.name),
+                Ok(r) => self.say(format!("preset  : {}", r.describe())),
+                Err(e) => self.say(format!("preset  : {} (error: {e})", p.name)),
             }
         }
     }
 
     fn print_mode(&self) {
         let current = self.engine.mode();
-        println!();
-        println!("mode    : {current} ({})", current.describe());
+        self.say("");
+        self.say(format!("mode    : {current} ({})", current.describe()));
         for m in [PermissionMode::Plan, PermissionMode::Permission, PermissionMode::FullAccess] {
             let mark = if m == current { "*" } else { " " };
-            println!("  {mark} {:<11} {}", m.label(), m.describe());
+            self.say(format!("  {mark} {:<11} {}", m.label(), m.describe()));
         }
-        println!("guardrails: credential reads and database writes/drops are blocked");
-        println!("switch: /mode plan | /mode permission | /mode full-access");
+        self.say("guardrails: credential reads and database writes/drops are blocked");
+        self.say("switch: /mode plan | /mode permission | /mode full-access");
     }
 
     fn handle_mode(&mut self, arg: &str) {
@@ -239,55 +292,53 @@ impl Repl {
         match arg.parse::<PermissionMode>() {
             Ok(mode) => {
                 self.engine.set_mode(mode);
-                println!("mode → {} ({})", mode, mode.describe());
+                self.say(format!("mode → {} ({})", mode, mode.describe()));
             }
-            Err(e) => println!("{e}"),
+            Err(e) => self.say(format!("{e}")),
         }
     }
 
     fn print_skills(&self) {
-        println!();
+        self.say("");
         if !self.engine.cfg.skills.enabled {
-            println!("skills disabled in config ([skills] enabled = false)");
+            self.say("skills disabled in config ([skills] enabled = false)");
             return;
         }
         if self.engine.skills.is_empty() {
-            println!(
-                "no skills found (put SKILL.md in ~/.hx/skills/<name>/ or <workdir>/.hx/skills/<name>/)"
-            );
+            self.say("no skills found (put SKILL.md in ~/.hx/skills/<name>/ or <workdir>/.hx/skills/<name>/)");
             return;
         }
         for s in &self.engine.skills {
-            println!("{}: {}", s.name, s.description);
-            println!("  {}", s.path.display());
+            self.say(format!("{}: {}", s.name, s.description));
+            self.say(format!("  {}", s.path.display()));
         }
     }
 
     async fn print_mcp(&self) -> Result<()> {
-        println!();
+        self.say("");
         let mcp = self.engine.mcp().await;
         for line in mcp.summary_lines() {
-            println!("{line}");
+            self.say(format!("{line}"));
         }
         if !mcp.tools().is_empty() {
-            println!("tools:");
+            self.say("tools:");
             for t in mcp.tools() {
-                println!("  {} <- {}/{}", t.name, t.server, t.raw_name);
+                self.say(format!("  {} <- {}/{}", t.name, t.server, t.raw_name));
             }
         }
         Ok(())
     }
 
     fn print_status(&self) {
-        println!();
-        println!("session  : {}", self.key);
-        println!("provider : {}", self.current.provider);
-        println!("base url : {}", self.current.base_url);
-        println!("model    : {}", self.current.model);
-        println!("name     : {}", self.current.name);
-        println!("api key  : {}", if self.current.api_key.is_empty() { "missing" } else { "set" });
-        println!("mode     : {}", self.engine.mode());
-        println!("presets  : {}", self.engine.cfg.preset.len());
+        self.say("");
+        self.say(format!("session  : {}", self.key));
+        self.say(format!("provider : {}", self.current.provider));
+        self.say(format!("base url : {}", self.current.base_url));
+        self.say(format!("model    : {}", self.current.model));
+        self.say(format!("name     : {}", self.current.name));
+        self.say(format!("api key  : {}", if self.current.api_key.is_empty() { "missing" } else { "set" }));
+        self.say(format!("mode     : {}", self.engine.mode()));
+        self.say(format!("presets  : {}", self.engine.cfg.preset.len()));
     }
 
     fn switch_model(&mut self, arg: &str) {
@@ -299,7 +350,7 @@ impl Repl {
             match self.engine.cfg.resolve(Some(arg)) {
                 Ok(r) => r,
                 Err(e) => {
-                    println!("model error: {e:#}");
+                    self.say(format!("model error: {e:#}"));
                     return;
                 }
             }
@@ -307,12 +358,12 @@ impl Repl {
             self.current.with_model(arg)
         };
         self.current = next;
-        println!("model → {}", self.current.describe());
+        self.say(format!("model → {}", self.current.describe()));
     }
 
     async fn pick_model(&mut self) -> Result<()> {
-        println!();
-        println!("Current: {}", self.paint("1", &self.current.describe()));
+        self.say("");
+        self.say(format!("Current: {}", self.paint("1", &self.current.describe())));
         let mut entries: Vec<Entry> = Vec::new();
         for p in &self.engine.cfg.preset {
             if let Ok(r) = self.engine.cfg.resolve(Some(&p.name)) {
@@ -326,16 +377,16 @@ impl Repl {
         }
         let preset_count = entries.len();
         if preset_count > 0 {
-            println!("\nPresets:");
+            self.say("\nPresets:");
             for (i, e) in entries.iter().enumerate().take(40) {
-                println!("  {:>3}) {}", i + 1, e.label);
+                self.say(format!("  {:>3}) {}", i + 1, e.label));
             }
             if preset_count > 40 {
-                println!("  ... and {} more presets", preset_count - 40);
+                self.say(format!("  ... and {} more presets", preset_count - 40));
             }
         }
 
-        println!("\nProvider models from {}:", self.current.base_url);
+        self.say(format!("\nProvider models from {}:", self.current.base_url));
         match setup::list_models(&self.current.provider, &self.current.base_url, &self.current.api_key).await {
             Ok(models) if !models.is_empty() => {
                 let live_start = entries.len();
@@ -350,33 +401,33 @@ impl Repl {
                 let live_count = entries.len() - live_start;
                 let shown = live_count.min(60);
                 for i in live_start..live_start + shown {
-                    println!("  {:>3}) {}", i + 1, entries[i].label);
+                    self.say(format!("  {:>3}) {}", i + 1, entries[i].label));
                 }
                 if live_count > shown {
-                    println!("  ... and {} more; type text to filter", live_count - shown);
+                    self.say(format!("  ... and {} more; type text to filter", live_count - shown));
                 }
             }
-            Ok(_) => println!("  (provider returned no models)"),
-            Err(e) => println!("  warning: could not list models: {e:#}"),
+            Ok(_) => self.say("  (provider returned no models)"),
+            Err(e) => self.say(format!("  warning: could not list models: {e:#}")),
         }
         if entries.is_empty() {
-            println!("  (no models listed; type a model id to use with the current provider)");
+            self.say("  (no models listed; type a model id to use with the current provider)");
         }
 
-        println!("Type a number, model id, or search text (Enter cancels).");
+        self.say("Type a number, model id, or search text (Enter cancels).");
         loop {
             let Some(input) = self.prompt("Model › ").await? else { return Ok(()) };
             if input.is_empty() {
-                println!("cancelled");
+                self.say("cancelled");
                 return Ok(());
             }
             if let Ok(n) = input.parse::<usize>() {
                 if n >= 1 && n <= entries.len() {
                     self.current = entries[n - 1].resolved.clone();
-                    println!("model → {}", self.current.describe());
+                    self.say(format!("model → {}", self.current.describe()));
                     return Ok(());
                 }
-                println!("number out of range (1..{})", entries.len());
+                self.say(format!("number out of range (1..{})", entries.len()));
                 continue;
             }
             let lower = input.to_lowercase();
@@ -385,7 +436,7 @@ impl Repl {
                     || e.preset_name.as_deref().map(|n| n.eq_ignore_ascii_case(&input)).unwrap_or(false)
             }) {
                 self.current = e.resolved.clone();
-                println!("model → {}", self.current.describe());
+                self.say(format!("model → {}", self.current.describe()));
                 return Ok(());
             }
             let matches: Vec<usize> = entries
@@ -398,41 +449,41 @@ impl Repl {
                 .collect();
             if matches.len() == 1 {
                 self.current = entries[matches[0]].resolved.clone();
-                println!("model → {}", self.current.describe());
+                self.say(format!("model → {}", self.current.describe()));
                 return Ok(());
             }
             if matches.len() > 1 {
-                println!("Matches:");
+                self.say("Matches:");
                 for idx in matches.iter().take(40) {
-                    println!("  {:>3}) {}", idx + 1, entries[*idx].label);
+                    self.say(format!("  {:>3}) {}", idx + 1, entries[*idx].label));
                 }
                 if matches.len() > 40 {
-                    println!("  ... {} more", matches.len() - 40);
+                    self.say(format!("  ... {} more", matches.len() - 40));
                 }
-                println!("Type a number or more specific text.");
+                self.say("Type a number or more specific text.");
                 continue;
             }
             self.current = self.current.with_model(&input);
-            println!("model → {} (custom id)", self.current.describe());
+            self.say(format!("model → {} (custom id)", self.current.describe()));
             return Ok(());
         }
     }
 
     async fn menu(&mut self) -> Result<bool> {
         loop {
-            println!();
-            println!("{}", self.paint("1", "hx menu"));
-            println!("  1) Switch model");
-            println!("  2) Show current model & presets");
-            println!("  3) Skills");
-            println!("  4) MCP servers & tools");
-            println!("  5) Session stats");
-            println!("  6) New session (clear history)");
-            println!("  7) Check & install update");
-            println!("  8) Help");
-            println!("  9) Quit");
-            println!("  m) Permission mode (current: {})", self.engine.mode());
-            println!("  0) Back to chat");
+            self.say("");
+            self.say(format!("{}", self.paint("1", "hx menu")));
+            self.say("  1) Switch model");
+            self.say("  2) Show current model & presets");
+            self.say("  3) Skills");
+            self.say("  4) MCP servers & tools");
+            self.say("  5) Session stats");
+            self.say("  6) New session (clear history)");
+            self.say("  7) Check & install update");
+            self.say("  8) Help");
+            self.say("  9) Quit");
+            self.say(format!("  m) Permission mode (current: {})", self.engine.mode()));
+            self.say("  0) Back to chat");
             let Some(choice) = self.prompt("menu › ").await? else { return Ok(false) };
             match choice.trim() {
                 "1" => self.pick_model().await?,
@@ -443,7 +494,7 @@ impl Repl {
                 "6" => self.reset_session().await?,
                 "7" => {
                     if let Err(e) = update::run(false, false).await {
-                        eprintln!("update error: {e:#}");
+                        self.say(format!("update error: {e:#}"));
                     }
                 }
                 "8" => self.print_help(),
@@ -455,11 +506,11 @@ impl Repl {
                     self.handle_mode(&choice);
                 }
                 "9" => {
-                    println!("bye");
+                    self.say("bye");
                     return Ok(true);
                 }
                 "0" | "" | "b" | "back" => return Ok(false),
-                other => println!("unknown choice {other}"),
+                other => self.say(format!("unknown choice {other}")),
             }
         }
     }
@@ -468,7 +519,7 @@ impl Repl {
         let mut store = self.engine.store.lock().await;
         let n = store.reset(&self.key)?;
         drop(store);
-        println!("session cleared ({n} messages removed)");
+        self.say(format!("session cleared ({n} messages removed)"));
         Ok(())
     }
 
@@ -477,28 +528,26 @@ impl Repl {
         match store.find(&self.key)? {
             Some(s) => {
                 let cache_pct = s.cache_hit_pct();
-                println!();
-                println!("session : {}", s.key);
-                println!("turns   : {}", fmt_count(s.turns));
-                println!(
+                self.say("");
+                self.say(format!("session : {}", s.key));
+                self.say(format!("turns   : {}", fmt_count(s.turns)));
+                self.say(format!(
                     "input   : {} tokens (cache read {}, cache write {})",
                     fmt_count(s.input),
                     fmt_count(s.cache_read),
                     fmt_count(s.cache_write)
-                );
-                println!("output  : {} tokens", fmt_count(s.output));
-                println!("cache   : {:.0}%", cache_pct);
-                println!("messages: {}", s.messages);
+                ));
+                self.say(format!("output  : {} tokens", fmt_count(s.output)));
+                self.say(format!("cache   : {:.0}%", cache_pct));
+                self.say(format!("messages: {}", s.messages));
             }
-            None => println!("no stats yet"),
+            None => self.say("no stats yet"),
         }
         Ok(())
     }
 
     async fn do_turn(&mut self, input: &str) {
-        let mut out = std::io::stdout();
         let current = self.current.clone();
-        let approver = guard::interactive_approver(self.lines.clone(), self.color);
         // Pending `/image` attachments plus an auto-attached path pasted as text.
         let mut images = std::mem::take(&mut self.pending_images);
         let names = std::mem::take(&mut self.pending_names);
@@ -515,26 +564,47 @@ impl Repl {
                             path.display()
                         );
                     }
-                    Err(e) => eprintln!("image error: {e}"),
+                    Err(e) => self.say(format!("image error: {e}")),
                 }
             }
         } else if !names.is_empty() {
-            eprintln!("[hx image] {}", names.join(", "));
+            self.say(format!("[hx image] {}", names.join(", ")));
         }
-        let outcome = self
-            .engine
-            .turn_resolved_approved_images(&self.key, &current, &prompt, images, &mut |ev| match ev {
-                AgentEvent::TextDelta(t) => {
-                    let _ = out.write_all(t.as_bytes());
-                    let _ = out.flush();
-                }
-                AgentEvent::ToolStart { name } => eprintln!("\n[hx → {name}]"),
-                AgentEvent::ToolEnd { name, ok, preview } => {
-                    eprintln!("[hx {} {name}] {preview}", if ok { "✓" } else { "✗" })
-                }
-                AgentEvent::Warning(w) => eprintln!("\n[hx] {w}"),
-            }, approver)
-            .await;
+        self.say(format!("{} {input}", self.paint("36", "›")));
+
+        let transcript = self.transcript.clone();
+        let mut emit = move |ev: AgentEvent| match ev {
+            AgentEvent::TextDelta(t) => transcript.push_text(&t),
+            AgentEvent::ToolStart { name } => {
+                transcript.finish_partial();
+                transcript.push(format!("[hx → {name}]"), Some("2"));
+            }
+            AgentEvent::ToolEnd { name, ok, preview } => {
+                transcript.finish_partial();
+                let mark = if ok { "✓" } else { "✗" };
+                transcript.push(format!("[hx {mark} {name}] {preview}"), Some("2"));
+            }
+            AgentEvent::Warning(w) => {
+                transcript.finish_partial();
+                transcript.push(format!("[hx] {w}"), Some("33"));
+            }
+        };
+
+        let outcome = if let Some(live) = self.live.as_mut() {
+            live.run_turn(|approver| async {
+                self.engine
+                    .turn_resolved_approved_images(&self.key, &current, &prompt, images, &mut emit, approver)
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(e))
+        } else {
+            let approver = guard::interactive_approver(self.lines.clone(), self.color);
+            self.engine
+                .turn_resolved_approved_images(&self.key, &current, &prompt, images, &mut emit, approver)
+                .await
+        };
+        self.transcript.finish_partial();
         match outcome {
             Ok(o) => {
                 let u = &o.usage;
@@ -548,24 +618,24 @@ impl Repl {
                     fmt_count(u.output as i64),
                     cache_pct
                 );
-                eprintln!("\n{}", self.paint("2", &footer));
+                self.say(format!("\n{}", self.paint("2", &footer)));
                 if o.truncated {
-                    eprintln!(
+                    self.say(format!(
                         "{}",
                         self.paint("33", "[hx] a reply was cut off at max_tokens — raise [limits] max_tokens if this repeats")
-                    );
+                    ));
                 }
                 if o.step_limit_hit {
-                    eprintln!(
+                    self.say(format!(
                         "{}",
                         self.paint(
                             "33",
                             "[hx] step limit hit — the job may be unfinished. Type \"lanjut\" to continue."
                         )
-                    );
+                    ));
                 }
             }
-            Err(e) => eprintln!("\nhx error: {e:#}"),
+            Err(e) => self.say(format!("\nhx error: {e:#}")),
         }
     }
 }

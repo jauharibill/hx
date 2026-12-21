@@ -13,6 +13,7 @@ anyhow = "1"
 async-stream = "0.3"
 base64 = "0.22"
 chrono = "0.4"
+crossterm = { version = "0.29", features = ["event-stream"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "5"
 futures-util = "0.3"
@@ -25,6 +26,7 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 
 [profile.release]

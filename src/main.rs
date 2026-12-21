@@ -12,6 +12,7 @@ mod session;
 mod setup;
 mod skills;
 mod tools;
+mod tui;
 mod update;
 
 use agent::AgentEvent;

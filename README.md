@@ -129,6 +129,15 @@ charges a flat cost per image, so pruning and context budgeting stay accurate.
 Attaching a credential-looking path (`~/.ssh`, `.env`, …) is blocked by the
 credential guardrail.
 
+## Chat UI
+
+`hx chat` runs in a full-screen transcript box: a bordered log with its own
+scroll (mouse wheel, PgUp/PgDn, arrows, End — long output does not rely on
+terminal scrollback), a spinner while the agent works, and permission
+prompts answered inline just above the input line. On a pipe or non-terminal
+stdout it degrades to plain lines, so `hx chat | tee log.txt` and CI keep
+working.
+
 ## Skills
 
 A skill is a folder containing `SKILL.md` with YAML frontmatter (`name`, `description`):
