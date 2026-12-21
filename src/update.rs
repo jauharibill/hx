@@ -30,6 +30,9 @@ pub struct UpdateInfo {
     pub up_to_date: bool,
     pub release_url: Option<String>,
     pub asset: Option<Asset>,
+    /// Name this platform would need (e.g. `hx-macos-aarch64`), whether or not
+    /// the release actually ships it.
+    pub asset_name: String,
 }
 
 /// CLI entry point for `hx update [--check] [--force]`.
@@ -47,10 +50,16 @@ pub async fn run(check_only: bool, force: bool) -> Result<()> {
     if check_only {
         if info.up_to_date {
             println!("status  : up to date");
+        } else if info.asset.is_none() {
+            println!("status  : v{} available, but no build for this platform ({})", info.latest, info.asset_name);
+            println!("        install manually from the release page or via your package manager");
         } else {
             println!("status  : update available (run `hx update`)");
         }
         return Ok(());
+    }
+    if info.asset.is_none() {
+        bail!("release {} has no build for this platform ({}) — download it from the release page or install via your package manager, or build locally with `cargo build --release`", info.latest_tag, info.asset_name);
     }
     let path = install(&info).await?;
     println!("status  : installed v{} -> {}", info.latest, path.display());
@@ -79,7 +88,7 @@ pub async fn check() -> Result<UpdateInfo> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let up_to_date = !is_newer(&latest, &current);
     let asset_name = expected_asset_name();
-    let asset = release.assets.iter().find(|a| a.name == asset_name).cloned();
+    let asset = select_asset(&release);
     Ok(UpdateInfo {
         current,
         latest,
@@ -87,7 +96,15 @@ pub async fn check() -> Result<UpdateInfo> {
         up_to_date,
         release_url: release.html_url,
         asset,
+        asset_name,
     })
+}
+
+/// The asset this platform needs, or `None` when the release does not ship it
+/// (e.g. macOS builds are not published).
+fn select_asset(release: &Release) -> Option<Asset> {
+    let name = expected_asset_name();
+    release.assets.iter().find(|a| a.name == name).cloned()
 }
 
 async fn install(info: &UpdateInfo) -> Result<PathBuf> {
@@ -237,5 +254,28 @@ mod tests {
             assert_eq!(asset.unwrap().browser_download_url, "https://example.test/hx");
         }
         assert!(expected_asset_name().starts_with("hx-"));
+    }
+
+    #[test]
+    fn select_asset_present_for_this_platform() {
+        let name = expected_asset_name();
+        let raw = format!(
+            r#"{{"tag_name":"v9.9.9","assets":[{{"name":"{name}","browser_download_url":"u"}}]}}"#
+        );
+        let release: Release = serde_json::from_str(&raw).unwrap();
+        assert_eq!(select_asset(&release).unwrap().browser_download_url, "u");
+    }
+
+    #[test]
+    fn select_asset_missing_for_this_platform_is_none() {
+        // The current release pipeline only publishes Linux builds, so a
+        // macOS binary must not see a phantom asset and promise a self-update.
+        let raw = r#"{"tag_name":"v9.9.9","assets":[
+            {"name":"hx-linux-x86_64","browser_download_url":"u"}
+        ]}"#;
+        let release: Release = serde_json::from_str(raw).unwrap();
+        if expected_asset_name() != "hx-linux-x86_64" {
+            assert!(select_asset(&release).is_none());
+        }
     }
 }
