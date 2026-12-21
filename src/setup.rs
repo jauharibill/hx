@@ -10,12 +10,22 @@ const TELEGRAM_API: &str = "https://api.telegram.org";
 const SLACK_API: &str = "https://slack.com/api";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum SetupTarget {
+pub enum ConnectTarget {
     Provider,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SetupTarget {
     Telegram,
     Slack,
     Channels,
-    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Provider,
+    Telegram,
+    Slack,
 }
 
 struct ProviderChoice {
@@ -76,8 +86,32 @@ const PROVIDERS: &[ProviderChoice] = &[
     },
 ];
 
-/// Interactive provider/model/API-key and chat-channel setup wizard.
-pub async fn run(cfg_arg: Option<&Path>, target: Option<SetupTarget>, force: bool) -> Result<()> {
+/// Interactive provider/model/API-key wizard (`hx connect`).
+pub async fn run_connect(cfg_arg: Option<&Path>, force: bool) -> Result<()> {
+    run_sections(cfg_arg, vec![Section::Provider], force).await
+}
+
+/// Interactive Telegram/Slack channel setup (`hx setup`).
+pub async fn run_setup(cfg_arg: Option<&Path>, target: Option<SetupTarget>, force: bool) -> Result<()> {
+    let target = match target {
+        Some(t) => t,
+        None => match choose_setup_target()? {
+            Some(t) => t,
+            None => {
+                println!("cancelled");
+                return Ok(());
+            }
+        },
+    };
+    let sections = match target {
+        SetupTarget::Telegram => vec![Section::Telegram],
+        SetupTarget::Slack => vec![Section::Slack],
+        SetupTarget::Channels => vec![Section::Telegram, Section::Slack],
+    };
+    run_sections(cfg_arg, sections, force).await
+}
+
+async fn run_sections(cfg_arg: Option<&Path>, sections: Vec<Section>, force: bool) -> Result<()> {
     let path = Config::path(cfg_arg);
     let existed = path.exists();
     let mut cfg = if existed { Config::load(cfg_arg)? } else { Config::default() };
@@ -86,40 +120,29 @@ pub async fn run(cfg_arg: Option<&Path>, target: Option<SetupTarget>, force: boo
         return Ok(());
     }
 
-    let targets: Vec<SetupTarget> = match target {
-        Some(SetupTarget::All) => vec![SetupTarget::Provider, SetupTarget::Telegram, SetupTarget::Slack],
-        Some(SetupTarget::Channels) => vec![SetupTarget::Telegram, SetupTarget::Slack],
-        Some(t) => vec![t],
-        None => match choose_target()? {
-            Some(t) => vec![t],
-            None => {
-                println!("cancelled");
-                return Ok(());
-            }
-        },
-    };
-
-    for (i, t) in targets.iter().enumerate() {
+    for (i, section) in sections.iter().enumerate() {
         if i > 0 {
             println!();
         }
-        match t {
-            SetupTarget::Provider => configure_provider(&mut cfg).await?,
-            SetupTarget::Telegram => configure_telegram(&mut cfg).await?,
-            SetupTarget::Slack => configure_slack(&mut cfg).await?,
-            SetupTarget::Channels | SetupTarget::All => unreachable!(),
+        match section {
+            Section::Provider => configure_provider(&mut cfg).await?,
+            Section::Telegram => configure_telegram(&mut cfg).await?,
+            Section::Slack => configure_slack(&mut cfg).await?,
         }
     }
 
+    let has_provider = sections.contains(&Section::Provider);
+    let has_channels = sections.iter().any(|s| matches!(s, Section::Telegram | Section::Slack));
+
     println!();
-    print_summary(&cfg);
+    print_summary(&cfg, has_provider, has_channels);
     if !confirm(&format!("Save to {}?", path.display()), true)? {
         println!("cancelled");
         return Ok(());
     }
     Config::save(&path, &cfg)?;
     println!("saved {}", path.display());
-    if !cfg.telegram.enabled && !cfg.slack.enabled {
+    if has_provider && !has_channels {
         println!("next: `hx doctor` then `hx run \"say hi\"`");
     } else {
         let hint = if cfg.telegram.enabled && cfg.slack.enabled {
@@ -138,24 +161,20 @@ pub async fn run(cfg_arg: Option<&Path>, target: Option<SetupTarget>, force: boo
     Ok(())
 }
 
-fn choose_target() -> Result<Option<SetupTarget>> {
-    println!("hx connect — provider and chat-channel setup\n");
-    println!("  1) Provider / model / API key");
-    println!("  2) Telegram channel");
-    println!("  3) Slack channel");
-    println!("  4) Telegram + Slack channels");
-    println!("  5) Everything (provider + Telegram + Slack)");
+fn choose_setup_target() -> Result<Option<SetupTarget>> {
+    println!("hx setup — Telegram / Slack channel setup\n");
+    println!("  1) Telegram channel");
+    println!("  2) Slack channel");
+    println!("  3) Telegram + Slack channels");
     println!("  0) Cancel");
     loop {
         let input = prompt_with_default("Choose", "1")?;
         match input.to_lowercase().as_str() {
-            "1" | "provider" | "p" => return Ok(Some(SetupTarget::Provider)),
-            "2" | "telegram" | "tg" => return Ok(Some(SetupTarget::Telegram)),
-            "3" | "slack" => return Ok(Some(SetupTarget::Slack)),
-            "4" | "channels" => return Ok(Some(SetupTarget::Channels)),
-            "5" | "all" | "everything" => return Ok(Some(SetupTarget::All)),
+            "1" | "telegram" | "tg" => return Ok(Some(SetupTarget::Telegram)),
+            "2" | "slack" => return Ok(Some(SetupTarget::Slack)),
+            "3" | "channels" | "all" => return Ok(Some(SetupTarget::Channels)),
             "0" | "q" | "cancel" => return Ok(None),
-            _ => println!("choose a number from 0 to 5"),
+            _ => println!("choose a number from 0 to 3"),
         }
     }
 }
@@ -542,36 +561,43 @@ fn token_state(inline: &str, env_name: &str) -> &'static str {
     }
 }
 
-fn print_summary(cfg: &Config) {
+fn print_summary(cfg: &Config, show_model: bool, show_channels: bool) {
     println!("summary:");
-    println!("  model   : {} / {} @ {}", cfg.model.provider, cfg.model.model, cfg.model.base_url);
-    println!(
-        "  api key : {}",
-        if cfg.resolve(None).map(|m| !m.api_key.is_empty()).unwrap_or(false) {
-            "set"
-        } else {
-            "missing (run `hx connect provider` or set env)"
-        }
-    );
-    if cfg.telegram.enabled {
+    if show_model {
+        println!("  model   : {} / {} @ {}", cfg.model.provider, cfg.model.model, cfg.model.base_url);
         println!(
-            "  telegram: enabled (token: {}; allow_users: {})",
-            token_state(&cfg.telegram.bot_token, &cfg.telegram.bot_token_env),
-            describe_telegram_allow(&cfg.telegram.allow_users)
+            "  api key : {}",
+            if cfg.resolve(None).map(|m| !m.api_key.is_empty()).unwrap_or(false) {
+                "set"
+            } else {
+                "missing (run `hx connect provider` or set env)"
+            }
         );
-    } else {
-        println!("  telegram: disabled");
     }
-    if cfg.slack.enabled {
-        println!(
-            "  slack   : enabled (app token: {}, bot token: {}; require_mention: {}, allow_users: {})",
-            token_state(&cfg.slack.app_token, &cfg.slack.app_token_env),
-            token_state(&cfg.slack.bot_token, &cfg.slack.bot_token_env),
-            cfg.slack.require_mention,
-            describe_slack_allow(&cfg.slack.allow_users)
-        );
-    } else {
-        println!("  slack   : disabled");
+    if show_channels {
+        if !show_model && cfg.resolve(None).map(|m| m.api_key.is_empty()).unwrap_or(true) {
+            println!("  warning : model API key missing; run `hx connect provider` before `hx serve`");
+        }
+        if cfg.telegram.enabled {
+            println!(
+                "  telegram: enabled (token: {}; allow_users: {})",
+                token_state(&cfg.telegram.bot_token, &cfg.telegram.bot_token_env),
+                describe_telegram_allow(&cfg.telegram.allow_users)
+            );
+        } else {
+            println!("  telegram: disabled");
+        }
+        if cfg.slack.enabled {
+            println!(
+                "  slack   : enabled (app token: {}, bot token: {}; require_mention: {}, allow_users: {})",
+                token_state(&cfg.slack.app_token, &cfg.slack.app_token_env),
+                token_state(&cfg.slack.bot_token, &cfg.slack.bot_token_env),
+                cfg.slack.require_mention,
+                describe_slack_allow(&cfg.slack.allow_users)
+            );
+        } else {
+            println!("  slack   : disabled");
+        }
     }
 }
 

@@ -42,10 +42,11 @@ that package manager; `hx update` installs the release binary in place.
 ## Quick start
 
 ```sh
-hx connect           # interactive menu: provider/model, Telegram, Slack
-hx connect provider  # pick provider, paste API key, choose model
-hx connect telegram  # Telegram bot wizard (verifies token)
-hx connect slack     # Slack Socket Mode wizard (verifies tokens)
+hx connect           # connect provider: pick provider, paste API key, choose model
+hx connect provider  # same, with an explicit target
+hx setup             # channel menu: Telegram, Slack, or both
+hx setup telegram    # Telegram bot wizard (verifies token)
+hx setup slack       # Slack Socket Mode wizard (verifies tokens)
 hx doctor          # checks config, key, provider reachability
 hx run "say hi"    # one-shot
 hx chat            # interactive REPL: /help, /menu, /model, /update
@@ -53,7 +54,7 @@ hx update          # check GitHub release and install the latest binary
 hx update --check  # only report current vs latest
 ```
 
-`hx connect` opens a menu: provider/model, Telegram, Slack, both channels, or everything. `hx connect provider` connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx init` still writes the commented default template if you prefer editing manually.
+`hx connect` (or `hx connect provider`) connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx setup` opens a channel menu: Telegram, Slack, or both; `hx setup telegram`, `hx setup slack`, and `hx setup channels` skip the menu. `hx init` still writes the commented default template if you prefer editing manually.
 
 ## Config (`~/.hx/config.toml`)
 
@@ -147,8 +148,9 @@ headers = { Authorization = "Bearer ..." }
 
 ```
 hx init [--force]                      write default config
-hx connect [provider|telegram|slack|channels|all] [--force]
-                                       interactive wizard; no target = menu
+hx connect [provider] [--force]        connect a provider: pick provider, API key, model
+hx setup [telegram|slack|channels] [--force]
+                                       set up chat channels; no target = menu
 hx [--mode plan|permission|full-access] <command>
 hx run [--session S] [--model M] TEXT  one-shot prompt (streams to stdout, tool log to stderr; asks in permission mode)
 hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /skills /mcp /stats /new /status /update /help /quit
@@ -170,7 +172,7 @@ Session keys: `cli:<name>` for chat/run `--session`, `run:<rand>` for throwaway 
 Fastest path: run the interactive wizard, then start the gateway.
 
 ```sh
-hx connect telegram      # or: hx connect slack, hx connect channels (both)
+hx setup telegram      # or: hx setup slack, hx setup channels (both)
 hx doctor
 hx --mode full-access serve --channel telegram   # or --mode plan for read-only
 ```
@@ -258,7 +260,7 @@ src/main.rs        CLI (clap) — init/setup/run/chat/serve/models/sessions/stat
 src/repl.rs        interactive REPL: slash commands, /menu, /model picker, colored prompt
 src/update.rs      GitHub release check + self-update binary installer
 src/config.rs      config.toml load/save/resolve (defaults, presets, env keys)
-src/setup.rs       interactive setup wizard: provider/API key/model, Telegram, Slack
+src/setup.rs       interactive wizards: hx connect (provider) and hx setup (Telegram/Slack)
 src/skills.rs      SKILL.md discovery/frontmatter parser + system prompt index
 src/guard.rs       permission modes, approval prompts, credential/database guardrails
 src/mcp.rs         MCP client: stdio, Streamable HTTP, legacy SSE, tool routing
