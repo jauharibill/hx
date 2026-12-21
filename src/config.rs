@@ -324,6 +324,14 @@ impl ResolvedModel {
     pub fn describe(&self) -> String {
         format!("{} ({}, {} @ {})", self.name, self.provider, self.model, self.base_url)
     }
+
+    /// Same provider/base/key, different raw model id (e.g. picked from /models).
+    pub fn with_model(&self, model: &str) -> Self {
+        let mut next = self.clone();
+        next.name = model.to_string();
+        next.model = model.to_string();
+        next
+    }
 }
 
 fn write_private(path: &Path, contents: &str) -> Result<()> {

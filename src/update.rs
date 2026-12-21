@@ -1,0 +1,241 @@
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const REPO: &str = "jauharibill/hx";
+const USER_AGENT: &str = concat!("hx/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Asset {
+    pub name: String,
+    pub browser_download_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Release {
+    tag_name: String,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub current: String,
+    pub latest: String,
+    pub latest_tag: String,
+    pub up_to_date: bool,
+    pub release_url: Option<String>,
+    pub asset: Option<Asset>,
+}
+
+/// CLI entry point for `hx update [--check] [--force]`.
+pub async fn run(check_only: bool, force: bool) -> Result<()> {
+    let info = check().await?;
+    println!("current : v{}", info.current);
+    println!("latest  : {}", info.latest_tag);
+    if let Some(url) = &info.release_url {
+        println!("release : {url}");
+    }
+    if info.up_to_date && !force {
+        println!("status  : up to date");
+        return Ok(());
+    }
+    if check_only {
+        if info.up_to_date {
+            println!("status  : up to date");
+        } else {
+            println!("status  : update available (run `hx update`)");
+        }
+        return Ok(());
+    }
+    let path = install(&info).await?;
+    println!("status  : installed v{} -> {}", info.latest, path.display());
+    println!("restart hx to use the new version");
+    Ok(())
+}
+
+/// Fetch the latest GitHub release and compare it with this binary's version.
+pub async fn check() -> Result<UpdateInfo> {
+    let client = http_client()?;
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let resp = client
+        .get(&url)
+        .header("user-agent", USER_AGENT)
+        .header("accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("request latest release")?;
+    let status = resp.status();
+    let body = resp.text().await.context("read release response")?;
+    if !status.is_success() {
+        bail!("GitHub release check failed (HTTP {status}): {body}");
+    }
+    let release: Release = serde_json::from_str(&body).context("parse release JSON")?;
+    let latest = normalize_version(&release.tag_name);
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let up_to_date = !is_newer(&latest, &current);
+    let asset_name = expected_asset_name();
+    let asset = release.assets.iter().find(|a| a.name == asset_name).cloned();
+    Ok(UpdateInfo {
+        current,
+        latest,
+        latest_tag: release.tag_name,
+        up_to_date,
+        release_url: release.html_url,
+        asset,
+    })
+}
+
+async fn install(info: &UpdateInfo) -> Result<PathBuf> {
+    let asset = info
+        .asset
+        .as_ref()
+        .ok_or_else(|| anyhow!("release {} has no asset for {}", info.latest_tag, expected_asset_name()))?;
+    let exe = std::env::current_exe().context("locate current executable")?;
+    let dir = exe.parent().ok_or_else(|| anyhow!("current executable has no parent directory"))?;
+    let tmp = dir.join(format!(".hx-update-{}-{}", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let result = download_to(&asset.browser_download_url, &tmp).await;
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("chmod {}", tmp.display()))?;
+    }
+    replace_binary(&tmp, &exe)?;
+    Ok(exe)
+}
+
+async fn download_to(url: &str, dest: &Path) -> Result<()> {
+    let client = http_client()?;
+    let resp = client
+        .get(url)
+        .header("user-agent", USER_AGENT)
+        .send()
+        .await
+        .context("download release asset")?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("download failed (HTTP {status})");
+    }
+    let expected_len = resp.content_length();
+    let mut stream = resp.bytes_stream();
+    let mut file = tokio::fs::File::create(dest).await.with_context(|| format!("create {}", dest.display()))?;
+    let mut written: u64 = 0;
+    use tokio::io::AsyncWriteExt;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("read download stream")?;
+        file.write_all(&chunk).await.context("write update file")?;
+        written += chunk.len() as u64;
+    }
+    file.flush().await.context("flush update file")?;
+    drop(file);
+    if written == 0 {
+        bail!("downloaded update file is empty");
+    }
+    if let Some(expected) = expected_len {
+        if written != expected {
+            bail!("incomplete download: got {written} of {expected} bytes");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_binary(tmp: &Path, exe: &Path) -> Result<()> {
+    let backup = exe.with_extension("old.exe");
+    let _ = std::fs::remove_file(&backup);
+    if exe.exists() {
+        std::fs::rename(exe, &backup).with_context(|| format!("move {} to {}", exe.display(), backup.display()))?;
+    }
+    if let Err(e) = std::fs::rename(tmp, exe) {
+        let _ = std::fs::rename(&backup, exe);
+        return Err(e).with_context(|| format!("install update to {}", exe.display()));
+    }
+    let _ = std::fs::remove_file(&backup);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_binary(tmp: &Path, exe: &Path) -> Result<()> {
+    std::fs::rename(tmp, exe).with_context(|| format!("replace {} (check permissions)", exe.display()))?;
+    Ok(())
+}
+
+fn http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .context("build http client")
+}
+
+fn normalize_version(tag: &str) -> String {
+    tag.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+fn parse_version(v: &str) -> (u64, u64, u64) {
+    let normalized = normalize_version(v);
+    let core = normalized.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
+/// True when `latest` is a strictly newer semantic version than `current`.
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    parse_version(latest) > parse_version(current)
+}
+
+/// Expected GitHub release asset name for this platform, e.g. `hx-linux-x86_64`.
+pub fn expected_asset_name() -> String {
+    let os = std::env::consts::OS;
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        "arm" => "arm",
+        other => other,
+    };
+    let ext = if os == "windows" { ".exe" } else { "" };
+    format!("hx-{os}-{arch}{ext}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison() {
+        assert!(is_newer("0.2.0", "0.1.0"));
+        assert!(is_newer("v1.0.10", "1.0.9"));
+        assert!(!is_newer("0.1.0", "0.1.0"));
+        assert!(!is_newer("0.1.0", "0.2.0"));
+        assert_eq!(normalize_version("v0.2.0"), "0.2.0");
+        assert_eq!(parse_version("1.2.3-beta.1"), (1, 2, 3));
+    }
+
+    #[test]
+    fn parses_release_json_and_selects_asset() {
+        let raw = r#"{
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/jauharibill/hx/releases/tag/v0.2.0",
+            "assets": [
+                {"name": "other", "browser_download_url": "https://example.test/other"},
+                {"name": "hx-linux-x86_64", "browser_download_url": "https://example.test/hx"}
+            ]
+        }"#;
+        let release: Release = serde_json::from_str(raw).unwrap();
+        assert_eq!(release.tag_name, "v0.2.0");
+        let asset = release.assets.iter().find(|a| a.name == expected_asset_name());
+        if expected_asset_name() == "hx-linux-x86_64" {
+            assert_eq!(asset.unwrap().browser_download_url, "https://example.test/hx");
+        }
+        assert!(expected_asset_name().starts_with("hx-"));
+    }
+}

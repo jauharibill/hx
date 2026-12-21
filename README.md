@@ -19,7 +19,9 @@ Requires Rust stable. Single binary (~9 MB), no runtime dependencies.
 hx setup           # interactive: pick provider, paste API key, choose model
 hx doctor          # checks config, key, provider reachability
 hx run "say hi"    # one-shot
-hx chat            # interactive REPL
+hx chat            # interactive REPL: /help, /menu, /model, /update
+hx update          # check GitHub release and install the latest binary
+hx update --check  # only report current vs latest
 ```
 
 `hx setup` (alias `hx connect`) connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx init` still writes the commented default template if you prefer editing manually.
@@ -45,7 +47,8 @@ Any OpenAI-compatible endpoint works: LiteLLM / aswap proxy (`http://127.0.0.1:8
 hx init [--force]                      write default config
 hx setup [--force]                     interactive provider/API-key/model wizard (alias: hx connect)
 hx run [--session S] [--model M] TEXT  one-shot prompt (streams to stdout, tool log to stderr)
-hx chat [--session S] [--model M]      REPL: /new /model [name] /stats /quit
+hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /stats /new /status /update /help /quit
+hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
 hx sessions                            sessions with msgs/turns/tokens/cache%
@@ -122,7 +125,9 @@ launchctl load ~/Library/LaunchAgents/com.bill.hx.serve.plist
 ## Layout
 
 ```
-src/main.rs        CLI (clap) — init/setup/run/chat/serve/models/sessions/stats/reset/doctor
+src/main.rs        CLI (clap) — init/setup/run/chat/serve/models/sessions/stats/reset/doctor/update
+src/repl.rs        interactive REPL: slash commands, /menu, /model picker, colored prompt
+src/update.rs      GitHub release check + self-update binary installer
 src/config.rs      config.toml load/save/resolve (defaults, presets, env keys)
 src/setup.rs       interactive provider API-key + model picker wizard
 src/model.rs       normalized Message / Part / ToolSpec / Usage

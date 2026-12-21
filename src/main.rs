@@ -4,9 +4,11 @@ mod config;
 mod engine;
 mod model;
 mod provider;
+mod repl;
 mod session;
 mod setup;
 mod tools;
+mod update;
 
 use agent::AgentEvent;
 use anyhow::{anyhow, bail, Result};
@@ -50,12 +52,19 @@ enum Cmd {
         #[arg(long)]
         model: Option<String>,
     },
-    /// Interactive REPL
+    /// Interactive REPL (slash commands, /menu, /model picker)
     Chat {
         #[arg(long)]
         session: Option<String>,
         #[arg(long)]
         model: Option<String>,
+    },
+    /// Check for and install the latest release from GitHub
+    Update {
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        force: bool,
     },
     /// Run the chat-channel gateway (Telegram / Slack)
     Serve {
@@ -111,6 +120,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Doctor => cmd_doctor(cfg_arg).await,
         Cmd::Run { prompt, session, model } => cmd_run(cfg_arg, prompt.join(" "), session, model).await,
         Cmd::Chat { session, model } => cmd_chat(cfg_arg, session, model).await,
+        Cmd::Update { check, force } => update::run(check, force).await,
         Cmd::Serve { channel, model } => cmd_serve(cfg_arg, &channel, model).await,
     }
 }
@@ -272,81 +282,9 @@ async fn cmd_run(cfg_arg: Option<&std::path::Path>, prompt: String, session: Opt
 }
 
 async fn cmd_chat(cfg_arg: Option<&std::path::Path>, session: Option<String>, model: Option<String>) -> Result<()> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
     let allow_shell = Config::load(cfg_arg)?.tools.allow_shell;
     let engine = load_engine(cfg_arg, allow_shell)?;
-    let key = format!("cli:{}", session.as_deref().unwrap_or("default"));
-    let mut model_override = model;
-    let resolved = engine.cfg.resolve(model_override.as_deref())?;
-    println!("hx chat · session {key} · {} · /help", resolved.describe());
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    loop {
-        print!("\n› ");
-        std::io::stdout().flush()?;
-        let Some(line) = lines.next_line().await? else { break };
-        let input = line.trim().to_string();
-        if input.is_empty() {
-            continue;
-        }
-        if let Some(rest) = input.strip_prefix('/') {
-            let (cmd, arg) = rest.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
-            match cmd {
-                "quit" | "exit" | "q" => break,
-                "help" => println!("/new  /model [name]  /stats  /quit"),
-                "new" => {
-                    let mut store = engine.store.lock().await;
-                    store.reset(&key)?;
-                    drop(store);
-                    println!("session cleared");
-                }
-                "model" => {
-                    if arg.is_empty() {
-                        let cur = engine.cfg.resolve(model_override.as_deref())?;
-                        println!("model: {}", cur.describe());
-                    } else {
-                        match engine.cfg.resolve(Some(arg)) {
-                            Ok(m) => {
-                                model_override = Some(arg.to_string());
-                                println!("model → {}", m.describe());
-                            }
-                            Err(e) => println!("error: {e}"),
-                        }
-                    }
-                }
-                "stats" => {
-                    let store = engine.store.lock().await;
-                    match store.find(&key)? {
-                        Some(s) => println!(
-                            "turns {} · in {} (cache {} / {:.0}%) · out {}",
-                            s.turns, fmt_num(s.input), fmt_num(s.cache_read), s.cache_hit_pct(), fmt_num(s.output)
-                        ),
-                        None => println!("no stats yet"),
-                    }
-                }
-                other => println!("unknown command /{other} (try /help)"),
-            }
-            continue;
-        }
-        let mut out = std::io::stdout();
-        let outcome = engine
-            .turn(&key, model_override.as_deref(), &input, &mut |ev| match ev {
-                AgentEvent::TextDelta(t) => {
-                    let _ = out.write_all(t.as_bytes());
-                    let _ = out.flush();
-                }
-                AgentEvent::ToolStart { name } => eprintln!("\n[hx → {name}]"),
-                AgentEvent::ToolEnd { name, ok, preview } => eprintln!("[hx {} {name}] {preview}", if ok { "✓" } else { "✗" }),
-            })
-            .await;
-        match outcome {
-            Ok(o) => eprintln!(
-                "\n[hx] {:.1}s · {} steps · in {} (cache {}) / out {} tokens",
-                o.elapsed.as_secs_f32(), o.steps, o.usage.input, o.usage.cache_read, o.usage.output
-            ),
-            Err(e) => eprintln!("\nhx error: {e:#}"),
-        }
-    }
-    Ok(())
+    repl::run(engine, session, model).await
 }
 
 async fn cmd_serve(cfg_arg: Option<&std::path::Path>, channel: &str, model: Option<String>) -> Result<()> {

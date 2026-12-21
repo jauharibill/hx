@@ -182,7 +182,7 @@ fn canonical_base(provider_kind: &str, raw: &str) -> String {
     }
 }
 
-async fn list_models(provider_kind: &str, base_url: &str, api_key: &str) -> Result<Vec<String>> {
+pub async fn list_models(provider_kind: &str, base_url: &str, api_key: &str) -> Result<Vec<String>> {
     let url = if provider_kind == "anthropic" {
         format!("{}/models?limit=1000", provider::anthropic_base(base_url))
     } else {

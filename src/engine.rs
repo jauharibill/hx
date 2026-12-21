@@ -46,6 +46,17 @@ impl Engine {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnOutcome> {
         let resolved = self.cfg.resolve(model_name)?;
+        self.turn_resolved(session_key, &resolved, input, emit).await
+    }
+
+    /// Run one turn with an already-resolved model (used by the REPL after `/model`).
+    pub async fn turn_resolved(
+        &self,
+        session_key: &str,
+        resolved: &ResolvedModel,
+        input: &str,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<TurnOutcome> {
         let sid = {
             let mut store = self.store.lock().await;
             let sid = store.session_id(session_key, &resolved.name)?;
@@ -54,7 +65,7 @@ impl Engine {
             }
             sid
         };
-        let provider = self.provider(&resolved)?;
+        let provider = self.provider(resolved)?;
         let tools = ToolRegistry::new(self.cfg.tools.enabled.clone(), self.workdir.clone(), self.cfg.limits.clone());
         let agent = Agent::new(
             provider,
