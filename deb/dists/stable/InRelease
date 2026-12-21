@@ -5,20 +5,20 @@ Origin: hx
 Label: hx
 Suite: stable
 Codename: stable
-Date: Mon, 21 Dec 2026 08:41:48 GMT
+Date: Mon, 21 Dec 2026 09:35:04 GMT
 Architectures: amd64
 Components: main
 Description: hx package repository
 MD5Sum:
- 36e6b74697cb4fc57337fc1e7e40612f              761 main/binary-amd64/Packages
- cbddc9cfaadede78f08a9a3836f8d0ff              528 main/binary-amd64/Packages.gz
+ 4bb2560ecb8bf19ad97d310de58cf3f6              761 main/binary-amd64/Packages
+ 1ca4634e8d2dca6430b373c3a6319c0f              528 main/binary-amd64/Packages.gz
 SHA256:
- d16a92e4220e701bf45b8a505df8c5e3844647767e2c46742569328a75957235              761 main/binary-amd64/Packages
- 3934cccabf50600a5bb1577df6ae99a53e2c457fe4202942595cba54deabd3f6              528 main/binary-amd64/Packages.gz
+ 808ceedc818cc94325b7602d96ffca29dabf10823c41c123722802e866d6ee69              761 main/binary-amd64/Packages
+ 7357b06dcf1b3b027f10eadf18a31a2caffe146f3c59f42b711f684de8d2811b              528 main/binary-amd64/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYIAB0WIQT/WSesFk1Ycfi8YaVBzNeMSFEPNwUCayjmTAAKCRBBzNeMSFEP
-N/qfAQDzJlOIv88DvFc9EXx4Nch/AhTXXf348f2dEZiYUTDJgAD/W0wDNkb+SHsk
-49juN6glu8rj+YGKzhr67WHu+s7PhAs=
-=sQsO
+iHUEARYIAB0WIQT/WSesFk1Ycfi8YaVBzNeMSFEPNwUCayjyyAAKCRBBzNeMSFEP
+N2g8AQDoeCeMUn6fdnxMtSMu48bsY/eCuyTuex3+GrSl0g0q6QD/eKtRBo2DcX4q
+Hkqp+U/XzqlMt5zGeHOzqOvH/B7rkQw=
+=Vbma
 -----END PGP SIGNATURE-----
