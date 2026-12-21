@@ -42,7 +42,10 @@ that package manager; `hx update` installs the release binary in place.
 ## Quick start
 
 ```sh
-hx setup           # interactive: pick provider, paste API key, choose model
+hx setup           # interactive menu: provider/model, Telegram, Slack
+hx setup provider  # pick provider, paste API key, choose model
+hx setup telegram  # Telegram bot wizard (verifies token)
+hx setup slack     # Slack Socket Mode wizard (verifies tokens)
 hx doctor          # checks config, key, provider reachability
 hx run "say hi"    # one-shot
 hx chat            # interactive REPL: /help, /menu, /model, /update
@@ -50,7 +53,7 @@ hx update          # check GitHub release and install the latest binary
 hx update --check  # only report current vs latest
 ```
 
-`hx setup` (alias `hx connect`) connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx init` still writes the commented default template if you prefer editing manually.
+`hx setup` (alias `hx connect`) opens a menu: provider/model, Telegram, Slack, both channels, or everything. `hx setup provider` connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx init` still writes the commented default template if you prefer editing manually.
 
 ## Config (`~/.hx/config.toml`)
 
@@ -144,7 +147,8 @@ headers = { Authorization = "Bearer ..." }
 
 ```
 hx init [--force]                      write default config
-hx setup [--force]                     interactive provider/API-key/model wizard (alias: hx connect)
+hx setup [provider|telegram|slack|channels|all] [--force]
+                                       interactive wizard; no target = menu (alias: hx connect)
 hx [--mode plan|permission|full-access] <command>
 hx run [--session S] [--model M] TEXT  one-shot prompt (streams to stdout, tool log to stderr; asks in permission mode)
 hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /skills /mcp /stats /new /status /update /help /quit
@@ -162,6 +166,29 @@ hx doctor                              config + reachability probe
 Session keys: `cli:<name>` for chat/run `--session`, `run:<rand>` for throwaway runs, `tg:<chat_id>` for Telegram, `slack:<channel>[:<thread_ts>]` for Slack.
 
 ## Channels
+
+Fastest path: run the interactive wizard, then start the gateway.
+
+```sh
+hx setup telegram      # or: hx setup slack, hx setup channels (both)
+hx doctor
+hx --mode full-access serve --channel telegram   # or --mode plan for read-only
+```
+
+The wizard prints the setup steps, asks for tokens with hidden input,
+verifies them live (Telegram `getMe`; Slack `apps.connections.open` and
+`auth.test`), asks for the user allowlist (and `require_mention` for Slack),
+then saves `~/.hx/config.toml` with `0600` permissions. Press Enter at a token
+prompt to keep the current token (inline or from `bot_token_env` /
+`app_token_env`). A token that fails verification is only saved after you
+confirm.
+
+`hx serve` has no interactive approver, so the default `permission` mode
+denies every tool ask. Run serve with `--mode plan` (read-only tools) or
+`--mode full-access` (tools without prompts; credential and database
+guardrails still apply), or set `[guardrails] mode` in the config.
+
+Manual setup:
 
 ### Telegram
 
@@ -231,7 +258,7 @@ src/main.rs        CLI (clap) — init/setup/run/chat/serve/models/sessions/stat
 src/repl.rs        interactive REPL: slash commands, /menu, /model picker, colored prompt
 src/update.rs      GitHub release check + self-update binary installer
 src/config.rs      config.toml load/save/resolve (defaults, presets, env keys)
-src/setup.rs       interactive provider API-key + model picker wizard
+src/setup.rs       interactive setup wizard: provider/API key/model, Telegram, Slack
 src/skills.rs      SKILL.md discovery/frontmatter parser + system prompt index
 src/guard.rs       permission modes, approval prompts, credential/database guardrails
 src/mcp.rs         MCP client: stdio, Streamable HTTP, legacy SSE, tool routing

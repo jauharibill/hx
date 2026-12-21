@@ -46,9 +46,12 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Interactive setup: choose provider, enter API key, choose model
+    /// Interactive setup: provider/API key/model, Telegram, or Slack
     #[command(alias = "connect")]
     Setup {
+        /// What to set up (omit for a menu): provider | telegram | slack | channels | all
+        #[arg(value_enum)]
+        target: Option<setup::SetupTarget>,
         #[arg(long)]
         force: bool,
     },
@@ -125,7 +128,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             println!("next: run `hx setup` to connect a provider with an API key (or edit that file), then `hx doctor`");
             Ok(())
         }
-        Cmd::Setup { force } => setup::run(cfg_arg, force).await,
+        Cmd::Setup { target, force } => setup::run(cfg_arg, target, force).await,
         Cmd::Models => cmd_models(cfg_arg),
         Cmd::Skills => cmd_skills(cfg_arg),
         Cmd::Mcp => cmd_mcp(cfg_arg).await,
