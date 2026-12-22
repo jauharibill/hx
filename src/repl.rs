@@ -81,13 +81,25 @@ impl Repl {
     fn banner(&self) {
         self.say_scoped("hx chat", Scope::System);
         self.say_scoped(format!("session  {}", self.key), Scope::System);
-        self.say_scoped(format!("model    {}", self.current.describe()), Scope::System);
-        self.say_scoped(format!("mode     {}", self.engine.mode()), Scope::System);
-        self.say_scoped(
-            "commands /help · /menu · /model · /mode · /image — or just type a task",
-            Scope::System,
-        );
+        // The side panel already shows model, mode and commands in the TUI.
+        if self.live.is_none() {
+            self.say_scoped(format!("model    {}", self.current.describe()), Scope::System);
+            self.say_scoped(format!("mode     {}", self.engine.mode()), Scope::System);
+            self.say_scoped(
+                "commands /help · /menu · /model · /mode · /image — or just type a task",
+                Scope::System,
+            );
+        }
         self.say("");
+    }
+
+    /// Mirror the live model/provider/mode into the TUI side panel.
+    fn sync_status(&self) {
+        self.transcript.set_status(
+            &self.current.model,
+            &self.current.provider,
+            &self.engine.mode().to_string(),
+        );
     }
 
     fn paint(&self, code: &str, text: &str) -> String {
@@ -145,6 +157,8 @@ impl Repl {
 
     /// Read one line: through the TUI when active, otherwise from piped stdin.
     async fn read_input(&mut self, label: &str) -> Result<crate::tui::PromptResult> {
+        // Pick up model/mode changes made by the previous command (or /menu).
+        self.sync_status();
         if let Some(live) = self.live.as_mut() {
             return live.read_line(label, None).await;
         }

@@ -147,6 +147,19 @@ prompts answered inline just above the input line. On a pipe or non-terminal
 stdout it degrades to plain lines, so `hx chat | tee log.txt` and CI keep
 working.
 
+### Status panel
+
+When the terminal is wide enough (≥ 60 columns) a status panel is drawn on the
+right: the active **model** (with provider), the **permission** guardrail mode,
+and the available **commands**. The model and mode update live — switch with
+`/model`, `/connect`, or `/mode` and the panel follows on the next frame. Below
+~60 columns the panel is hidden so the transcript keeps the full width.
+
+The slash-command completion popup (press `/`) fills the input with Tab and runs
+the highlighted command with Enter. Enter and Tab use the bare command name —
+the `[name]` / `<path>` placeholders are hints shown in the popup, never
+submitted as arguments.
+
 ### Log scopes and markup
 
 Every transcript line carries a scope, so the prompt, the answer, tool

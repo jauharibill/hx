@@ -44,6 +44,23 @@ impl SlashCommand {
             format!("/{} {}", self.name, self.args)
         }
     }
+
+    /// The command with no placeholder arguments: `/model`. Used when the user
+    /// confirms a completion with Enter, so a bare command is never submitted
+    /// with its literal `[name]` placeholder.
+    pub fn command(&self) -> String {
+        format!("/{}", self.name)
+    }
+
+    /// What Tab fills into the input: the bare command plus a trailing space
+    /// when it takes arguments, so the user types the real value.
+    pub fn fill(&self) -> String {
+        if self.args.is_empty() {
+            self.command()
+        } else {
+            format!("{} ", self.command())
+        }
+    }
 }
 
 /// Every command the chat prompt understands. Single source of truth for the
@@ -75,6 +92,11 @@ pub fn matching_commands(input: &str) -> Vec<&'static SlashCommand> {
         return Vec::new();
     }
     let needle = rest.to_ascii_lowercase();
+    // A complete command name wins outright: typing `/mode` must not highlight
+    // (and run) `/model` just because it also contains "mode".
+    if let Some(exact) = SLASH_COMMANDS.iter().find(|c| c.name == needle) {
+        return vec![exact];
+    }
     SLASH_COMMANDS
         .iter()
         .filter(|c| c.name.starts_with(&needle) || c.name.contains(&needle))
@@ -179,6 +201,14 @@ pub struct Snapshot {
     pub scroll: usize,
 }
 
+/// Live facts shown in the right-hand panel: provider/model and guardrail mode.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Status {
+    pub model: String,
+    pub provider: String,
+    pub mode: String,
+}
+
 #[derive(Default)]
 struct Inner {
     lines: Vec<LogLine>,
@@ -191,6 +221,8 @@ struct Inner {
     scroll: usize,
     content_rows: usize,
     busy: bool,
+    /// Model + mode shown by the side panel.
+    status: Status,
 }
 
 /// Shared transcript between the agent turn (writer) and the renderer (reader).
@@ -308,6 +340,17 @@ impl Transcript {
         self.inner.lock().unwrap().busy
     }
 
+    /// Update the side-panel facts (model + provider + guardrail mode).
+    pub fn set_status(&self, model: &str, provider: &str, mode: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.status = Status { model: model.into(), provider: provider.into(), mode: mode.into() };
+    }
+
+    /// Current side-panel facts.
+    pub fn status(&self) -> Status {
+        self.inner.lock().unwrap().status.clone()
+    }
+
     pub fn scroll_up(&self, n: usize) {
         let mut g = self.inner.lock().unwrap();
         g.scroll += n;
@@ -417,6 +460,42 @@ fn frame_layout_with_popup(
     let box_h = rows.saturating_sub(3 + approval_h + popup_h);
     let box_h = if box_h < 2 { 0 } else { box_h };
     (box_h, lines)
+}
+
+/// Width reserved for the right-hand status panel (0 when the terminal is too
+/// narrow to share the frame with it).
+pub fn panel_width(cols: usize) -> usize {
+    if cols >= 72 {
+        26
+    } else if cols >= 60 {
+        22
+    } else {
+        0
+    }
+}
+
+/// Text rows for the right-hand panel interior, clipped to `width` cells and
+/// `height` rows. "model", "permission" and "commands" are section labels the
+/// renderer paints dim.
+pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    rows.push("model".to_string());
+    for part in wrap_line(&status.model, width.saturating_sub(1).max(8)) {
+        rows.push(format!(" {part}"));
+    }
+    rows.push(format!(" {}", status.provider));
+    rows.push(String::new());
+    rows.push("permission".to_string());
+    rows.push(format!(" {}", status.mode));
+    rows.push(String::new());
+    rows.push("commands".to_string());
+    for line in [" /help /model /mode", " /menu /image /update", " /connect /new /quit"] {
+        rows.push(line.to_string());
+    }
+    rows.iter()
+        .map(|l| truncate_display(l, width))
+        .take(height)
+        .collect()
 }
 
 /// Display width in terminal cells (ANSI escapes count as zero).
@@ -1049,23 +1128,25 @@ impl Live {
         let (cols, rows) = terminal::size()?;
         let cols = cols.max(28) as usize;
         let rows = rows.max(10) as usize;
+        let panel_w = panel_width(cols);
+        let main_w = cols - panel_w;
         let mut out = std::io::stdout();
 
         let (box_h, approval_lines) = frame_layout_with_popup(
-            cols,
+            main_w,
             rows,
             approval,
             self.completion_popup_h(),
         );
-        let inner_w = cols.saturating_sub(2);
+        let inner_w = main_w.saturating_sub(2);
         let inner_h = box_h.saturating_sub(2);
 
         queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
 
         // ---- header
-        let title = truncate_display(&format!(" {} ", self.title), cols);
+        let title = truncate_display(&format!(" {} ", self.title), main_w);
         queue!(out, MoveTo(0, 0), Print(self.sgr("1", &title)))?;
-        let pad = cols.saturating_sub(display_width(&title));
+        let pad = main_w.saturating_sub(display_width(&title));
         if pad > 0 {
             queue!(out, Print(" ".repeat(pad)))?;
         }
@@ -1078,7 +1159,7 @@ impl Live {
             " log ".to_string()
         };
         let border = |label: &str| -> String {
-            let inner = cols.saturating_sub(2);
+            let inner = main_w.saturating_sub(2);
             let label = truncate_display(label, inner.saturating_sub(2));
             let dashes = inner.saturating_sub(display_width(&label) + 1);
             format!("╭─{}{}╮", label, "─".repeat(dashes))
@@ -1151,7 +1232,7 @@ impl Live {
                 )?;
             }
             let bottom_y = box_h as u16;
-            queue!(out, MoveTo(0, bottom_y), Print(self.dim(&format!("╰{}╯", "─".repeat(cols.saturating_sub(2))))))?;
+            queue!(out, MoveTo(0, bottom_y), Print(self.dim(&format!("╰{}╯", "─".repeat(main_w.saturating_sub(2))))))?;
         }
 
         // ---- approval box, above the status/input lines
@@ -1159,9 +1240,9 @@ impl Live {
         if approval.is_some() {
             queue!(out, MoveTo(0, y), Print(self.dim(&border(" approval required "))))?;
             for (i, line) in approval_lines.iter().enumerate() {
-                queue!(out, MoveTo(2, y + 1 + i as u16), Print(truncate_display(line, cols.saturating_sub(4))))?;
+                queue!(out, MoveTo(2, y + 1 + i as u16), Print(truncate_display(line, main_w.saturating_sub(4))))?;
             }
-            queue!(out, MoveTo(0, y + approval_lines.len() as u16 + 1), Print(self.dim(&format!("╰{}╯", "─".repeat(cols.saturating_sub(2))))))?;
+            queue!(out, MoveTo(0, y + approval_lines.len() as u16 + 1), Print(self.dim(&format!("╰{}╯", "─".repeat(main_w.saturating_sub(2))))))?;
             y += approval_lines.len() as u16 + 2;
         }
 
@@ -1174,10 +1255,10 @@ impl Live {
         } else {
             String::new()
         };        queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
-        queue!(out, Print(self.dim(&truncate_display(&status, cols))))?;
+        queue!(out, Print(self.dim(&truncate_display(&status, main_w))))?;
         let hint = if spinning { "" } else { "PgUp/PgDn scroll · /help · Ctrl-C" };
-        let hint = truncate_display(hint, cols);
-        let hint_x = cols.saturating_sub(display_width(&hint));
+        let hint = truncate_display(hint, main_w);
+        let hint_x = main_w.saturating_sub(display_width(&hint));
         if !hint.is_empty() {
             queue!(out, MoveTo(hint_x as u16, y), Print(self.dim(&hint)))?;
         }
@@ -1185,13 +1266,13 @@ impl Live {
 
         // ---- slash-command popup (between status and input)
         if self.completion.is_open() {
-            self.draw_completion(&mut out, y, cols)?;
+            self.draw_completion(&mut out, y, main_w)?;
             y += self.completion_popup_h() as u16;
         }
 
         // ---- list picker popup (model / provider selection)
         if self.picker_state.as_ref().map(|p| !p.items.is_empty()).unwrap_or(false) {
-            self.draw_picker_popup(&mut out, y, cols)?;
+            self.draw_picker_popup(&mut out, y, main_w)?;
             y += POPUP_ROWS as u16 + 2;
         }
 
@@ -1199,7 +1280,7 @@ impl Live {
         queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
         let label = format!("{prompt} ");
         let label_w = display_width(&label);
-        let avail = cols.saturating_sub(label_w + 1).max(8);
+        let avail = main_w.saturating_sub(label_w + 1).max(8);
         let (shown_text, cursor_col) = visible_slice(&self.input, avail);
         let (shown_text, cursor_col) = if self.secret_input {
             // never echo a secret: show dots instead
@@ -1209,9 +1290,46 @@ impl Live {
             (shown_text, cursor_col)
         };
         queue!(out, Print(self.sgr("36", &label)), Print(&shown_text))?;
-        let cx = (label_w + cursor_col).min(cols.saturating_sub(1));
+        let cx = (label_w + cursor_col).min(main_w.saturating_sub(1));
         queue!(out, MoveTo(cx as u16, y), Show)?;
+
+        // ---- right-hand panel: live model, permission mode, command options
+        if panel_w > 0 {
+            self.draw_panel(&mut out, main_w as u16, panel_w, rows.saturating_sub(1))?;
+        }
+
         out.flush()?;
+        Ok(())
+    }
+
+    /// Paint the right-hand panel (model / permission / commands).
+    fn draw_panel(
+        &self,
+        out: &mut std::io::Stdout,
+        x: u16,
+        width: usize,
+        height: usize,
+    ) -> Result<()> {
+        let interior_w = width.saturating_sub(2);
+        let interior_h = height.saturating_sub(2);
+        let lines = sidebar_lines(&self.transcript.status(), interior_w, interior_h);
+        let top = format!("╭─{}{}", " status ", "─".repeat(width.saturating_sub(10)));
+        let bottom = format!("╰{}╯", "─".repeat(width.saturating_sub(2)));
+
+        queue!(out, MoveTo(x, 1), Print(self.dim(&top)))?;
+        for (i, line) in lines.iter().enumerate() {
+            let y = 2 + i as u16;
+            let label = matches!(line.as_str(), "model" | "permission" | "commands");
+            queue!(
+                out,
+                MoveTo(x, y),
+                Print(self.dim("│")),
+                Print(if label { self.dim(line) } else { line.clone() }),
+                Print(" ".repeat(interior_w.saturating_sub(display_width(line)))),
+                Print(self.dim("│"))
+            )?;
+        }
+        queue!(out, MoveTo(x, height as u16), Print(self.dim(&bottom)))?;
         Ok(())
     }
 
@@ -1269,11 +1387,10 @@ impl Live {
                                         continue;
                                     }
                                     (KeyCode::Tab, _) => {
-                                        // Fill the input with the highlighted command.
+                                        // Fill the input with the highlighted command (no
+                                        // placeholder arguments: the user types those).
                                         if let Some(cmd) = self.completion.current() {
-                                            let sig = cmd.signature();
-                                            let suffix = if cmd.args.is_empty() { "".to_string() } else { " ".to_string() };
-                                            self.input.buf = format!("{sig}{suffix}");
+                                            self.input.buf = cmd.fill();
                                             self.input.cursor = self.input.buf.len();
                                             self.completion.refresh(&self.input.buf);
                                         }
@@ -1298,10 +1415,11 @@ impl Live {
                                     return Ok(PromptResult::Eof);
                                 }
                                 (KeyCode::Enter, _) => {
-                                    // Enter runs the highlighted command when the popup is open.
+                                    // Enter runs the highlighted command by bare name: the
+                                    // `[name]`/`<path>` placeholders are hints, not arguments.
                                     if self.completion.is_open() {
                                         if let Some(cmd) = self.completion.current() {
-                                            let line = cmd.signature();
+                                            let line = cmd.command();
                                             self.input = InputState::default();
                                             self.completion = Completion::default();
                                             self.draw(prompt, approval)?;
@@ -1860,6 +1978,27 @@ mod tests {
     }
 
     #[test]
+    fn completion_prefers_an_exact_command_name() {
+        // `/mode` must select mode, not model/models that also contain "mode".
+        let items = matching_commands("/mode");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "mode");
+        let items = matching_commands("/model");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "model");
+    }
+
+    #[test]
+    fn completion_actions_never_carry_placeholder_arguments() {
+        let model = SLASH_COMMANDS.iter().find(|c| c.name == "model").unwrap();
+        assert_eq!(model.command(), "/model", "Enter runs the bare command");
+        assert_eq!(model.fill(), "/model ", "Tab leaves room for the real argument");
+        let quit = SLASH_COMMANDS.iter().find(|c| c.name == "quit").unwrap();
+        assert_eq!(quit.command(), "/quit");
+        assert_eq!(quit.fill(), "/quit");
+    }
+
+    #[test]
     fn strip_ansi_removes_escape_sequences() {
         assert_eq!(strip_ansi("\x1b[7mhello\x1b[0m"), "hello");
         assert_eq!(strip_ansi("plain"), "plain");
@@ -1908,5 +2047,44 @@ mod tests {
         let (box_h, lines) = frame_layout(40, 12, Some(&long));
         assert!(lines.len() <= 5, "question clipped to fit a 12-row terminal");
         assert!(box_h + lines.len() + 2 + 3 <= 12);
+    }
+
+    #[test]
+    fn panel_width_shrinks_then_hides() {
+        assert_eq!(panel_width(40), 0, "narrow terminal hides the panel");
+        assert_eq!(panel_width(60), 22);
+        assert_eq!(panel_width(71), 22);
+        assert_eq!(panel_width(72), 26, "wide terminal gets the wider panel");
+    }
+
+    #[test]
+    fn sidebar_lines_show_model_mode_and_commands() {
+        let status = Status {
+            model: "gpt-4o".into(),
+            provider: "openai_compat".into(),
+            mode: "full-access".into(),
+        };
+        let lines = sidebar_lines(&status, 24, 30);
+        assert!(lines.iter().any(|l| l == "model"));
+        assert!(lines.iter().any(|l| l.contains("gpt-4o")));
+        assert!(lines.iter().any(|l| l.contains("openai_compat")));
+        assert!(lines.iter().any(|l| l == "permission"));
+        assert!(lines.iter().any(|l| l.contains("full-access")));
+        assert!(lines.iter().any(|l| l == "commands"));
+        assert!(lines.iter().any(|l| l.contains("/help /model /mode")));
+    }
+
+    #[test]
+    fn sidebar_lines_clip_to_width_and_height() {
+        let status = Status {
+            model: "some-very-long-model-id-that-wraps".into(),
+            provider: "openai_compat".into(),
+            mode: "permission".into(),
+        };
+        let lines = sidebar_lines(&status, 10, 5);
+        assert!(lines.len() <= 5, "panel clipped to the requested height");
+        for l in &lines {
+            assert!(display_width(l) <= 10, "panel row {l:?} fits the interior width");
+        }
     }
 }
