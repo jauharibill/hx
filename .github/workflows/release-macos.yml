@@ -3,26 +3,38 @@ name: macOS release assets
 # Linux assets are built on the homeserver by scripts/release.sh and uploaded
 # before the release is published. This job adds the macOS binaries to the
 # same release so `hx update` works on macOS without a manual Mac step.
+# Run it by hand (Actions → "macOS release assets" → Run workflow, or
+# `gh workflow run release-macos.yml -f tag=vX.Y.Z`) when the release event
+# did not produce the assets.
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build, e.g. v0.11.0
+        required: true
 
 permissions:
   contents: write
 
 jobs:
   macos:
-    runs-on: macos-14
+    # macos-latest, not a pinned image: v0.11.0's run was cancelled because
+    # GitHub had retired macos-14.
+    runs-on: macos-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin
       - name: Build macOS binaries
-        run: sh scripts/release-macos.sh "${{ github.event.release.tag_name }}"
+        run: sh scripts/release-macos.sh "$TAG"
       - name: Upload to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.event.release.tag_name }}" dist-macos/* --clobber
+        run: gh release upload "$TAG" dist-macos/* --clobber
