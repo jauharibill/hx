@@ -2,23 +2,18 @@ use crate::agent::AgentEvent;
 use crate::config::ResolvedModel;
 use crate::engine::Engine;
 use crate::guard::{self, PermissionMode};
+use crate::connect::{self, Prompter};
 use crate::model::Part;
 use crate::tui::Scope;
 use crate::tui::display_width;
 use crate::{setup, update};
 use anyhow::Result;
 use std::io::{IsTerminal, Write};
+use std::io::Read as _;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 
 type LineReader = Lines<BufReader<Stdin>>;
-
-struct Entry {
-    label: String,
-    preset_name: Option<String>,
-    model_id: String,
-    resolved: ResolvedModel,
-}
 
 pub async fn run(engine: Engine, session: Option<String>, model: Option<String>) -> Result<()> {
     let key = format!("cli:{}", session.as_deref().unwrap_or("default"));
@@ -183,7 +178,8 @@ impl Repl {
                     self.switch_model(arg);
                 }
             }
-            "models" => self.print_models(),
+            "models" | "model-list" => self.pick_model().await?,
+            "connect" | "provider" => self.connect_provider().await?,
             "mode" => self.handle_mode(arg),
             "skills" => self.print_skills(),
             "image" | "images" | "img" => self.attach_image(arg),
@@ -358,112 +354,113 @@ impl Repl {
         self.say(format!("model → {}", self.current.describe()));
     }
 
+    /// `/connect` — interactive provider wizard.
+    async fn connect_provider(&mut self) -> Result<()> {
+        let mut cfg = self.engine.cfg.clone();
+        let path = self.engine.cfg_path.clone();
+        let mut prompter = ReplPrompter { repl: self };
+        match connect::run_connect(&mut cfg, path.as_deref(), &mut prompter).await {
+            Ok(done) => {
+                // apply to the live engine
+                self.engine.cfg = cfg;
+                let target = done.preset.clone();
+                let resolved = match target {
+                    Some(p) => self.engine.cfg.resolve(Some(&p)),
+                    None => self.engine.cfg.resolve(None),
+                };
+                if let Ok(r) = resolved {
+                    self.current = r;
+                }
+                self.say_scoped(format!("connected · {}", self.current.describe()), Scope::System);
+            }
+            Err(e) => {
+                self.say_scoped(format!("connect failed: {e:#}"), Scope::Error);
+            }
+        }
+        Ok(())
+    }
+
+    /// `/models` — interactive picker over presets and provider models.
     async fn pick_model(&mut self) -> Result<()> {
         self.say("");
-        self.say(format!("Current: {}", self.paint("1", &self.current.describe())));
-        let mut entries: Vec<Entry> = Vec::new();
-        for p in &self.engine.cfg.preset {
-            if let Ok(r) = self.engine.cfg.resolve(Some(&p.name)) {
-                entries.push(Entry {
-                    label: format!("preset {} · {}", p.name, r.describe()),
-                    preset_name: Some(p.name.clone()),
-                    model_id: r.model.clone(),
-                    resolved: r,
-                });
-            }
-        }
-        let preset_count = entries.len();
-        if preset_count > 0 {
-            self.say("\nPresets:");
-            for (i, e) in entries.iter().enumerate().take(40) {
-                self.say(format!("  {:>3}) {}", i + 1, e.label));
-            }
-            if preset_count > 40 {
-                self.say(format!("  ... and {} more presets", preset_count - 40));
-            }
-        }
+        self.say_scoped(format!("current · {}", self.current.describe()), Scope::System);
 
-        self.say(format!("\nProvider models from {}:", self.current.base_url));
+        // presets from the config + the models the provider exposes
+        let mut entries = connect::model_entries(&self.engine.cfg, &self.current);
         match setup::list_models(&self.current.provider, &self.current.base_url, &self.current.api_key).await {
             Ok(models) if !models.is_empty() => {
-                let live_start = entries.len();
                 for m in models {
-                    entries.push(Entry {
-                        label: format!("model {}", m),
-                        preset_name: None,
-                        model_id: m.clone(),
-                        resolved: self.current.with_model(&m),
+                    let resolved = self.current.with_model(&m);
+                    entries.push(connect::ModelEntry {
+                        label: format!("model  {m}"),
+                        preset: String::new(),
+                        model: m,
+                        provider: resolved.provider.clone(),
+                        base_url: resolved.base_url.clone(),
+                        current: false,
                     });
                 }
-                let live_count = entries.len() - live_start;
-                let shown = live_count.min(60);
-                for i in live_start..live_start + shown {
-                    self.say(format!("  {:>3}) {}", i + 1, entries[i].label));
-                }
-                if live_count > shown {
-                    self.say(format!("  ... and {} more; type text to filter", live_count - shown));
-                }
             }
-            Ok(_) => self.say("  (provider returned no models)"),
-            Err(e) => self.say(format!("  warning: could not list models: {e:#}")),
-        }
-        if entries.is_empty() {
-            self.say("  (no models listed; type a model id to use with the current provider)");
+            Ok(_) => self.say_scoped("the provider returned no models", Scope::System),
+            Err(e) => self.say_scoped(format!("could not list models: {e:#}"), Scope::Error),
         }
 
-        self.say("Type a number, model id, or search text (Enter cancels).");
-        loop {
-            let Some(input) = self.prompt("Model › ").await? else { return Ok(()) };
-            if input.is_empty() {
-                self.say("cancelled");
-                return Ok(());
-            }
-            if let Ok(n) = input.parse::<usize>() {
-                if n >= 1 && n <= entries.len() {
-                    self.current = entries[n - 1].resolved.clone();
-                    self.say(format!("model → {}", self.current.describe()));
-                    return Ok(());
-                }
-                self.say(format!("number out of range (1..{})", entries.len()));
-                continue;
-            }
-            let lower = input.to_lowercase();
-            if let Some(e) = entries.iter().find(|e| {
-                e.model_id.eq_ignore_ascii_case(&input)
-                    || e.preset_name.as_deref().map(|n| n.eq_ignore_ascii_case(&input)).unwrap_or(false)
-            }) {
-                self.current = e.resolved.clone();
-                self.say(format!("model → {}", self.current.describe()));
-                return Ok(());
-            }
-            let matches: Vec<usize> = entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| {
-                    e.label.to_lowercase().contains(&lower) || e.model_id.to_lowercase().contains(&lower)
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if matches.len() == 1 {
-                self.current = entries[matches[0]].resolved.clone();
-                self.say(format!("model → {}", self.current.describe()));
-                return Ok(());
-            }
-            if matches.len() > 1 {
-                self.say("Matches:");
-                for idx in matches.iter().take(40) {
-                    self.say(format!("  {:>3}) {}", idx + 1, entries[*idx].label));
-                }
-                if matches.len() > 40 {
-                    self.say(format!("  ... {} more", matches.len() - 40));
-                }
-                self.say("Type a number or more specific text.");
-                continue;
-            }
-            self.current = self.current.with_model(&input);
-            self.say(format!("model → {} (custom id)", self.current.describe()));
+        if entries.is_empty() {
+            self.say_scoped("nothing to pick; use /connect to add a provider", Scope::System);
             return Ok(());
         }
+
+        let items: Vec<String> = entries.iter().map(|e| e.label.clone()).collect();
+        let picked = if let Some(live) = self.live.as_mut() {
+            live.choose("Model", &items).await?
+        } else {
+            // piped: numbered list + a number on stdin
+            for (i, it) in items.iter().enumerate() {
+                self.say(format!("  {:>3}) {}", i + 1, it));
+            }
+            let Some(input) = self.prompt("Model › ").await? else { return Ok(()) };
+            match input.trim().parse::<usize>() {
+                Ok(n) if n >= 1 && n <= entries.len() => Some(n - 1),
+                Ok(_) => {
+                    self.say_scoped(
+                        format!("number out of range (1..{})", entries.len()),
+                        Scope::Error,
+                    );
+                    None
+                }
+                Err(_) => {
+                    // allow picking by model id, or filter the list by a query
+                    let q = input.trim();
+                    if let Some(i) = entries.iter().position(|e| e.model.eq_ignore_ascii_case(q)) {
+                        Some(i)
+                    } else {
+                        let filtered = connect::filter_entries(&entries, q);
+                        if filtered.len() == 1 {
+                            Some(entries.iter().position(|e| e.model == filtered[0].model).unwrap_or(0))
+                        } else if filtered.is_empty() {
+                            self.say_scoped("no such model", Scope::Error);
+                            None
+                        } else {
+                            let names: Vec<String> = filtered.iter().map(|e| e.label.clone()).collect();
+                            self.say(format!("matches: {}", names.join(" · ")));
+                            None
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some(idx) = picked {
+            let entry = &entries[idx];
+            self.current = match self.engine.cfg.resolve(Some(&entry.preset)) {
+                Ok(r) if !entry.preset.is_empty() => r,
+                _ => self.current.with_model(&entry.model),
+            };
+            self.say_scoped(format!("model → {}", self.current.describe()), Scope::System);
+        } else {
+            self.say_scoped("cancelled", Scope::System);
+        }
+        Ok(())
     }
 
     async fn menu(&mut self) -> Result<bool> {
@@ -666,4 +663,137 @@ fn fmt_count(n: i64) -> String {
         out.push(c);
     }
     if n < 0 { format!("-{out}") } else { out }
+}
+
+/// Adapter that lets the shared `connect` wizard ask questions from the REPL.
+struct ReplPrompter<'a> {
+    repl: &'a mut Repl,
+}
+
+impl Prompter for ReplPrompter<'_> {
+    fn ask<'a>(
+        &'a mut self,
+        label: &'a str,
+        default: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+        Box::pin(async move {
+            let shown = match default {
+                Some(d) if !d.is_empty() => format!("{label} [{d}] "),
+                _ => format!("{label} "),
+            };
+            let answer = if let Some(live) = self.repl.live.as_mut() {
+                match live.read_line(&shown, None).await? {
+                    crate::tui::PromptResult::Line(l) => l,
+                    _ => return Ok(default.unwrap_or("").to_string()),
+                }
+            } else {
+                print!("{shown}");
+                let _ = std::io::stdout().flush();
+                read_line_plain()?
+            };
+            let trimmed = answer.trim().to_string();
+            if trimmed.is_empty() {
+                Ok(default.unwrap_or("").to_string())
+            } else {
+                Ok(trimmed)
+            }
+        })
+    }
+
+    fn ask_hidden<'a>(
+        &'a mut self,
+        label: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+        Box::pin(async move {
+            let shown = format!("{label} ");
+            let answer = if let Some(live) = self.repl.live.as_mut() {
+                match live.read_secret(&shown).await? {
+                    crate::tui::PromptResult::Line(l) => l,
+                    _ => String::new(),
+                }
+            } else {
+                print!("{shown}");
+                let _ = std::io::stdout().flush();
+                read_line_plain()?
+            };
+            Ok(answer.trim().to_string())
+        })
+    }
+
+    fn confirm<'a>(
+        &'a mut self,
+        label: &'a str,
+        default_yes: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            let hint = if default_yes { "Y/n" } else { "y/N" };
+            loop {
+                let answer = self.ask(&format!("{label} [{hint}]"), None).await?;
+                let a = answer.trim().to_ascii_lowercase();
+                if a.is_empty() {
+                    return Ok(default_yes);
+                }
+                if a == "y" || a == "yes" {
+                    return Ok(true);
+                }
+                if a == "n" || a == "no" {
+                    return Ok(false);
+                }
+            }
+        })
+    }
+
+    fn choose<'a>(
+        &'a mut self,
+        label: &'a str,
+        items: &'a [String],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            if items.is_empty() {
+                anyhow::bail!("nothing to choose from");
+            }
+            let picked = if let Some(live) = self.repl.live.as_mut() {
+                live.choose(label, items).await?
+            } else {
+                for (i, it) in items.iter().enumerate() {
+                    println!("  {:>3}) {}", i + 1, it);
+                }
+                print!("{label} › ");
+                let _ = std::io::stdout().flush();
+                let buf = read_line_plain()?;
+                buf.trim()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| if n >= 1 && n <= items.len() { Some(n - 1) } else { None })
+            };
+            match picked {
+                Some(i) => Ok(i),
+                None => anyhow::bail!("cancelled"),
+            }
+        })
+    }
+
+    fn note(&mut self, text: &str) {
+        self.repl.say_scoped(text.to_string(), Scope::System);
+    }
+}
+
+/// Read one line from stdin without echoing (used when stdout is not a TTY).
+fn read_line_plain() -> Result<String> {
+    let mut buf = String::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match std::io::stdin().read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if byte[0] != b'\r' {
+            buf.push(byte[0] as char);
+        }
+    }
+    Ok(buf)
 }

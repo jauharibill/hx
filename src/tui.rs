@@ -51,7 +51,8 @@ impl SlashCommand {
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "menu", args: "", desc: "interactive menu (switch model, stats, update, ...)" },
     SlashCommand { name: "model", args: "[name]", desc: "pick a model interactively, or switch by preset/model id" },
-    SlashCommand { name: "models", args: "", desc: "list current model and configured presets" },
+    SlashCommand { name: "models", args: "", desc: "pick a model interactively (presets + provider models)" },
+    SlashCommand { name: "connect", args: "", desc: "connect a provider interactively (api key, base url, model)" },
     SlashCommand { name: "mode", args: "[name]", desc: "show or switch guardrail mode (plan | permission | full-access)" },
     SlashCommand { name: "image", args: "<path>", desc: "attach an image (png/jpeg/gif/webp) to the next message" },
     SlashCommand { name: "skills", args: "", desc: "list discovered skills" },
@@ -729,6 +730,63 @@ impl InputState {
     }
 }
 
+/// A generic interactive list picker: ↑/↓ to move, Enter to pick, Esc to
+/// cancel, and typing filters the entries.
+#[derive(Debug, Default, Clone)]
+pub struct Picker {
+    /// Rows currently shown.
+    pub items: Vec<String>,
+    /// Index of the highlighted row.
+    pub selected: usize,
+    /// Scroll offset of the visible window.
+    pub offset: usize,
+    /// Filter text typed by the user.
+    pub query: String,
+}
+
+impl Picker {
+    pub fn new(items: Vec<String>) -> Self {
+        Picker { items, selected: 0, offset: 0, query: String::new() }
+    }
+
+
+    pub fn move_by(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let n = self.items.len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(n) as usize;
+        self.ensure_visible();
+    }
+
+    fn ensure_visible(&mut self) {
+        if self.items.is_empty() {
+            self.offset = 0;
+            return;
+        }
+        if self.selected < self.offset {
+            self.offset = self.selected;
+        } else if self.selected >= self.offset + POPUP_ROWS {
+            self.offset = self.selected + 1 - POPUP_ROWS;
+        }
+        let max_offset = self.items.len().saturating_sub(POPUP_ROWS);
+        if self.offset > max_offset {
+            self.offset = max_offset;
+        }
+    }
+
+    /// Rows to draw: (text, is_selected).
+    pub fn visible(&self) -> Vec<(String, bool)> {
+        self.items
+            .iter()
+            .enumerate()
+            .skip(self.offset)
+            .take(POPUP_ROWS)
+            .map(|(i, t)| (t.clone(), i == self.selected))
+            .collect()
+    }
+}
+
 /// Slash-command completion state for the input line.
 #[derive(Debug, Default, Clone)]
 pub struct Completion {
@@ -843,6 +901,10 @@ pub struct Live {
     input: InputState,
     /// Slash-command completion popup state.
     completion: Completion,
+    /// When true, typed characters are not echoed (secrets like API keys).
+    secret_input: bool,
+    /// Picker popup state, when a list selection is in progress.
+    picker_state: Option<Picker>,
     spinner: usize,
     last_tick: Instant,
 }
@@ -857,6 +919,8 @@ impl Live {
             events: EventStream::new(),
             input: InputState::default(),
             completion: Completion::default(),
+            secret_input: false,
+            picker_state: None,
             spinner: 0,
             last_tick: Instant::now(),
         })
@@ -895,6 +959,44 @@ impl Live {
     }
 
     /// Draw the slash-command popup above the input line.
+    /// Draw the list picker popup (model / provider selection).
+    fn draw_picker_popup(&self, out: &mut std::io::Stdout, top: u16, cols: usize) -> Result<()> {
+        let Some(picker) = &self.picker_state else { return Ok(()) };
+        if picker.items.is_empty() {
+            return Ok(());
+        }
+        let title = format!(
+            " select · {} of {} · ↑↓ move · Enter pick · Esc cancel ",
+            picker.selected + 1,
+            picker.items.len()
+        );
+        let border = |label: &str| -> String {
+            let inner = cols.saturating_sub(2);
+            let label = truncate_display(label, inner.saturating_sub(2));
+            let dashes = inner.saturating_sub(display_width(&label) + 1);
+            format!("╭─{}{}╮", label, "─".repeat(dashes))
+        };
+        queue!(out, MoveTo(0, top), Print(self.dim(&border(&title))))?;
+        for (i, (text, selected)) in picker.visible().iter().enumerate() {
+            let y = top + 1 + i as u16;
+            queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
+            let marker = if *selected { "▸" } else { " " };
+            let line = format!("{marker} {text}");
+            let clipped = truncate_display(&line, cols.saturating_sub(3));
+            if *selected {
+                let plain = strip_ansi(&clipped);
+                queue!(out, MoveTo(1, y), Print(self.sgr("7", &plain)))?;
+                let w = display_width(&plain);
+                if w < cols.saturating_sub(2) {
+                    queue!(out, MoveTo(1 + w as u16, y), Print(self.sgr("7", &" ".repeat(cols.saturating_sub(2) - w))))?;
+                }
+            } else {
+                queue!(out, MoveTo(1, y), Print(&clipped))?;
+            }
+        }
+        Ok(())
+    }
+
     fn draw_completion(&self, out: &mut std::io::Stdout, top: u16, cols: usize) -> Result<()> {
         let rows = self.completion.visible();
         if rows.is_empty() {
@@ -1087,13 +1189,26 @@ impl Live {
             y += self.completion_popup_h() as u16;
         }
 
+        // ---- list picker popup (model / provider selection)
+        if self.picker_state.as_ref().map(|p| !p.items.is_empty()).unwrap_or(false) {
+            self.draw_picker_popup(&mut out, y, cols)?;
+            y += POPUP_ROWS as u16 + 2;
+        }
+
         // ---- input line
         queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
         let label = format!("{prompt} ");
         let label_w = display_width(&label);
         let avail = cols.saturating_sub(label_w + 1).max(8);
-        let (shown, cursor_col) = visible_slice(&self.input, avail);
-        queue!(out, Print(self.sgr("36", &label)), Print(&shown))?;
+        let (shown_text, cursor_col) = visible_slice(&self.input, avail);
+        let (shown_text, cursor_col) = if self.secret_input {
+            // never echo a secret: show dots instead
+            let n = display_width(&shown_text).min(avail);
+            ("*".repeat(n), n)
+        } else {
+            (shown_text, cursor_col)
+        };
+        queue!(out, Print(self.sgr("36", &label)), Print(&shown_text))?;
         let cx = (label_w + cursor_col).min(cols.saturating_sub(1));
         queue!(out, MoveTo(cx as u16, y), Show)?;
         out.flush()?;
@@ -1123,6 +1238,10 @@ impl Live {
     /// Read a submitted line. `approval` shows a question box above the input.
     /// Ctrl-C yields `Interrupted` (caller decides), Ctrl-D on empty yields `Eof`.
     pub async fn read_line(&mut self, prompt: &str, approval: Option<&str>) -> Result<PromptResult> {
+        self.read_line_inner(prompt, approval).await
+    }
+
+    async fn read_line_inner(&mut self, prompt: &str, approval: Option<&str>) -> Result<PromptResult> {
         self.input = InputState::default();
         self.completion = Completion::default();
         self.draw(prompt, approval)?;
@@ -1231,6 +1350,119 @@ impl Live {
                 }
             }
         }
+    }
+
+    /// Read a secret line without echoing it.
+    ///
+    /// The characters are not shown; only a mask of dots is drawn so the user
+    /// can see that something was typed.
+    pub async fn read_secret(&mut self, prompt: &str) -> Result<PromptResult> {
+        self.secret_input = true;
+        let res = self.read_line_inner(prompt, None).await;
+        self.secret_input = false;
+        res
+    }
+
+    /// Interactive list picker.
+    ///
+    /// Shows `items` in a popup above the input line. ↑/↓ move, Enter picks,
+    /// Esc cancels, and typing filters the list.
+    pub async fn choose(&mut self, prompt: &str, items: &[String]) -> Result<Option<usize>> {
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let mut picker = Picker::new(items.to_vec());
+        let filter_all = items.to_vec();
+        self.draw_picker(prompt, &picker)?;
+        loop {
+            tokio::select! {
+                ev = self.events.next() => {
+                    let Some(ev) = ev else { return Ok(None) };
+                    match ev? {
+                        Event::Key(KeyEvent { code, modifiers, kind, .. }) => {
+                            if kind == KeyEventKind::Release {
+                                continue;
+                            }
+                            match (code, modifiers) {
+                                (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                                    self.input = InputState::default();
+                                    self.draw_picker(prompt, &picker)?;
+                                    return Ok(None);
+                                }
+                                (KeyCode::Esc, _) => {
+                                    self.input = InputState::default();
+                                    self.draw_picker(prompt, &picker)?;
+                                    return Ok(None);
+                                }
+                                (KeyCode::Enter, _) => {
+                                    let idx = picker.selected;
+                                    self.input = InputState::default();
+                                    self.draw_prompt_only(prompt)?;
+                                    return Ok(Some(idx));
+                                }
+                                (KeyCode::Up, KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                                    picker.move_by(-1);
+                                    self.draw_picker(prompt, &picker)?;
+                                    continue;
+                                }
+                                (KeyCode::Down, KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                                    picker.move_by(1);
+                                    self.draw_picker(prompt, &picker)?;
+                                    continue;
+                                }
+                                (KeyCode::Backspace, _) => {
+                                    if picker.query.pop().is_none() && !self.input.buf.is_empty() {
+                                        self.input.backspace();
+                                    }
+                                    self.refilter(&mut picker, &filter_all);
+                                    self.draw_picker(prompt, &picker)?;
+                                    continue;
+                                }
+                                (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                                    picker.query.push(ch);
+                                    self.refilter(&mut picker, &filter_all);
+                                    self.draw_picker(prompt, &picker)?;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Event::Resize(_, _) => self.draw_picker(prompt, &picker)?,
+                        _ => {}
+                    }
+                }
+                _ = tokio::time::sleep(TICK) => {
+                    self.spinner += 1;
+                }
+            }
+        }
+    }
+
+    fn refilter(&mut self, picker: &mut Picker, all: &[String]) {
+        let q = picker.query.to_lowercase();
+        picker.items = if q.is_empty() {
+            all.to_vec()
+        } else {
+            all.iter()
+                .filter(|t| t.to_lowercase().contains(&q))
+                .cloned()
+                .collect()
+        };
+        picker.selected = 0;
+        picker.offset = 0;
+        picker.ensure_visible();
+    }
+
+    /// Draw the picker popup plus the filter line.
+    fn draw_picker(&mut self, prompt: &str, picker: &Picker) -> Result<()> {
+        self.picker_state = Some(picker.clone());
+        let r = self.draw(prompt, None);
+        self.picker_state = None;
+        r
+    }
+
+    fn draw_prompt_only(&mut self, prompt: &str) -> Result<()> {
+        self.draw(prompt, None)
     }
 
     /// Drive one agent turn: repaint (spinner) while it streams, and answer
@@ -1423,6 +1655,40 @@ mod tests {
         assert_eq!(snap.scroll, 15, "clamped to content height");
         t.scroll_to_bottom();
         assert_eq!(t.scroll(), 0);
+    }
+
+    #[test]
+    fn picker_moves_and_wraps_around() {
+        let mut p = Picker::new(vec!["a".into(), "b".into(), "c".into()]);
+        assert_eq!(p.selected, 0);
+        p.move_by(1);
+        assert_eq!(p.selected, 1);
+        p.move_by(-1);
+        assert_eq!(p.selected, 0);
+        p.move_by(-1);
+        assert_eq!(p.selected, 2, "wraps to the end");
+        p.move_by(1);
+        assert_eq!(p.selected, 0, "wraps to the start");
+    }
+
+    #[test]
+    fn picker_visible_window_follows_selection() {
+        let items: Vec<String> = (0..20).map(|i| format!("item {i}")).collect();
+        let mut p = Picker::new(items);
+        for _ in 0..15 {
+            p.move_by(1);
+        }
+        let visible = p.visible();
+        assert!(visible.len() <= POPUP_ROWS);
+        assert!(visible.iter().any(|(_, sel)| *sel), "selection is inside the window");
+    }
+
+    #[test]
+    fn picker_ignores_moves_when_empty() {
+        let mut p = Picker::new(Vec::new());
+        p.move_by(1);
+        assert_eq!(p.selected, 0);
+        assert!(p.visible().is_empty());
     }
 
     #[test]

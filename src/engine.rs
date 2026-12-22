@@ -18,6 +18,8 @@ pub struct Engine {
     pub workdir: PathBuf,
     pub allow_shell: bool,
     pub skills: Vec<Skill>,
+    /// Path of the config file, when it came from disk (used by `/connect`).
+    pub cfg_path: Option<PathBuf>,
     mode: PermissionMode,
     providers: Mutex<HashMap<String, Arc<dyn Provider>>>,
     mcp: OnceCell<Arc<McpManager>>,
@@ -34,10 +36,17 @@ impl Engine {
             workdir: wd,
             allow_shell,
             skills,
+            cfg_path: None,
             mode,
             providers: Mutex::new(HashMap::new()),
             mcp: OnceCell::new(),
         }
+    }
+
+    /// Remember where the config came from, so `/connect` can write it back.
+    pub fn with_config_path(mut self, path: Option<PathBuf>) -> Self {
+        self.cfg_path = path;
+        self
     }
 
     pub fn mode(&self) -> PermissionMode {

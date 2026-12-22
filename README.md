@@ -180,6 +180,37 @@ columns:
 - On a pipe (no TTY) the same scopes are printed as `label │ body`, with the
   markdown markers stripped.
 
+### `/connect` and `/models`
+
+`/connect` opens an interactive provider wizard inside the chat:
+
+```
+› /connect
+  select · 1 of 8 · ↑↓ move · Enter pick · Esc cancel
+  ▸ Anthropic (Claude API key)
+    OpenAI
+    OpenRouter
+    …
+  Base URL [https://api.anthropic.com]
+  API key ••••••••••••
+  12 model(s) available at this endpoint
+  select · 1 of 12 · ↑↓ move · Enter pick · Esc cancel
+  Save this provider as a preset? [Y/n]
+  Preset name [anthropic-claude-api-key]
+  connected · anthropic · claude-sonnet-4
+```
+
+- The catalog covers Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a
+  local LiteLLM proxy and any custom OpenAI-compatible endpoint.
+- The API key is never echoed (it shows as dots) and the models offered are the
+  ones the endpoint actually reports.
+- The result is written to `~/.hx/config.toml` as a new preset, so you can
+  switch back to it later with `/models`.
+
+`/models` is a picker, not a list: it merges your saved presets with the models
+the current provider exposes, and `↑`/`↓` moves, `Enter` picks, `Esc` cancels,
+typing filters the list.
+
 ### Command completion
 
 Typing `/` opens a completion popup above the input line listing every chat
@@ -260,7 +291,7 @@ hx setup [telegram|slack|channels] [--force]
 hx [--mode plan|permission|full-access] <command>
 hx run [--session S] [--model M] [--image PATH]... TEXT
                                        one-shot prompt (streams to stdout, tool log to stderr; asks in permission mode)
-hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /image /skills /mcp /stats /new /status /update /help /quit
+hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /image /skills /mcp /models /connect /stats /new /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?

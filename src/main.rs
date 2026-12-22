@@ -1,6 +1,7 @@
 mod agent;
 mod channel;
 mod config;
+mod connect;
 mod engine;
 mod guard;
 mod image;
@@ -164,9 +165,10 @@ fn load_engine(
     mode: Option<PermissionMode>,
 ) -> Result<Engine> {
     let cfg = Config::load(cfg_arg)?;
+    let cfg_path = Some(Config::path(cfg_arg));
     let store = Store::open(&state_db_path())?;
     let workdir = if cfg.tools.workdir.is_empty() { None } else { Some(PathBuf::from(&cfg.tools.workdir)) };
-    let mut engine = Engine::new(cfg, store, workdir, allow_shell);
+    let mut engine = Engine::new(cfg, store, workdir, allow_shell).with_config_path(cfg_path);
     if let Some(mode) = mode {
         engine.set_mode(mode);
     }
