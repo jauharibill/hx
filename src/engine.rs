@@ -90,6 +90,18 @@ impl Engine {
         self.turn_with_approver(session_key, model_name, input, Vec::new(), emit, None).await
     }
 
+    /// One turn that carries image attachments (used by the chat channels).
+    pub async fn turn_with_images(
+        &self,
+        session_key: &str,
+        model_name: Option<&str>,
+        input: &str,
+        images: Vec<crate::model::Part>,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<TurnOutcome> {
+        self.turn_with_approver(session_key, model_name, input, images, emit, None).await
+    }
+
     /// One turn with an interactive approval callback (used by `hx run`).
     pub async fn turn_approved(
         &self,

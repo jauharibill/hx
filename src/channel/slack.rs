@@ -8,7 +8,15 @@ use std::time::Duration;
 
 const SLACK_API: &str = "https://slack.com/api";
 
-pub async fn run(kit: Arc<ChannelKit>, app_token: String, bot_token: String, allow_users: Vec<String>, require_mention: bool, model: Option<String>) -> Result<()> {
+pub async fn run(
+    kit: Arc<ChannelKit>,
+    app_token: String,
+    bot_token: String,
+    allow_users: Vec<String>,
+    require_mention: bool,
+    model: Option<String>,
+    max_image_bytes: usize,
+) -> Result<()> {
     if app_token.is_empty() || bot_token.is_empty() {
         return Err(anyhow!("slack app/bot tokens are empty"));
     }
@@ -31,7 +39,7 @@ pub async fn run(kit: Arc<ChannelKit>, app_token: String, bot_token: String, all
 
     let mut backoff = 1;
     loop {
-        match connect_once(&kit, &client, &app_token, &bot_token, &bot_user_id, bot_name, &allow_users, require_mention, model.clone()).await {
+        match connect_once(&kit, &client, &app_token, &bot_token, &bot_user_id, bot_name, &allow_users, require_mention, model.clone(), max_image_bytes).await {
             Ok(()) => backoff = 1,
             Err(e) => {
                 tracing::warn!("slack: connection error: {e:#}");
@@ -53,6 +61,7 @@ async fn connect_once(
     allow_users: &[String],
     require_mention: bool,
     model: Option<String>,
+    max_image_bytes: usize,
 ) -> Result<()> {
     let open = client
         .post(format!("{SLACK_API}/apps.connections.open"))
@@ -133,7 +142,8 @@ async fn connect_once(
             tracing::debug!("slack: skip bot/subtype message");
             continue;
         }
-        let Some(text) = event["text"].as_str().map(str::to_string) else { continue };
+        // A message may have no text but carry a file upload (an image).
+        let text = event["text"].as_str().map(str::to_string).unwrap_or_default();
         let user = event["user"].as_str().unwrap_or("").to_string();
         if !allow_users.is_empty() && !allow_users.iter().any(|u| u == &user) {
             tracing::debug!("slack: skip user {user} (not in allowlist of {})", allow_users.len());
@@ -170,11 +180,37 @@ async fn connect_once(
         let client = client.clone();
         let bot_token = bot_token.to_string();
         let channel = channel.to_string();
+        // Download attached image files (Slack uploads carry a private url).
+        let mut images: Vec<crate::model::Part> = Vec::new();
+        if let Some(files) = event["files"].as_array() {
+            for f in files {
+                let mime = f["mimetype"].as_str().unwrap_or("");
+                if !mime.starts_with("image/") {
+                    continue;
+                }
+                let url = f["url_private"].as_str().unwrap_or("");
+                if url.is_empty() {
+                    continue;
+                }
+                match download_slack_image(&client, &bot_token, url, max_image_bytes).await {
+                    Ok(part) => images.push(part),
+                    Err(e) => tracing::warn!("slack: image download failed: {e:#}"),
+                }
+            }
+        }
+        if images.is_empty() && clean.trim().is_empty() {
+            continue;
+        }
+        let mut clean = clean;
+        if images.len() == 1 && clean.trim().is_empty() {
+            clean = "Describe this image and act on what it shows.".into();
+        }
+
         let thread = thread_ts.clone();
         let model = model.clone();
         let clean = clean.to_string();
         tokio::spawn(async move {
-            let chunks = kit.handle(&key, model.as_deref(), &clean).await;
+            let chunks = kit.handle_with_images(&key, model.as_deref(), &clean, images).await;
             for chunk in &chunks {
                 let _ = send_slack_message(&client, &bot_token, &channel, chunk, thread.as_deref()).await;
             }
@@ -227,6 +263,29 @@ fn strip_mention(text: &str, bot_user_id: &str) -> String {
     }
     out.push_str(rest);
     out.trim().to_string()
+}
+
+/// Download a Slack file upload and turn it into an image part.
+async fn download_slack_image(
+    client: &reqwest::Client,
+    bot_token: &str,
+    url: &str,
+    max_bytes: usize,
+) -> Result<crate::model::Part> {
+    let resp = client.get(url).bearer_auth(bot_token).send().await?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("file download failed with {}", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(anyhow!("image is {len} bytes, over the {max_bytes} byte limit"));
+        }
+    }
+    let bytes = resp.bytes().await?;
+    if bytes.len() > max_bytes {
+        return Err(anyhow!("image is {} bytes, over the {max_bytes} byte limit", bytes.len()));
+    }
+    crate::image::from_bytes(&bytes, max_bytes)
 }
 
 async fn send_slack_message(client: &reqwest::Client, bot_token: &str, channel: &str, text: &str, thread_ts: Option<&str>) -> Result<()> {

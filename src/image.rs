@@ -90,6 +90,28 @@ pub fn load(path: &Path, max_bytes: usize) -> Result<Part> {
     Ok(Part::Image { media_type: kind.media_type().to_string(), data })
 }
 
+/// Build an image part from raw bytes (used by channels that download a file).
+///
+/// The format is detected from the magic bytes and the size is checked against
+/// `max_bytes`, so a huge or non-image payload is rejected before it reaches
+/// the provider.
+pub fn from_bytes(bytes: &[u8], max_bytes: usize) -> Result<Part> {
+    let max_bytes = if max_bytes == 0 { DEFAULT_MAX_BYTES } else { max_bytes };
+    if bytes.is_empty() {
+        bail!("the image is empty");
+    }
+    if bytes.len() > max_bytes {
+        bail!(
+            "image is {} bytes, over the {} byte limit",
+            bytes.len(),
+            max_bytes
+        );
+    }
+    let kind = detect(bytes).ok_or_else(|| anyhow!("not a supported image (png, jpeg, gif, webp)"))?;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(Part::Image { media_type: kind.media_type().to_string(), data })
+}
+
 /// Build a `data:` URL for providers that expect inline image URLs (OpenAI style).
 pub fn data_url(media_type: &str, data: &str) -> String {
     format!("data:{media_type};base64,{data}")
@@ -179,6 +201,23 @@ mod tests {
         let err = load(&key, DEFAULT_MAX_BYTES).unwrap_err().to_string();
         assert!(err.contains("guardrail"), "{err}");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn from_bytes_encodes_and_validates() {
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 9];
+        let part = from_bytes(&png, DEFAULT_MAX_BYTES).unwrap();
+        match part {
+            Part::Image { media_type, data } => {
+                assert_eq!(media_type, "image/png");
+                let raw = base64::engine::general_purpose::STANDARD.decode(&data).unwrap();
+                assert_eq!(raw, png);
+            }
+            _ => panic!("expected an image part"),
+        }
+        assert!(from_bytes(b"not an image", DEFAULT_MAX_BYTES).is_err());
+        assert!(from_bytes(&[], DEFAULT_MAX_BYTES).is_err());
+        assert!(from_bytes(&png, 4).is_err(), "size limit is enforced");
     }
 
     #[test]

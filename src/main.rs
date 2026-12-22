@@ -451,7 +451,8 @@ async fn cmd_serve(
         let kit = kit.clone();
         let model = model.clone();
         tokio::spawn(async move {
-            if let Err(e) = channel::telegram::run(kit, token, allow, model).await {
+            let max_image_bytes = kit.engine.cfg.limits.image_max_bytes;
+            if let Err(e) = channel::telegram::run(kit, token, allow, model, max_image_bytes).await {
                 eprintln!("telegram channel stopped: {e:#}");
             }
         });
@@ -465,7 +466,8 @@ async fn cmd_serve(
         let kit = kit.clone();
         let model = model.clone();
         tokio::spawn(async move {
-            if let Err(e) = channel::slack::run(kit, app, bot, allow, require_mention, model).await {
+            let max_image_bytes = kit.engine.cfg.limits.image_max_bytes;
+            if let Err(e) = channel::slack::run(kit, app, bot, allow, require_mention, model, max_image_bytes).await {
                 eprintln!("slack channel stopped: {e:#}");
             }
         });

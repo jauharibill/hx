@@ -233,6 +233,20 @@ command with its arguments and a short description:
   input contains a space, so `/image /tmp/err.png` keeps working normally.
 - `/help` prints the same list, so the popup and the help text never drift.
 
+### Images in the chat channels
+
+The Telegram and Slack channels accept image uploads too, so you can send a
+screenshot of an error log straight from your phone or from Slack:
+
+- **Telegram** — send a photo (the largest size is used) or an image document.
+  The bot resolves the file through `getFile` and inlines it in the turn.
+- **Slack** — upload a file with an `image/*` mime type; the bot downloads it
+  with its own token and inlines it.
+
+A caption becomes the prompt; without one the agent is asked to describe the
+image and act on it. The size limit is the same `[limits] image_max_bytes` used
+by the CLI, and non-image files are ignored.
+
 ## Skills
 
 A skill is a folder containing `SKILL.md` with YAML frontmatter (`name`, `description`):

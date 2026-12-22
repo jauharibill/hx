@@ -42,6 +42,53 @@ pub struct ChannelKit {
 }
 
 impl ChannelKit {
+    /// Handle one inbound user message that carries image attachments.
+    ///
+    /// Used by the channels when a message includes a photo (Telegram) or a
+    /// file upload (Slack). The images are inlined into the turn, so the agent
+    /// can look at them and act on what it sees.
+    pub async fn handle_with_images(
+        &self,
+        session_key: &str,
+        model_name: Option<&str>,
+        text: &str,
+        images: Vec<crate::model::Part>,
+    ) -> Vec<String> {
+        if images.is_empty() {
+            return self.handle(session_key, model_name, text).await;
+        }
+        let _guard = self.locks.lock(session_key).await;
+        let mut reply = String::new();
+        let outcome = self
+            .engine
+            .turn_with_images(session_key, model_name, text, images, &mut |ev| {
+                if let AgentEvent::TextDelta(t) = ev {
+                    reply.push_str(&t);
+                }
+            })
+            .await;
+        match outcome {
+            Ok(o) => {
+                let mut r = reply.trim().to_string();
+                if r.is_empty() {
+                    r = "(empty reply)".into();
+                }
+                let u = &o.usage;
+                let cache_pct = if u.input == 0 { 0.0 } else { u.cache_read as f64 / u.input as f64 * 100.0 };
+                r.push_str(&format!(
+                    "\n\n· {}s · {} steps · in {}/out {} tokens · cache {:.0}%",
+                    o.elapsed.as_secs_f32().max(0.1),
+                    o.steps,
+                    u.input,
+                    u.output,
+                    cache_pct as u32
+                ));
+                vec![r]
+            }
+            Err(e) => vec![format!("error: {e}")],
+        }
+    }
+
     /// Handle one inbound user message: run the agent turn and return reply chunks.
     pub async fn handle(&self, session_key: &str, model_name: Option<&str>, text: &str) -> Vec<String> {
         let _guard = self.locks.lock(session_key).await;
