@@ -23,6 +23,9 @@ max_tokens = 4096                   # assistant reply cap
 bash_timeout_secs = 60
 image_max_bytes = 5242880           # max attached image size (bytes)
 image_history_keep = 2              # recent images kept inline; older ones dropped
+auto_compact = true                  # summarise the chat when the context gets too big
+compact_threshold = 0.8              # start compacting at 80% of context_budget
+compact_keep_recent = 6              # messages kept verbatim after a compaction
 
 [tools]
 enabled = ["bash", "read_file", "write_file", "edit_file", "web_fetch"]
@@ -151,6 +154,12 @@ pub struct Limits {
     pub image_max_bytes: usize,
     /// How many recent images stay inline in history; older ones are dropped.
     pub image_history_keep: usize,
+    /// Summarise the conversation instead of dropping context when it grows too big.
+    pub auto_compact: bool,
+    /// Fraction of `context_budget` that triggers a compaction (0.0 - 1.0).
+    pub compact_threshold: f64,
+    /// How many recent messages survive a compaction untouched.
+    pub compact_keep_recent: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -296,6 +305,9 @@ impl Default for Limits {
             bash_timeout_secs: 60,
             image_max_bytes: crate::image::DEFAULT_MAX_BYTES,
             image_history_keep: 2,
+            auto_compact: true,
+            compact_threshold: 0.8,
+            compact_keep_recent: 6,
         }
     }
 }

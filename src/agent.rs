@@ -18,6 +18,12 @@ pub struct Agent {
     max_tokens: u32,
     context_budget: usize,
     image_history_keep: usize,
+    /// Summarise the history instead of dropping it when it grows too big.
+    auto_compact: bool,
+    /// Fraction of the budget that triggers a compaction.
+    compact_threshold: f64,
+    /// How many recent messages survive a compaction untouched.
+    compact_keep_recent: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,7 +71,29 @@ impl Agent {
         max_tokens: u32,
         context_budget: usize,
     ) -> Self {
-        Agent { provider, model, system, tools, allow_shell, mode: PermissionMode::Permission, max_steps, max_tokens, context_budget, image_history_keep: 2 }
+        Agent {
+            provider,
+            model,
+            system,
+            tools,
+            allow_shell,
+            mode: PermissionMode::Permission,
+            max_steps,
+            max_tokens,
+            context_budget,
+            image_history_keep: 2,
+            auto_compact: true,
+            compact_threshold: 0.8,
+            compact_keep_recent: 6,
+        }
+    }
+
+    /// Enable automatic context compaction.
+    pub fn with_auto_compact(mut self, enabled: bool, threshold: f64, keep_recent: usize) -> Self {
+        self.auto_compact = enabled;
+        self.compact_threshold = threshold.clamp(0.1, 1.0);
+        self.compact_keep_recent = keep_recent.max(1);
+        self
     }
 
     pub fn with_mode(mut self, mode: PermissionMode) -> Self {
@@ -113,6 +141,104 @@ impl Agent {
         self.run_turn(history, msg, user_input, emit, approver).await
     }
 
+    /// Compact the history when it grows past the configured share of the budget.
+    ///
+    /// Returns true when a compaction happened. The old messages are replaced
+    /// by a summary, so the conversation continues instead of being cut off.
+    async fn compact_if_needed(
+        &self,
+        history: &mut Vec<Message>,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<bool> {
+        if !self.auto_compact {
+            return Ok(false);
+        }
+        let budget = self.context_budget;
+        if budget == 0 {
+            return Ok(false);
+        }
+        let trigger = (budget as f64 * self.compact_threshold) as usize;
+        if estimate_tokens(history) <= trigger {
+            return Ok(false);
+        }
+        // Nothing to compact: the tail alone already fills the budget.
+        let keep = self.compact_keep_recent;
+        if history.len() <= keep {
+            return Ok(false);
+        }
+        let split = history.len() - keep;
+        let older: Vec<Message> = history[..split].to_vec();
+        let recent = history.split_off(split);
+
+        emit(AgentEvent::Warning(format!(
+            "context at {}% of the budget — compacting {} older messages",
+            (estimate_tokens(history) * 100 / budget.max(1)).min(999),
+            split
+        )));
+
+        match self.summarize(&older).await {
+            Some(summary) if !summary.trim().is_empty() => {
+                let mut compacted = Vec::new();
+                compacted.push(Message {
+                    role: Role::User,
+                    parts: vec![Part::Text { text: format!("[conversation summary]
+{summary}") }],
+                });
+                compacted.extend(recent);
+                *history = compacted;
+                Ok(true)
+            }
+            _ => {
+                // The summary failed: keep the tail and drop the rest rather
+                // than sending a request that is guaranteed to fail.
+                let mut compacted = Vec::new();
+                compacted.push(Message {
+                    role: Role::User,
+                    parts: vec![Part::Text {
+                        text: format!("[earlier conversation omitted: {} messages]", split),
+                    }],
+                });
+                compacted.extend(recent);
+                *history = compacted;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Ask the model for a compact summary of the given messages.
+    async fn summarize(&self, messages: &[Message]) -> Option<String> {
+        let transcript = render_transcript(messages);
+        if transcript.trim().is_empty() {
+            return None;
+        }
+        let system = "You compress conversation context. Write a dense summary that lets the \
+                      assistant continue the work: decisions taken, facts learned, files touched, \
+                      commands run, and what is still open. Keep concrete names, paths and values. \
+                      No preamble, no questions, at most 400 words.";
+        let req = Request {
+            model: self.model.clone(),
+            system: system.to_string(),
+            messages: vec![Message::user_text(transcript)],
+            tools: Vec::new(),
+            max_tokens: self.max_tokens.min(2048),
+        };
+        let mut stream = self.provider.stream(req);
+        let mut buf = String::new();
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Ok(StreamEvent::Text(t)) => buf.push_str(&t),
+                Ok(StreamEvent::Done(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+        let buf = buf.trim().to_string();
+        if buf.is_empty() {
+            None
+        } else {
+            Some(buf)
+        }
+    }
+
     async fn run_turn(
         &self,
         history: &mut Vec<Message>,
@@ -132,6 +258,9 @@ impl Agent {
 
         for step in 0..self.max_steps.max(1) {
             steps = step + 1;
+            // Keep the context inside the budget: summarise the older part
+            // first, and only drop old tool output when that is not enough.
+            self.compact_if_needed(history, emit).await?;
             prune_history(history, self.context_budget);
             prune_images(history, self.image_history_keep);
             let mut specs = self.tools.specs(self.allow_shell);
@@ -291,6 +420,36 @@ impl Agent {
     }
 }
 
+/// Render a message list as plain text, used as input for the summariser.
+pub fn render_transcript(messages: &[Message]) -> String {
+    let mut out = String::new();
+    for m in messages {
+        let who = match m.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        };
+        for p in &m.parts {
+            let text = match p {
+                Part::Text { text } => text.clone(),
+                Part::ToolUse { name, input, .. } => format!("[tool {name}] {input}"),
+                Part::ToolResult { content, is_error, .. } => {
+                    if *is_error {
+                        format!("[tool error] {content}")
+                    } else {
+                        format!("[tool result] {content}")
+                    }
+                }
+                Part::Image { media_type, .. } => format!("[image {media_type}]"),
+            };
+            out.push_str(who);
+            out.push_str(": ");
+            out.push_str(&text);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Replace all but the `keep` most recent inline images with a text marker.
 /// Keeps base64 payloads out of every following request (and prompt cache stable).
 pub fn prune_images(history: &mut [Message], keep: usize) {
@@ -428,6 +587,40 @@ mod tests {
         let mut history = vec![Message::user_text("no images here")];
         prune_images(&mut history, 2);
         assert_eq!(history.len(), 1);
+    }
+
+    #[test]
+    fn render_transcript_labels_roles_and_parts() {
+        let history = vec![
+            Message::user_text("do the thing"),
+            Message {
+                role: Role::Assistant,
+                parts: vec![
+                    Part::Text { text: "on it".into() },
+                    Part::ToolUse { id: "t1".into(), name: "bash".into(), input: "{}".into() },
+                ],
+            },
+            Message {
+                role: Role::User,
+                parts: vec![Part::ToolResult { id: "t1".into(), content: "ok".into(), is_error: false }],
+            },
+        ];
+        let text = render_transcript(&history);
+        assert!(text.contains("user: do the thing"), "{text}");
+        assert!(text.contains("assistant: on it"), "{text}");
+        assert!(text.contains("[tool bash]"), "{text}");
+        assert!(text.contains("[tool result] ok"), "{text}");
+    }
+
+    #[test]
+    fn render_transcript_marks_images() {
+        let history = vec![Message::user_with_images(
+            "look",
+            vec![Part::Image { media_type: "image/png".into(), data: "aGk=".into() }],
+        )];
+        let text = render_transcript(&history);
+        assert!(text.contains("[image image/png]"), "{text}");
+        assert!(!text.contains("aGk="), "base64 must not leak into the summary prompt");
     }
 
     #[test]

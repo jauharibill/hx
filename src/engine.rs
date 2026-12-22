@@ -218,7 +218,12 @@ impl Engine {
             self.cfg.limits.context_budget,
         )
         .with_mode(mode)
-        .with_image_history_keep(self.cfg.limits.image_history_keep);
+        .with_image_history_keep(self.cfg.limits.image_history_keep)
+        .with_auto_compact(
+            self.cfg.limits.auto_compact,
+            self.cfg.limits.compact_threshold,
+            self.cfg.limits.compact_keep_recent,
+        );
 
         let mut history;
         let mut saved_len;

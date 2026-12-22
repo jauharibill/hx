@@ -68,7 +68,7 @@ hx update --check  # only report current vs latest
 | Section | What it does |
 |---|---|
 | `[model]` | `provider` (`openai_compat` or `anthropic`), `model`, `base_url`, `api_key` / `api_key_env`, `stream_usage` |
-| `[limits]` | `context_budget` (default 80k tokens), `tool_output_limit` (chars), `max_steps`, `max_tokens`, `bash_timeout_secs`, `image_max_bytes` (default 5 MB), `image_history_keep` (default 2) |
+| `[limits]` | `context_budget` (default 80k tokens), `tool_output_limit` (chars), `max_steps`, `max_tokens`, `bash_timeout_secs`, `image_max_bytes` (default 5 MB), `image_history_keep` (default 2), `auto_compact` (default true), `compact_threshold` (0.8), `compact_keep_recent` (6) |
 | `[tools]` | `enabled` list (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`), `allow_shell`, `allow_shell_in_serve`, `workdir` |
 | `[guardrails]` | `mode`: `plan` \| `permission` (default) \| `full-access`; credential/database guardrails always enforced |
 | `[telegram]` | `enabled`, `bot_token` / `bot_token_env`, `allow_users` (numeric ids, empty = anyone) |
@@ -210,6 +210,31 @@ columns:
 `/models` is a picker, not a list: it merges your saved presets with the models
 the current provider exposes, and `↑`/`↓` moves, `Enter` picks, `Esc` cancels,
 typing filters the list.
+
+### Auto-compact
+
+Long sessions used to run into the model context limit: the older part of the
+conversation was simply dropped, so the agent forgot what it was doing. With
+`[limits] auto_compact = true` (the default) hx now **summarises** the older
+part of the chat instead of cutting it off:
+
+- compaction starts when the history passes `compact_threshold` (default 80%)
+  of `context_budget`
+- the model is asked for a dense summary (decisions, facts, files touched,
+  commands run, what is still open) without any tools
+- the summary replaces the older messages, and the last `compact_keep_recent`
+  messages (default 6) stay verbatim
+- if the summary call fails, hx falls back to dropping the old messages rather
+  than sending a request that would not fit
+- the transcript shows `context at N% of the budget — compacting M older
+  messages`
+
+```
+[limits]
+auto_compact = true
+compact_threshold = 0.8
+compact_keep_recent = 6
+```
 
 ### Command completion
 
