@@ -120,6 +120,22 @@ async fn install(info: &UpdateInfo) -> Result<PathBuf> {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e);
     }
+    // Never swap in a binary this machine cannot run (e.g. a Mach-O file
+    // published under the linux asset name): keep the working hx instead.
+    let head = {
+        use std::io::Read as _;
+        let mut buf = [0u8; 4];
+        let n = std::fs::File::open(&tmp).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+        buf[..n].to_vec()
+    };
+    if let Err(e) = check_executable_format(&head) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(anyhow!(
+            "release {} asset {} is broken: {e}; kept the current hx",
+            info.latest_tag,
+            asset.name
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -223,9 +239,51 @@ pub fn expected_asset_name() -> String {
     format!("hx-{os}-{arch}{ext}")
 }
 
+/// Check the first bytes of a downloaded binary against this platform's
+/// executable format (ELF on Linux, Mach-O on macOS, PE on Windows).
+pub fn check_executable_format(head: &[u8]) -> std::result::Result<(), String> {
+    let kind = match head {
+        [0x7f, b'E', b'L', b'F', ..] => "ELF (Linux)",
+        [0xcf, 0xfa, 0xed, 0xfe, ..] | [0xce, 0xfa, 0xed, 0xfe, ..] | [0xca, 0xfe, 0xba, 0xbe, ..] => "Mach-O (macOS)",
+        [b'M', b'Z', ..] => "PE (Windows)",
+        _ => "unknown",
+    };
+    let want = match std::env::consts::OS {
+        "linux" => "ELF (Linux)",
+        "macos" => "Mach-O (macOS)",
+        "windows" => "PE (Windows)",
+        // Other platforms: no check rather than a false alarm.
+        _ => return Ok(()),
+    };
+    if kind == want {
+        Ok(())
+    } else {
+        Err(format!("it is a {kind} binary, this machine needs {want}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_format_matches_platform() {
+        let elf = [0x7f, b'E', b'L', b'F'];
+        let macho = [0xcf, 0xfa, 0xed, 0xfe];
+        let html = *b"<htm";
+        if cfg!(target_os = "linux") {
+            assert!(check_executable_format(&elf).is_ok());
+            assert!(check_executable_format(&macho).unwrap_err().contains("Mach-O"));
+        }
+        if cfg!(target_os = "macos") {
+            assert!(check_executable_format(&macho).is_ok());
+            assert!(check_executable_format(&elf).unwrap_err().contains("ELF"));
+        }
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(check_executable_format(&html).is_err(), "an error page is not a binary");
+            assert!(check_executable_format(&[]).is_err());
+        }
+    }
 
     #[test]
     fn semver_comparison() {

@@ -7,9 +7,24 @@ set -eu
 tag="${1:?usage: release.sh vX.Y.Z}"
 ver="${tag#v}"
 cd "$(dirname "$0")/.."
+
+# The assets are named linux/x86_64/amd64: refuse to build them anywhere else.
+# (v0.7.0-v0.10.0 were once built on a Mac and shipped a Mach-O binary as
+# hx-linux-x86_64, which broke `hx update` on Linux with "Exec format error".)
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+  echo "release.sh must run on Linux x86_64 (this is $(uname -s) $(uname -m)); use release-macos.sh on a Mac" >&2
+  exit 1
+fi
+
 rm -rf dist && mkdir -p dist
 
 cargo build --release --locked
+
+# Belt and braces: the binary itself must be an x86-64 ELF.
+if ! od -An -c -N4 target/release/hx | tr -d ' \n' | grep -q '177ELF'; then
+  echo "target/release/hx is not an ELF binary; refusing to package it as linux" >&2
+  exit 1
+fi
 
 name="hx_${ver}_linux_amd64"
 mkdir -p "dist/$name"
