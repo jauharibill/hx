@@ -6,24 +6,43 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
-    #[value(name = "plan")]
+    #[value(name = "plan", alias = "planning")]
     Plan,
     #[default]
-    #[value(name = "permission")]
+    #[value(name = "ask", alias = "permission")]
     Permission,
-    #[value(name = "full-access")]
+    #[value(name = "yolo", alias = "full-access", alias = "full")]
     FullAccess,
 }
 
+/// Accepts both the new short names (`plan`/`ask`/`yolo`) and the legacy
+/// ones (`permission`/`full-access`) so existing config files keep working.
+pub fn deserialize_permission_mode<'de, D>(de: D) -> Result<PermissionMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(de)?;
+    raw.parse::<PermissionMode>()
+        .map_err(|e| serde::de::Error::custom(e))
+}
+
 impl PermissionMode {
+    /// Every mode, in the order they are offered in the picker.
+    pub const ALL: [PermissionMode; 3] = [
+        PermissionMode::Plan,
+        PermissionMode::Permission,
+        PermissionMode::FullAccess,
+    ];
+
+    /// The canonical value name, as shown in the picker and used in config.
     pub fn label(self) -> &'static str {
         match self {
             PermissionMode::Plan => "plan",
-            PermissionMode::Permission => "permission",
-            PermissionMode::FullAccess => "full-access",
+            PermissionMode::Permission => "ask",
+            PermissionMode::FullAccess => "yolo",
         }
     }
 
@@ -48,10 +67,10 @@ impl std::str::FromStr for PermissionMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "plan" | "planning" => Ok(PermissionMode::Plan),
-            "permission" | "ask" => Ok(PermissionMode::Permission),
-            "full-access" | "full" | "fullaccess" | "access" => Ok(PermissionMode::FullAccess),
+            "ask" | "permission" => Ok(PermissionMode::Permission),
+            "yolo" | "full-access" | "full" | "fullaccess" | "access" => Ok(PermissionMode::FullAccess),
             other => Err(format!(
-                "unknown permission mode `{other}` (use plan, permission, or full-access)"
+                "unknown permission mode `{other}` (use plan, ask, or yolo)"
             )),
         }
     }
@@ -118,14 +137,14 @@ pub fn prompt_section(mode: PermissionMode) -> String {
             "Permission mode is PLAN: do not modify files, run shell commands, or call MCP tools. Read/research only, then present a plan."
         }
         PermissionMode::Permission => {
-            "Permission mode is PERMISSION: every tool write or access requires explicit user approval. If a tool is denied, stop and ask the user."
+            "Permission mode is ASK: every tool write or access requires explicit user approval. If a tool is denied, stop and ask the user."
         }
         PermissionMode::FullAccess => {
-            "Permission mode is FULL-ACCESS: normal tool actions run without approval prompts."
+            "Permission mode is YOLO: normal tool actions run without approval prompts."
         }
     };
     format!(
-        "Guardrails (always enforced, even in full-access):\n\
+        "Guardrails (always enforced, even in yolo mode):\n\
          - Never read, print, or exfiltrate credentials/secrets (API keys, tokens, passwords, private keys, ~/.ssh, ~/.aws, .env, credential config files) unless the user explicitly asks for that credential.\n\
          - Never write, update, delete, truncate, or drop a database or database file. Refuse SQL writes/DDL/DML and migrations that modify data or schema.\n\
          - If a guardrail blocks an action, explain the block and ask the user how to proceed; do not try to bypass it with shell commands or alternate paths.\n\
@@ -157,7 +176,7 @@ pub fn check(
                 PermissionMode::Permission => ask(
                     tool,
                     format!("read_file: {}", display_path(raw, &path)),
-                    "every read requires approval in permission mode",
+                    "every read requires approval in ask mode",
                     false,
                 ),
                 _ => Decision::Allow,
@@ -184,7 +203,7 @@ pub fn check(
                     "plan mode is read-only: file writes/edits are disabled".into(),
                 ),
                 PermissionMode::Permission => {
-                    ask(tool, summary, "every write requires approval in permission mode", false)
+                    ask(tool, summary, "every write requires approval in ask mode", false)
                 }
                 PermissionMode::FullAccess => Decision::Allow,
             }
@@ -199,7 +218,7 @@ pub fn check(
             match mode {
                 PermissionMode::Plan | PermissionMode::FullAccess => Decision::Allow,
                 PermissionMode::Permission => {
-                    ask(tool, summary, "network access requires approval in permission mode", false)
+                    ask(tool, summary, "network access requires approval in ask mode", false)
                 }
             }
         }
@@ -222,7 +241,7 @@ pub fn check(
                     Decision::Deny("plan mode is read-only: MCP tools are disabled".into())
                 }
                 PermissionMode::Permission => {
-                    ask(name, summary, "MCP tool access requires approval in permission mode", false)
+                    ask(name, summary, "MCP tool access requires approval in ask mode", false)
                 }
                 PermissionMode::FullAccess => Decision::Allow,
             }
@@ -234,7 +253,7 @@ pub fn check(
             PermissionMode::Permission => ask(
                 other,
                 format!("tool: {other}"),
-                "tool access requires approval in permission mode",
+                "tool access requires approval in ask mode",
                 false,
             ),
             PermissionMode::FullAccess => Decision::Allow,
@@ -310,7 +329,7 @@ fn check_bash(
             Decision::Deny("plan mode is read-only: shell commands are disabled".into())
         }
         PermissionMode::Permission => {
-            ask("bash", summary, "shell access requires approval in permission mode", false)
+            ask("bash", summary, "shell access requires approval in ask mode", false)
         }
         PermissionMode::FullAccess => Decision::Allow,
     }
@@ -1224,12 +1243,35 @@ mod tests {
     fn mode_parsing_roundtrip() {
         for (s, m) in [
             ("plan", PermissionMode::Plan),
+            ("ask", PermissionMode::Permission),
+            ("yolo", PermissionMode::FullAccess),
             ("permission", PermissionMode::Permission),
             ("full-access", PermissionMode::FullAccess),
             ("full_access", PermissionMode::FullAccess),
+            ("ASK", PermissionMode::Permission),
+            ("  yolo  ", PermissionMode::FullAccess),
         ] {
             assert_eq!(s.parse::<PermissionMode>().unwrap(), m);
         }
+    }
+
+    #[test]
+    fn mode_labels_are_plan_ask_yolo() {
+        assert_eq!(PermissionMode::Plan.label(), "plan");
+        assert_eq!(PermissionMode::Permission.label(), "ask");
+        assert_eq!(PermissionMode::FullAccess.label(), "yolo");
+        assert_eq!(PermissionMode::ALL.len(), 3);
+        assert_eq!(PermissionMode::ALL[0], PermissionMode::Plan);
+        assert_eq!(PermissionMode::ALL[1], PermissionMode::Permission);
+        assert_eq!(PermissionMode::ALL[2], PermissionMode::FullAccess);
+    }
+
+    #[test]
+    fn unknown_mode_error_lists_new_names() {
+        let e = "bogus".parse::<PermissionMode>().unwrap_err();
+        assert!(e.contains("plan"), "{e}");
+        assert!(e.contains("ask"), "{e}");
+        assert!(e.contains("yolo"), "{e}");
     }
 
     #[test]

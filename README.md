@@ -72,7 +72,7 @@ hx update --check  # only report current vs latest
 | `[model]` | `provider` (`openai_compat` or `anthropic`), `model`, `base_url`, `api_key` / `api_key_env`, `stream_usage` |
 | `[limits]` | `context_budget` (default 80k tokens), `tool_output_limit` (chars), `max_steps`, `max_tokens`, `bash_timeout_secs`, `image_max_bytes` (default 5 MB), `image_history_keep` (default 2), `auto_compact` (default true), `compact_threshold` (0.8), `compact_keep_recent` (6) |
 | `[tools]` | `enabled` list (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`), `allow_shell`, `allow_shell_in_serve`, `workdir` |
-| `[guardrails]` | `mode`: `plan` \| `permission` (default) \| `full-access`; credential/database guardrails always enforced |
+| `[guardrails]` | `mode`: `plan` \| `ask` (default) \| `yolo` (legacy `permission` / `full-access` still accepted); credential/database guardrails always enforced |
 | `[telegram]` | `enabled`, `bot_token` / `bot_token_env`, `allow_users` (numeric ids, empty = anyone) |
 | `[slack]` | `enabled`, `bot_token` / `app_token` (+ `_env`), `allow_users`, `require_mention` |
 | `[skills]` | `enabled`, `extra_dirs`; scans `~/.hx/skills` and `<workdir>/.hx/skills` for `SKILL.md` |
@@ -85,25 +85,25 @@ Any OpenAI-compatible endpoint works: LiteLLM / aswap proxy (`http://127.0.0.1:8
 
 ## Guardrails & permission modes
 
-`hx` enforces a permission mode and hard guardrails on every tool call. Default is `permission`.
+`hx` enforces a permission mode and hard guardrails on every tool call. Default is `ask`. The older names `permission` (= `ask`) and `full-access` (= `yolo`) are still accepted in config and on the command line.
 
 | Mode | Behavior |
 |---|---|
 | `plan` | Planning only: `read_file` and `web_fetch` are allowed; writes, `edit_file`, `bash`, and MCP tools are denied. |
-| `permission` | Ask before every write or access (`read_file`, `write_file`, `edit_file`, `bash`, `web_fetch`, MCP tools). A denied call returns a guardrail error to the model. |
-| `full-access` | No approval prompts for normal tools. Credential and database guardrails still apply. |
+| `ask` | Ask before every write or access (`read_file`, `write_file`, `edit_file`, `bash`, `web_fetch`, MCP tools). A denied call returns a guardrail error to the model. |
+| `yolo` | No approval prompts for normal tools. Credential and database guardrails still apply. |
 
 ```toml
 [guardrails]
-mode = "permission"   # plan | permission | full-access
+mode = "ask"   # plan | ask | yolo
 ```
 
-- Override per command: `hx --mode plan run "..."` or `hx chat --mode full-access` (also works after the subcommand).
-- In chat: `/mode` shows the current mode and options; `/mode plan`, `/mode permission`, `/mode full-access` switches; `/menu` → `m` has the same picker.
-- Hard guardrails (all modes, including `full-access`):
-  - **Credentials:** never read, print, or exfiltrate credentials/secrets unless the user explicitly requested that credential. This covers `~/.ssh`, `~/.aws`, `.env*`, `~/.hx/config.toml`, `.netrc`, `.npmrc`, `.git-credentials`, cloud config paths, private-key files, secret env vars (`printenv`, `$..._TOKEN`, `$..._API_KEY`, etc.), and MCP inputs touching those paths. In `permission` mode you get an explicit warning prompt; in `full-access` the read is denied unless the user prompt names the credential (or asks with an explicit credential verb).
+- Override per command: `hx --mode plan run "..."` or `hx chat --mode yolo` (also works after the subcommand).
+- In chat: `/permission` (alias `/mode`) shows the current mode and options; `/mode plan`, `/mode ask`, `/mode yolo` switches; `/menu` → `m` has the same picker.
+- Hard guardrails (all modes, including `yolo`):
+  - **Credentials:** never read, print, or exfiltrate credentials/secrets unless the user explicitly requested that credential. This covers `~/.ssh`, `~/.aws`, `.env*`, `~/.hx/config.toml`, `.netrc`, `.npmrc`, `.git-credentials`, cloud config paths, private-key files, secret env vars (`printenv`, `$..._TOKEN`, `$..._API_KEY`, etc.), and MCP inputs touching those paths. In `ask` mode you get an explicit warning prompt; in `yolo` the read is denied unless the user prompt names the credential (or asks with an explicit credential verb).
   - **Databases:** never write, update, delete, truncate, drop, or migrate a database. Database files (`.db`, `.sqlite`, `.sqlite3`, `.duckdb`, `.mdb`, …) cannot be written/edited; SQL mutations (`DROP`, `DELETE FROM`, `UPDATE ... SET`, `INSERT INTO`, `CREATE/ALTER TABLE`, `TRUNCATE`, `GRANT`, etc.), DB CLI scripts/stdin, Redis/Mongo writes, ORM migrations, and MCP database mutation tools are blocked in every mode.
-- If no interactive approver is available (for example Telegram/Slack `hx serve`), `permission`-mode asks are denied. Set `[guardrails] mode = "full-access"` explicitly if a channel should run tools without approval; `tools.allow_shell_in_serve` still gates `bash`. `plan` mode stays read-only.
+- If no interactive approver is available (for example Telegram/Slack `hx serve`), `ask`-mode asks are denied. Set `[guardrails] mode = "yolo"` explicitly if a channel should run tools without approval; `tools.allow_shell_in_serve` still gates `bash`. `plan` mode stays read-only.
 
 ## Images
 
@@ -251,6 +251,20 @@ compact_threshold = 0.8
 compact_keep_recent = 6
 ```
 
+In chat you can also control it directly:
+
+- `/compact` — summarise the older messages **now**, regardless of the
+  threshold (or of `auto_compact = false`), and save the compacted history.
+  It reports `compacted · 42 → 7 messages · ~61,000 → ~4,800 tokens`, or
+  `nothing to compact` when the session is no longer than
+  `compact_keep_recent`.
+- `/autocompact` — show the current setting (on/off, threshold, budget,
+  kept messages). `/autocompact on` / `/autocompact off` toggles it for the
+  running chat and writes `auto_compact` back to `~/.hx/config.toml`.
+
+A compaction that happens mid-turn now rewrites the stored session instead of
+appending to it, so the next turn loads the compacted history.
+
 ### Command completion
 
 Typing `/` opens a completion popup above the input line listing every chat
@@ -342,9 +356,9 @@ hx init [--force]                      write default config
 hx connect [provider] [--force]        connect a provider: pick provider, API key, model
 hx setup [telegram|slack|channels] [--force]
                                        set up chat channels; no target = menu
-hx [--mode plan|permission|full-access] <command>
+hx [--mode plan|ask|yolo] <command>
 hx run [--session S] [--model M] [--image PATH]... TEXT
-                                       one-shot prompt (streams to stdout, tool log to stderr; asks in permission mode)
+                                       one-shot prompt (streams to stdout, tool log to stderr; asks in ask mode)
 hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /image /skills /mcp /models /connect /stats /new /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
@@ -366,7 +380,7 @@ Fastest path: run the interactive wizard, then start the gateway.
 ```sh
 hx setup telegram      # or: hx setup slack, hx setup channels (both)
 hx doctor
-hx --mode full-access serve --channel telegram   # or --mode plan for read-only
+hx --mode yolo serve --channel telegram   # or --mode plan for read-only
 ```
 
 The wizard prints the setup steps, asks for tokens with hidden input,
@@ -377,9 +391,9 @@ prompt to keep the current token (inline or from `bot_token_env` /
 `app_token_env`). A token that fails verification is only saved after you
 confirm.
 
-`hx serve` has no interactive approver, so the default `permission` mode
+`hx serve` has no interactive approver, so the default `ask` mode
 denies every tool ask. Run serve with `--mode plan` (read-only tools) or
-`--mode full-access` (tools without prompts; credential and database
+`--mode yolo` (tools without prompts; credential and database
 guardrails still apply), or set `[guardrails] mode` in the config.
 
 Manual setup:
@@ -440,7 +454,7 @@ launchctl load ~/Library/LaunchAgents/com.bill.hx.serve.plist
 ## How it saves tokens & time
 
 - **Stable prompt prefix** — system prompt is fixed per workdir; tools come after system, history after tools. Anthropic gets explicit `cache_control` breakpoints (system, last tool, last message); OpenAI-compatible providers cache automatically. `hx stats` shows the cache hit rate.
-- **Local pruning, no LLM compaction** — when a session exceeds `limits.context_budget`, the oldest tool results are collapsed to a one-line marker (last 4 kept). No summarization call is ever made.
+- **Local pruning first, LLM compaction when needed** — old tool results are collapsed to a one-line marker (last 4 kept) when a session exceeds `limits.context_budget`; past `compact_threshold` (or on `/compact`) the older chat is summarised by the model. Disable the summary call with `/autocompact off` or `auto_compact = false`.
 - **Truncation is surfaced, not hidden** — when a reply is cut off at `limits.max_tokens`, the provider's `finish_reason` is read: the agent warns, keeps the text, drops the half-formed tool call, and continues where it stopped (3 cuts in a row → error). Hitting `limits.max_steps` emits a warning and the turn reports `step_limit_hit`, so the CLI/chat says the job may be unfinished instead of passing off the summary as a finished answer.
 - **Tool output cap** — each tool result is clipped to `limits.tool_output_limit` chars (head + tail).
 - **Minimal core** — small system prompt, 5 small tools, no memory/title/telemetry LLM calls, no background agents.

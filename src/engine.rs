@@ -2,6 +2,7 @@ use crate::agent::{default_system, Agent, AgentEvent, TurnOutcome};
 use crate::config::{Config, ResolvedModel};
 use crate::guard::{self, Approver, PermissionMode};
 use crate::mcp::McpManager;
+use crate::model::estimate_tokens;
 use crate::provider::{anthropic::Anthropic, openai::OpenAiCompat, Provider};
 use crate::session::Store;
 use crate::skills::{self, Skill};
@@ -11,6 +12,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+
+/// Result of a manual `/compact`.
+#[derive(Clone, Debug)]
+pub struct CompactReport {
+    pub before: usize,
+    pub after: usize,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    /// False when there was nothing to compact (too short a history).
+    pub compacted: bool,
+}
 
 pub struct Engine {
     pub cfg: Config,
@@ -55,6 +67,62 @@ impl Engine {
 
     pub fn set_mode(&mut self, mode: PermissionMode) {
         self.mode = mode;
+    }
+
+    /// Toggle automatic context compaction. When the config came from disk it
+    /// is written back; the path is returned so the caller can confirm.
+    pub fn set_auto_compact(&mut self, enabled: bool) -> Result<Option<PathBuf>> {
+        self.cfg.limits.auto_compact = enabled;
+        if let Some(path) = &self.cfg_path {
+            Config::set_bool(path, "limits", "auto_compact", enabled)?;
+            return Ok(Some(path.clone()));
+        }
+        Ok(None)
+    }
+
+    /// Manual context compaction (`/compact`): summarise the session's stored
+    /// history now and persist the compacted result.
+    pub async fn compact_session_resolved(&self, session_key: &str, resolved: &ResolvedModel) -> Result<CompactReport> {
+        let sid = {
+            let mut store = self.store.lock().await;
+            store.session_id(session_key, &resolved.name)?
+        };
+        let mut history = {
+            let store = self.store.lock().await;
+            store.load(&sid)?
+        };
+        let tokens_before = estimate_tokens(&history);
+        let before = history.len();
+        let agent = self.compactor(resolved)?;
+        let compacted = agent.compact_now(&mut history, &mut |_| {}).await?;
+        if compacted {
+            let mut store = self.store.lock().await;
+            store.replace_messages(&sid, &history)?;
+        }
+        Ok(CompactReport {
+            before,
+            after: history.len(),
+            tokens_before,
+            tokens_after: estimate_tokens(&history),
+            compacted,
+        })
+    }
+
+    /// A summariser-only agent for compaction: no tools, no system prompt.
+    fn compactor(&self, resolved: &ResolvedModel) -> Result<Agent> {
+        let tools = ToolRegistry::new(Vec::new(), self.workdir.clone(), self.cfg.limits.clone());
+        Ok(Agent::new(
+            self.provider(resolved)?,
+            resolved.model.clone(),
+            String::new(),
+            tools,
+            false,
+            self.cfg.limits.max_steps,
+            self.cfg.limits.max_tokens,
+            self.cfg.limits.context_budget,
+        )
+        .with_mode(self.mode())
+        .with_auto_compact(false, self.cfg.limits.compact_threshold, self.cfg.limits.compact_keep_recent))
     }
 
     /// Connect configured MCP servers once (lazy), sharing handles across turns.
@@ -226,7 +294,7 @@ impl Engine {
         );
 
         let mut history;
-        let mut saved_len;
+        let saved_len;
         {
             let store = self.store.lock().await;
             history = store.load(&sid)?;
@@ -240,10 +308,13 @@ impl Engine {
         {
             let mut store = self.store.lock().await;
             if saved_len > history.len() {
-                saved_len = 0;
-            }
-            for msg in history.iter().skip(saved_len) {
-                store.append(&sid, msg)?;
+                // The history got shorter, so a compaction rewrote it mid-turn:
+                // replace the stored messages instead of appending duplicates.
+                store.replace_messages(&sid, &history)?;
+            } else {
+                for msg in history.iter().skip(saved_len) {
+                    store.append(&sid, msg)?;
+                }
             }
             if let Ok(o) = &outcome {
                 store.add_usage(&sid, &o.usage)?;

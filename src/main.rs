@@ -35,10 +35,9 @@ struct Cli {
     /// Path to config.toml (default: ~/.hx/config.toml or $HX_CONFIG)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
-    /// Guardrail permission mode: plan | permission | full-access
+    /// Guardrail permission mode: plan | ask | yolo
     #[arg(long, global = true, value_enum)]
-    mode: Option<PermissionMode>,
-    #[command(subcommand)]
+    mode: Option<PermissionMode>,    #[command(subcommand)]
     cmd: Cmd,
 }
 
@@ -120,6 +119,7 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    exit_quietly_on_closed_stdout();
     let cli = Cli::parse();
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".into());
     tracing_subscriber::fmt()
@@ -129,6 +129,30 @@ fn main() -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async_main(cli))
+}
+
+/// `hx doctor | head` closes stdout early. Rust ignores SIGPIPE, so the next
+/// `println!` panics with "failed printing to stdout: Broken pipe". Exit
+/// quietly with 141 (128 + SIGPIPE), as other Unix tools do. SIGPIPE itself
+/// stays ignored: with the default action, writing to a dead MCP server's
+/// stdin pipe would kill hx instead of returning an error.
+fn exit_quietly_on_closed_stdout() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if is_closed_stdout_panic(info.payload()) {
+            std::process::exit(141);
+        }
+        default(info);
+    }));
+}
+
+fn is_closed_stdout_panic(payload: &(dyn std::any::Any + Send)) -> bool {
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    msg.starts_with("failed printing to stdout") && msg.contains("Broken pipe")
 }
 
 async fn async_main(cli: Cli) -> Result<()> {
@@ -267,7 +291,7 @@ fn cmd_sessions() -> Result<()> {
 fn cmd_stats(session: Option<&str>) -> Result<()> {
     let store = Store::open(&state_db_path())?;
     let rows: Vec<session::SessionRow> = match session {
-        Some(key) => store.find(key)?.into_iter().collect(),
+        Some(s) => store.find(&store.resolve_key(s)?)?.into_iter().collect(),
         None => store.list()?,
     };
     if rows.is_empty() {
@@ -290,8 +314,12 @@ fn cmd_stats(session: Option<&str>) -> Result<()> {
 
 fn cmd_reset(session: &str) -> Result<()> {
     let mut store = Store::open(&state_db_path())?;
-    let n = store.reset(session)?;
-    println!("cleared {} messages for session `{}`", n, session);
+    let key = store.resolve_key(session)?;
+    if store.find(&key)?.is_none() {
+        bail!("no session `{session}` (see `hx sessions`)");
+    }
+    let n = store.reset(&key)?;
+    println!("cleared {} messages for session `{}`", n, key);
     Ok(())
 }
 
@@ -496,4 +524,21 @@ fn trunc(s: &str, n: usize) -> String {
 #[allow(dead_code)]
 fn _hx_dir() -> PathBuf {
     hx_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_closed_stdout_panic;
+
+    #[test]
+    fn only_a_closed_stdout_panic_exits_quietly() {
+        let closed: Box<dyn std::any::Any + Send> =
+            Box::new("failed printing to stdout: Broken pipe (os error 32)".to_string());
+        assert!(is_closed_stdout_panic(closed.as_ref()));
+        let other: Box<dyn std::any::Any + Send> = Box::new("index out of bounds");
+        assert!(!is_closed_stdout_panic(other.as_ref()));
+        let stderr: Box<dyn std::any::Any + Send> =
+            Box::new("failed printing to stderr: Broken pipe (os error 32)".to_string());
+        assert!(!is_closed_stdout_panic(stderr.as_ref()));
+    }
 }

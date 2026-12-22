@@ -125,6 +125,27 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically replace the whole stored history of a session.
+    /// Used after a context compaction rewrote the messages.
+    pub fn replace_messages(&mut self, session_id: &str, messages: &[Message]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM messages WHERE session_id = ?1", params![session_id])?;
+        for msg in messages {
+            let parts = serde_json::to_string(msg)?;
+            let role = match msg.role {
+                crate::model::Role::User => "user",
+                crate::model::Role::Assistant => "assistant",
+            };
+            tx.execute(
+                "INSERT INTO messages (session_id, role, parts, ts) VALUES (?1, ?2, ?3, ?4)",
+                params![session_id, role, parts, now_ts()],
+            )?;
+        }
+        tx.execute("UPDATE sessions SET updated = ?1 WHERE id = ?2", params![now_ts(), session_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn add_usage(&mut self, session_id: &str, u: &Usage) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions SET turns = turns + 1, input_tokens = input_tokens + ?1, output_tokens = output_tokens + ?2,
@@ -167,6 +188,21 @@ impl Store {
         Ok(self.list()?.into_iter().find(|s| s.key == key))
     }
 
+    /// Map a user-typed session name to its stored key. `hx run/chat
+    /// --session S` store under `cli:S`, while `hx sessions` prints full keys
+    /// (`cli:S`, `tg:123`, ...): an exact key wins, a bare name falls back to
+    /// `cli:`, and an unknown name is returned unchanged.
+    pub fn resolve_key(&self, name: &str) -> Result<String> {
+        if self.find(name)?.is_some() {
+            return Ok(name.to_string());
+        }
+        let cli = format!("cli:{name}");
+        if self.find(&cli)?.is_some() {
+            return Ok(cli);
+        }
+        Ok(name.to_string())
+    }
+
     pub fn reset(&mut self, key: &str) -> Result<usize> {
         let Some(id) = self
             .conn
@@ -186,4 +222,40 @@ impl Store {
 
 pub fn now_ts() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_messages_rewrites_history() {
+        let db = std::env::temp_dir().join(format!("hx-session-{}.db", uuid::Uuid::new_v4()));
+        let mut store = Store::open(&db).unwrap();
+        let sid = store.session_id("cli:t", "m").unwrap();
+        for i in 0..5 {
+            store.append(&sid, &Message::user_text(format!("m{i}"))).unwrap();
+        }
+        let compacted = vec![Message::user_text("[conversation summary]\nx"), Message::user_text("m4")];
+        store.replace_messages(&sid, &compacted).unwrap();
+        let loaded = store.load(&sid).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), serde_json::to_string(&compacted).unwrap());
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn resolve_key_prefers_exact_then_cli_prefix() {
+        let db = std::env::temp_dir().join(format!("hx-session-{}.db", uuid::Uuid::new_v4()));
+        let mut store = Store::open(&db).unwrap();
+        store.session_id("cli:s1", "m").unwrap();
+        store.session_id("tg:42", "m").unwrap();
+        assert_eq!(store.resolve_key("s1").unwrap(), "cli:s1");
+        assert_eq!(store.resolve_key("cli:s1").unwrap(), "cli:s1");
+        assert_eq!(store.resolve_key("tg:42").unwrap(), "tg:42");
+        assert_eq!(store.resolve_key("nope").unwrap(), "nope");
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
 }

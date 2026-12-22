@@ -150,31 +150,57 @@ impl Agent {
         history: &mut Vec<Message>,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<bool> {
-        if !self.auto_compact {
-            return Ok(false);
-        }
-        let budget = self.context_budget;
-        if budget == 0 {
-            return Ok(false);
-        }
-        let trigger = (budget as f64 * self.compact_threshold) as usize;
-        if estimate_tokens(history) <= trigger {
-            return Ok(false);
+        self.compact_history(history, emit, false).await
+    }
+
+    /// Compact the history now, ignoring the auto-compact flag and the
+    /// threshold (used by the `/compact` command).
+    pub async fn compact_now(
+        &self,
+        history: &mut Vec<Message>,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<bool> {
+        self.compact_history(history, emit, true).await
+    }
+
+    async fn compact_history(
+        &self,
+        history: &mut Vec<Message>,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+        force: bool,
+    ) -> Result<bool> {
+        if !force {
+            if !self.auto_compact {
+                return Ok(false);
+            }
+            let budget = self.context_budget;
+            if budget == 0 {
+                return Ok(false);
+            }
+            let trigger = (budget as f64 * self.compact_threshold) as usize;
+            if estimate_tokens(history) <= trigger {
+                return Ok(false);
+            }
         }
         // Nothing to compact: the tail alone already fills the budget.
         let keep = self.compact_keep_recent;
         if history.len() <= keep {
             return Ok(false);
         }
+        // Measured on the whole history, as the trigger above is.
+        let pct = if self.context_budget > 0 {
+            (estimate_tokens(history) * 100 / self.context_budget).min(999)
+        } else {
+            0
+        };
         let split = history.len() - keep;
         let older: Vec<Message> = history[..split].to_vec();
         let recent = history.split_off(split);
-
-        emit(AgentEvent::Warning(format!(
-            "context at {}% of the budget — compacting {} older messages",
-            (estimate_tokens(history) * 100 / budget.max(1)).min(999),
-            split
-        )));
+        emit(AgentEvent::Warning(if force {
+            format!("compacting {split} older messages into a summary")
+        } else {
+            format!("context at {pct}% of the budget — compacting {split} older messages")
+        }));
 
         match self.summarize(&older).await {
             Some(summary) if !summary.trim().is_empty() => {
@@ -328,7 +354,7 @@ impl Agent {
                             let what = if req.credential { "credential access" } else { "tool access" };
                             ToolResult {
                                 content: format!(
-                                    "guardrail: {what} for `{name}` was not approved (permission mode). Ask the user to approve interactively or use `--mode full-access`."
+                                    "guardrail: {what} for `{name}` was not approved (ask mode). Ask the user to approve it, or to switch to yolo mode (`/mode yolo` in chat, `--mode yolo` on the command line)."
                                 ),
                                 is_error: true,
                             }
@@ -827,7 +853,7 @@ mod tests {
             .with_mode(PermissionMode::Permission);
         let approver: Approver = Arc::new(|req| {
             Box::pin(async move {
-                assert!(req.reason.contains("permission mode"));
+                assert!(req.reason.contains("ask mode"));
                 true
             })
         });
@@ -838,5 +864,64 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("out.txt")).unwrap(), "hello");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compact_now_ignores_threshold_and_auto_flag() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::new(vec![vec![
+            StreamEvent::Text("we fixed the parser".into()),
+            StreamEvent::Done(Usage::default()),
+        ]]));
+        // auto-compact off and a huge budget: only a forced compaction may run.
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 1, 100, 1_000_000)
+            .with_auto_compact(false, 0.8, 2);
+        let mut history: Vec<Message> = (0..6).map(|i| Message::user_text(format!("msg {i}"))).collect();
+        assert!(!agent.compact_if_needed(&mut history, &mut |_| {}).await.unwrap());
+        assert_eq!(history.len(), 6, "auto path stays off");
+
+        assert!(agent.compact_now(&mut history, &mut |_| {}).await.unwrap());
+        assert_eq!(history.len(), 3, "summary + the 2 kept messages");
+        let Part::Text { text } = &history[0].parts[0] else { panic!("summary is text") };
+        assert!(text.contains("[conversation summary]") && text.contains("parser"));
+        let Part::Text { text } = &history[2].parts[0] else { panic!() };
+        assert_eq!(text, "msg 5", "newest message kept verbatim");
+    }
+
+    #[tokio::test]
+    async fn auto_compact_warning_reports_whole_history_share() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::new(vec![vec![
+            StreamEvent::Text("summary".into()),
+            StreamEvent::Done(Usage::default()),
+        ]]));
+        let mut history: Vec<Message> = (0..6).map(|i| Message::user_text(format!("message {i} {}", "word ".repeat(40)))).collect();
+        let total = estimate_tokens(&history);
+        // Budget sized so the whole history is ~90% of it: above the 80% trigger.
+        let budget = total * 10 / 9;
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 1, 100, budget)
+            .with_auto_compact(true, 0.8, 2);
+        let mut warnings = Vec::new();
+        assert!(agent
+            .compact_if_needed(&mut history, &mut |ev| {
+                if let AgentEvent::Warning(w) = ev {
+                    warnings.push(w);
+                }
+            })
+            .await
+            .unwrap());
+        let want = format!("context at {}% of the budget", total * 100 / budget);
+        assert!(warnings.iter().any(|w| w.contains(&want)), "{warnings:?} should contain {want:?}");
+    }
+
+    #[tokio::test]
+    async fn compact_now_noop_on_short_history() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::new(Vec::new()));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 1, 100, 80_000)
+            .with_auto_compact(true, 0.8, 6);
+        let mut history = vec![Message::user_text("hi")];
+        assert!(!agent.compact_now(&mut history, &mut |_| {}).await.unwrap());
+        assert_eq!(history.len(), 1);
     }
 }

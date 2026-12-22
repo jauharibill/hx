@@ -70,11 +70,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "model", args: "[name]", desc: "pick a model interactively, or switch by preset/model id" },
     SlashCommand { name: "models", args: "", desc: "pick a model interactively (presets + provider models)" },
     SlashCommand { name: "connect", args: "", desc: "connect a provider interactively (api key, base url, model)" },
-    SlashCommand { name: "mode", args: "[name]", desc: "show or switch guardrail mode (plan | permission | full-access)" },
+    SlashCommand { name: "permission", args: "[plan|ask|yolo]", desc: "show or switch the permission mode (plan | ask | yolo)" },
+    SlashCommand { name: "mode", args: "[plan|ask|yolo]", desc: "alias for /permission" },
     SlashCommand { name: "image", args: "<path>", desc: "attach an image (png/jpeg/gif/webp) to the next message" },
     SlashCommand { name: "skills", args: "", desc: "list discovered skills" },
     SlashCommand { name: "mcp", args: "", desc: "list connected MCP servers and tools" },
     SlashCommand { name: "stats", args: "", desc: "session token usage" },
+    SlashCommand { name: "compact", args: "", desc: "summarise older messages now to free up context" },
+    SlashCommand { name: "autocompact", args: "[on|off]", desc: "show or toggle automatic context compaction" },
     SlashCommand { name: "new", args: "", desc: "clear session history" },
     SlashCommand { name: "update", args: "[check]", desc: "check and install the latest hx release" },
     SlashCommand { name: "status", args: "", desc: "show session, provider, base URL, and model" },
@@ -489,7 +492,7 @@ pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String
     rows.push(format!(" {}", status.mode));
     rows.push(String::new());
     rows.push("commands".to_string());
-    for line in [" /help /model /mode", " /menu /image /update", " /connect /new /quit"] {
+    for line in [" /help /model /mode", " /menu /image /update", " /compact /autocompact", " /connect /new /quit"] {
         rows.push(line.to_string());
     }
     rows.iter()
@@ -1927,6 +1930,17 @@ mod tests {
     }
 
     #[test]
+    fn permission_command_is_offered_and_mode_is_an_alias() {
+        let p = matching_commands("/permission");
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].name, "permission");
+        assert_eq!(p[0].args, "[plan|ask|yolo]");
+        let m = matching_commands("/mode");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].name, "mode");
+    }
+
+    #[test]
     fn completion_moves_and_wraps() {
         let mut c = Completion::default();
         c.refresh("/m");
@@ -2062,14 +2076,14 @@ mod tests {
         let status = Status {
             model: "gpt-4o".into(),
             provider: "openai_compat".into(),
-            mode: "full-access".into(),
+            mode: "yolo".into(),
         };
         let lines = sidebar_lines(&status, 24, 30);
         assert!(lines.iter().any(|l| l == "model"));
         assert!(lines.iter().any(|l| l.contains("gpt-4o")));
         assert!(lines.iter().any(|l| l.contains("openai_compat")));
         assert!(lines.iter().any(|l| l == "permission"));
-        assert!(lines.iter().any(|l| l.contains("full-access")));
+        assert!(lines.iter().any(|l| l.contains("yolo")));
         assert!(lines.iter().any(|l| l == "commands"));
         assert!(lines.iter().any(|l| l.contains("/help /model /mode")));
     }
@@ -2079,7 +2093,7 @@ mod tests {
         let status = Status {
             model: "some-very-long-model-id-that-wraps".into(),
             provider: "openai_compat".into(),
-            mode: "permission".into(),
+            mode: "ask".into(),
         };
         let lines = sidebar_lines(&status, 10, 5);
         assert!(lines.len() <= 5, "panel clipped to the requested height");

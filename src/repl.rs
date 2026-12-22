@@ -86,7 +86,7 @@ impl Repl {
             self.say_scoped(format!("model    {}", self.current.describe()), Scope::System);
             self.say_scoped(format!("mode     {}", self.engine.mode()), Scope::System);
             self.say_scoped(
-                "commands /help · /menu · /model · /mode · /image — or just type a task",
+                "commands /help · /menu · /model · /permission · /image — or just type a task",
                 Scope::System,
             );
         }
@@ -194,12 +194,14 @@ impl Repl {
             }
             "models" | "model-list" => self.pick_model().await?,
             "connect" | "provider" => self.connect_provider().await?,
-            "mode" => self.handle_mode(arg),
+            "permission" | "mode" => self.handle_permission(arg).await?,
             "skills" => self.print_skills(),
             "image" | "images" | "img" => self.attach_image(arg),
             "mcp" => self.print_mcp().await?,
             "new" | "clear" | "reset" => self.reset_session().await?,
             "stats" => self.show_stats().await?,
+            "compact" => self.compact().await,
+            "autocompact" | "auto-compact" => self.autocompact(arg),
             "status" | "doctor" => self.print_status(),
             "update" => {
                 let check_only = arg.trim() == "check";
@@ -278,31 +280,94 @@ impl Repl {
         }
     }
 
-    fn print_mode(&self) {
-        let current = self.engine.mode();
-        self.say("");
-        self.say(format!("mode    : {current} ({})", current.describe()));
-        for m in [PermissionMode::Plan, PermissionMode::Permission, PermissionMode::FullAccess] {
-            let mark = if m == current { "*" } else { " " };
-            self.say(format!("  {mark} {:<11} {}", m.label(), m.describe()));
-        }
-        self.say("guardrails: credential reads and database writes/drops are blocked");
-        self.say("switch: /mode plan | /mode permission | /mode full-access");
-    }
-
-    fn handle_mode(&mut self, arg: &str) {
+    /// `/permission` — with no argument, offer the modes in a picker.
+    async fn handle_permission(&mut self, arg: &str) -> Result<()> {
         let arg = arg.trim();
         if arg.is_empty() {
-            self.print_mode();
-            return;
+            self.pick_permission().await?;
+            return Ok(());
         }
         match arg.parse::<PermissionMode>() {
             Ok(mode) => {
-                self.engine.set_mode(mode);
-                self.say(format!("mode → {} ({})", mode, mode.describe()));
+                self.set_permission(mode);
             }
             Err(e) => self.say(format!("{e}")),
         }
+        Ok(())
+    }
+
+    /// Apply a permission mode and report it.
+    fn set_permission(&mut self, mode: PermissionMode) {
+        self.engine.set_mode(mode);
+        self.say(format!("mode → {} ({})", mode.label(), mode.describe()));
+    }
+
+    /// Interactive picker over the three permission modes.
+    async fn pick_permission(&mut self) -> Result<()> {
+        let current = self.engine.mode();
+        self.say("");
+        self.say_scoped(format!("current · {}", current.describe()), Scope::System);
+
+        let items: Vec<String> = PermissionMode::ALL
+            .iter()
+            .map(|m| {
+                let mark = if *m == current { "*" } else { " " };
+                format!("{mark} {:<6} {}", m.label(), m.describe())
+            })
+            .collect();
+
+        let picked = if let Some(live) = self.live.as_mut() {
+            live.choose("Permission", &items).await?
+        } else {
+            for (i, it) in items.iter().enumerate() {
+                self.say(format!("  {:>3}) {}", i + 1, it));
+            }
+            let Some(input) = self.prompt("permission (plan|ask|yolo) › ").await? else {
+                return Ok(());
+            };
+            let trimmed = input.trim();
+            // Accept a number, a mode name, or a filter.
+            if let Ok(n) = trimmed.parse::<usize>() {
+                if n >= 1 && n <= PermissionMode::ALL.len() {
+                    Some(n - 1)
+                } else {
+                    self.say_scoped(
+                        format!("number out of range (1..{})", PermissionMode::ALL.len()),
+                        Scope::Error,
+                    );
+                    None
+                }
+            } else {
+                match trimmed.parse::<PermissionMode>() {
+                    Ok(mode) => PermissionMode::ALL.iter().position(|m| *m == mode),
+                    Err(_) => {
+                        let q = trimmed.to_ascii_lowercase();
+                        let matches: Vec<&str> = PermissionMode::ALL
+                            .iter()
+                            .filter(|m| m.label().contains(&q))
+                            .map(|m| m.label())
+                            .collect();
+                        if matches.is_empty() {
+                            self.say_scoped("no such permission mode", Scope::Error);
+                            None
+                        } else if matches.len() == 1 {
+                            PermissionMode::ALL.iter().position(|m| m.label() == matches[0])
+                        } else {
+                            self.say(format!("matches: {}", matches.join(" · ")));
+                            None
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some(idx) = picked {
+            let mode = PermissionMode::ALL[idx];
+            self.set_permission(mode);
+        } else {
+            self.say_scoped("cancelled", Scope::System);
+        }
+        Ok(())
     }
 
     fn print_skills(&self) {
@@ -490,7 +555,7 @@ impl Repl {
             self.say("  7) Check & install update");
             self.say("  8) Help");
             self.say("  9) Quit");
-            self.say(format!("  m) Permission mode (current: {})", self.engine.mode()));
+            self.say(format!("  m) Permission mode (current: {})", self.engine.mode().label()));
             self.say("  0) Back to chat");
             let Some(choice) = self.prompt("menu › ").await? else { return Ok(false) };
             match choice.trim() {
@@ -506,12 +571,8 @@ impl Repl {
                     }
                 }
                 "8" => self.print_help(),
-                "m" | "mode" => {
-                    self.handle_mode("");
-                    let Some(choice) = self.prompt("mode (plan|permission|full-access) › ").await? else {
-                        return Ok(false);
-                    };
-                    self.handle_mode(&choice);
+                "m" | "mode" | "p" | "permission" => {
+                    self.pick_permission().await?;
                 }
                 "9" => {
                     self.say("bye");
@@ -520,6 +581,76 @@ impl Repl {
                 "0" | "" | "b" | "back" => return Ok(false),
                 other => self.say(format!("unknown choice {other}")),
             }
+        }
+    }
+
+    /// `/compact` — summarise the older part of the session right now.
+    async fn compact(&mut self) {
+        self.say_scoped("compacting context…", Scope::System);
+        let current = self.current.clone();
+        let key = self.key.clone();
+        let result = if let Some(live) = self.live.as_mut() {
+            // Keep the spinner running while the model writes the summary.
+            live.run_turn(|_approver| async { self.engine.compact_session_resolved(&key, &current).await })
+                .await
+                .unwrap_or_else(|e| Err(e))
+        } else {
+            self.engine.compact_session_resolved(&key, &current).await
+        };
+        match result {
+            Ok(r) if r.compacted => self.say_scoped(
+                format!(
+                    "compacted · {} → {} messages · ~{} → ~{} tokens",
+                    r.before,
+                    r.after,
+                    fmt_count(r.tokens_before as i64),
+                    fmt_count(r.tokens_after as i64)
+                ),
+                Scope::System,
+            ),
+            Ok(r) => self.say_scoped(
+                format!(
+                    "nothing to compact ({} messages; the last {} are always kept)",
+                    r.before, self.engine.cfg.limits.compact_keep_recent
+                ),
+                Scope::System,
+            ),
+            Err(e) => self.say_scoped(format!("compact failed: {e:#}"), Scope::Error),
+        }
+    }
+
+    /// `/autocompact [on|off]` — show or toggle automatic compaction.
+    fn autocompact(&mut self, arg: &str) {
+        let limits = &self.engine.cfg.limits;
+        let want = match arg.trim().to_ascii_lowercase().as_str() {
+            "" | "status" => {
+                self.say(format!(
+                    "autocompact {} · at {:.0}% of {} tokens · keeps last {} messages",
+                    if limits.auto_compact { "on" } else { "off" },
+                    limits.compact_threshold * 100.0,
+                    fmt_count(limits.context_budget as i64),
+                    limits.compact_keep_recent
+                ));
+                self.say("switch: /autocompact on | /autocompact off");
+                return;
+            }
+            "on" | "true" | "yes" | "1" | "enable" => true,
+            "off" | "false" | "no" | "0" | "disable" => false,
+            "toggle" => !limits.auto_compact,
+            other => {
+                self.say_scoped(format!("unknown value `{other}` (use on or off)"), Scope::Error);
+                return;
+            }
+        };
+        match self.engine.set_auto_compact(want) {
+            Ok(saved) => {
+                let state = if want { "on" } else { "off" };
+                match saved {
+                    Some(p) => self.say(format!("autocompact → {state} (saved to {})", p.display())),
+                    None => self.say(format!("autocompact → {state}")),
+                }
+            }
+            Err(e) => self.say_scoped(format!("autocompact → applied, but saving failed: {e:#}"), Scope::Error),
         }
     }
 

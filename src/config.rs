@@ -34,10 +34,10 @@ allow_shell_in_serve = false        # shell when driven from Telegram/Slack
 workdir = ""                        # empty = current dir at start
 
 [guardrails]
-# plan        = planning only (read/research; no writes, shell, or MCP)
-# permission  = ask before every write/access (default, safest)
-# full-access = no approval prompts; credential + database guardrails still enforced
-mode = "permission"
+# plan = planning only (read/research; no writes, shell, or MCP)
+# ask  = ask before every write/access (default, safest)
+# yolo = no approval prompts; credential + database guardrails still enforced
+mode = "ask"
 
 [telegram]
 enabled = false
@@ -174,6 +174,7 @@ pub struct ToolsSection {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuardrailsSection {
+    #[serde(deserialize_with = "crate::guard::deserialize_permission_mode")]
     pub mode: PermissionMode,
 }
 
@@ -360,6 +361,33 @@ impl Config {
         write_private(path, &out)
     }
 
+    /// Set one boolean `key` in `[section]` of the config file in place,
+    /// keeping every other line, comment and the key's own trailing comment.
+    /// Used by in-chat toggles, which must not reformat a hand-edited file.
+    pub fn set_bool(path: &Path, section: &str, key: &str, value: bool) -> Result<()> {
+        let raw = std::fs::read_to_string(path)?;
+        let mut doc: toml_edit::DocumentMut =
+            raw.parse().map_err(|e| anyhow!("invalid config {}: {e}", path.display()))?;
+        let table = doc
+            .entry(section)
+            .or_insert_with(toml_edit::table)
+            .as_table_like_mut()
+            .ok_or_else(|| anyhow!("`{section}` in {} is not a table", path.display()))?;
+        match table.get_mut(key).and_then(|i| i.as_value_mut()) {
+            // Replace the value only: the key keeps its leading comment, the
+            // value keeps its spacing and trailing comment.
+            Some(old) => {
+                let decor = old.decor().clone();
+                *old = toml_edit::Value::from(value);
+                *old.decor_mut() = decor;
+            }
+            None => {
+                table.insert(key, toml_edit::value(value));
+            }
+        }
+        write_private(path, &doc.to_string())
+    }
+
     /// Resolve the effective model: `name` may be a preset name or a raw model id.
     pub fn resolve(&self, name: Option<&str>) -> Result<ResolvedModel> {
         let mut base = ResolvedModel {
@@ -527,6 +555,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_new_guardrails_mode_names() {
+        let c: Config = toml::from_str("[guardrails]\nmode = \"ask\"\n").unwrap();
+        assert_eq!(c.guardrails.mode, PermissionMode::Permission);
+        let c: Config = toml::from_str("[guardrails]\nmode = \"yolo\"\n").unwrap();
+        assert_eq!(c.guardrails.mode, PermissionMode::FullAccess);
+        // legacy names still parse
+        let c: Config = toml::from_str("[guardrails]\nmode = \"permission\"\n").unwrap();
+        assert_eq!(c.guardrails.mode, PermissionMode::Permission);
+    }
+
+    #[test]
     fn parses_skills_and_mcp_config() {
         let raw = r#"
 [skills]
@@ -604,6 +643,35 @@ enabled = false
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_bool_keeps_comments_and_other_values() {
+        let dir = std::env::temp_dir().join(format!("hx-setbool-{}", uuid::Uuid::new_v4().simple()));
+        let path = dir.join("config.toml");
+        let raw = "# top comment\n[model]\napi_key = \"sk-x\"\n\n[limits]\n# about compaction\nauto_compact = true                  # summarise\nmax_steps = 12\n";
+        write_private(&path, raw).unwrap();
+        Config::set_bool(&path, "limits", "auto_compact", false).unwrap();
+        let out = std::fs::read_to_string(&path).unwrap();
+        for kept in ["# top comment\n", "api_key = \"sk-x\"", "# about compaction\n", "# summarise\n", "max_steps = 12\n"] {
+            assert!(out.contains(kept), "lost {kept:?} in:\n{out}");
+        }
+        assert!(out.contains("auto_compact = false "), "{out}");
+        let c: Config = toml::from_str(&out).unwrap();
+        assert!(!c.limits.auto_compact);
+        assert_eq!(c.limits.max_steps, 12);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // A missing key or section is added.
+        write_private(&path, "# only a comment\n").unwrap();
+        Config::set_bool(&path, "limits", "auto_compact", true).unwrap();
+        let out = std::fs::read_to_string(&path).unwrap();
+        assert!(out.contains("# only a comment\n"), "{out}");
+        assert!(toml::from_str::<Config>(&out).unwrap().limits.auto_compact);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
