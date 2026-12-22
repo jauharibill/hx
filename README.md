@@ -33,7 +33,9 @@ point `apt` at the release download instead of the hosted repo. Linux assets
 (`hx-linux-x86_64`, tarball, `.deb`) come from `scripts/release.sh` on the
 homeserver; macOS assets (`hx-macos-aarch64`, `hx-macos-x86_64`) are built on a
 Mac with `scripts/release-macos.sh` and uploaded to the same release, which is
-what makes `hx update` work on macOS.
+what makes `hx update` work on macOS. A GitHub Actions workflow
+(`.github/workflows/release-macos.yml`) runs that step automatically whenever a
+release is published.
 
 Build from source:
 

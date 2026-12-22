@@ -1,0 +1,28 @@
+name: macOS release assets
+
+# Linux assets are built on the homeserver by scripts/release.sh and uploaded
+# before the release is published. This job adds the macOS binaries to the
+# same release so `hx update` works on macOS without a manual Mac step.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - name: Build macOS binaries
+        run: sh scripts/release-macos.sh "${{ github.event.release.tag_name }}"
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist-macos/* --clobber
