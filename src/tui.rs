@@ -816,19 +816,44 @@ impl InputState {
 /// cancel, and typing filters the entries.
 #[derive(Debug, Default, Clone)]
 pub struct Picker {
-    /// Rows currently shown.
+    /// Rows currently shown (the entries matching `query`).
     pub items: Vec<String>,
-    /// Index of the highlighted row.
+    /// Index of the highlighted row in `items`.
     pub selected: usize,
     /// Scroll offset of the visible window.
     pub offset: usize,
     /// Filter text typed by the user.
     pub query: String,
+    /// Every entry, in the caller's order.
+    all: Vec<String>,
+    /// For each row in `items`, its index in `all`.
+    shown: Vec<usize>,
 }
 
 impl Picker {
     pub fn new(items: Vec<String>) -> Self {
-        Picker { items, selected: 0, offset: 0, query: String::new() }
+        let shown = (0..items.len()).collect();
+        Picker { items: items.clone(), selected: 0, offset: 0, query: String::new(), all: items, shown }
+    }
+
+    /// Show only the entries containing `query` (case-insensitive) and
+    /// highlight the first of them.
+    pub fn set_query(&mut self, query: String) {
+        let q = query.to_lowercase();
+        self.shown = (0..self.all.len())
+            .filter(|&i| q.is_empty() || self.all[i].to_lowercase().contains(&q))
+            .collect();
+        self.items = self.shown.iter().map(|&i| self.all[i].clone()).collect();
+        self.query = query;
+        self.selected = 0;
+        self.offset = 0;
+        self.ensure_visible();
+    }
+
+    /// The highlighted entry as an index into the caller's list, or `None`
+    /// when the filter matches nothing.
+    pub fn chosen(&self) -> Option<usize> {
+        self.shown.get(self.selected).copied()
     }
 
 
@@ -1493,7 +1518,6 @@ impl Live {
             return Ok(None);
         }
         let mut picker = Picker::new(items.to_vec());
-        let filter_all = items.to_vec();
         self.draw_picker(prompt, &picker)?;
         loop {
             tokio::select! {
@@ -1516,7 +1540,8 @@ impl Live {
                                     return Ok(None);
                                 }
                                 (KeyCode::Enter, _) => {
-                                    let idx = picker.selected;
+                                    // An index into `items`, not into the filtered rows.
+                                    let Some(idx) = picker.chosen() else { continue };
                                     self.input = InputState::default();
                                     self.draw_prompt_only(prompt)?;
                                     return Ok(Some(idx));
@@ -1532,16 +1557,18 @@ impl Live {
                                     continue;
                                 }
                                 (KeyCode::Backspace, _) => {
-                                    if picker.query.pop().is_none() && !self.input.buf.is_empty() {
+                                    let mut query = picker.query.clone();
+                                    if query.pop().is_none() && !self.input.buf.is_empty() {
                                         self.input.backspace();
                                     }
-                                    self.refilter(&mut picker, &filter_all);
+                                    picker.set_query(query);
                                     self.draw_picker(prompt, &picker)?;
                                     continue;
                                 }
                                 (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                                    picker.query.push(ch);
-                                    self.refilter(&mut picker, &filter_all);
+                                    let mut query = picker.query.clone();
+                                    query.push(ch);
+                                    picker.set_query(query);
                                     self.draw_picker(prompt, &picker)?;
                                     continue;
                                 }
@@ -1557,21 +1584,6 @@ impl Live {
                 }
             }
         }
-    }
-
-    fn refilter(&mut self, picker: &mut Picker, all: &[String]) {
-        let q = picker.query.to_lowercase();
-        picker.items = if q.is_empty() {
-            all.to_vec()
-        } else {
-            all.iter()
-                .filter(|t| t.to_lowercase().contains(&q))
-                .cloned()
-                .collect()
-        };
-        picker.selected = 0;
-        picker.offset = 0;
-        picker.ensure_visible();
     }
 
     /// Draw the picker popup plus the filter line.
@@ -1802,6 +1814,25 @@ mod tests {
         let visible = p.visible();
         assert!(visible.len() <= POPUP_ROWS);
         assert!(visible.iter().any(|(_, sel)| *sel), "selection is inside the window");
+    }
+
+    #[test]
+    fn picker_choice_maps_filtered_rows_back_to_the_full_list() {
+        let items: Vec<String> =
+            ["mock-a  (current)", "b  ·  mock-b", "model  mock-a", "model  mock-b"].map(String::from).to_vec();
+        let mut p = Picker::new(items);
+        p.move_by(2);
+        assert_eq!(p.chosen(), Some(2), "no filter: row index is the item index");
+        p.set_query("MODEL  MOCK-B".into());
+        assert_eq!(p.items, vec!["model  mock-b".to_string()]);
+        assert_eq!(p.chosen(), Some(3), "filtered row maps to its original index");
+        p.set_query("mock-b".into());
+        p.move_by(1);
+        assert_eq!(p.chosen(), Some(3), "second match of `mock-b`");
+        p.set_query("zzz".into());
+        assert_eq!(p.chosen(), None, "nothing matches: nothing to pick");
+        p.set_query(String::new());
+        assert_eq!(p.items.len(), 4, "clearing the filter shows everything again");
     }
 
     #[test]
