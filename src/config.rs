@@ -17,6 +17,7 @@ stream_usage = true                 # send stream_options.include_usage
 
 [limits]
 context_budget = 80000              # tokens; older tool output is pruned locally
+context_window = 0                  # model's context window in tokens; 0 = use context_budget
 tool_output_limit = 8000            # chars per tool result
 max_steps = 12                      # tool-call rounds per turn
 max_tokens = 4096                   # assistant reply cap
@@ -146,6 +147,9 @@ pub struct Preset {
 #[serde(default)]
 pub struct Limits {
     pub context_budget: usize,
+    /// The model's real context window, when known. 0 falls back to
+    /// `context_budget`, which is what auto-compact actually measures against.
+    pub context_window: usize,
     pub tool_output_limit: usize,
     pub max_steps: usize,
     pub max_tokens: u32,
@@ -296,10 +300,23 @@ impl Default for ModelSection {
     }
 }
 
+impl Limits {
+    /// The denominator for the context meter: the real window when the config
+    /// names one, otherwise the budget auto-compact measures against.
+    pub fn context_limit(&self) -> usize {
+        if self.context_window > 0 {
+            self.context_window
+        } else {
+            self.context_budget
+        }
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Limits {
             context_budget: 80_000,
+            context_window: 0,
             tool_output_limit: 8_000,
             max_steps: 12,
             max_tokens: 4096,
@@ -528,6 +545,17 @@ mod tests {
         let c: Config = toml::from_str(DEFAULT_CONFIG).expect("default template must parse");
         assert_eq!(c.model.provider, "openai_compat");
         assert!(c.limits.context_budget > 0);
+    }
+
+    #[test]
+    fn context_limit_prefers_the_window_then_the_budget() {
+        let mut l = Limits::default();
+        assert_eq!(l.context_window, 0, "default leaves the window unset");
+        assert_eq!(l.context_limit(), l.context_budget, "falls back to the budget");
+        l.context_window = 128_000;
+        assert_eq!(l.context_limit(), 128_000, "an explicit window wins");
+        let c: Config = toml::from_str("[limits]\ncontext_window = 200000\n").unwrap();
+        assert_eq!(c.limits.context_limit(), 200_000);
     }
 
     #[test]

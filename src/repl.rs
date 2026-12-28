@@ -102,6 +102,26 @@ impl Repl {
         );
     }
 
+    /// Feed the side panel's context meter: the history estimate of this
+    /// session, and the window it has to fit in (config budget or window).
+    async fn sync_context(&self) {
+        let used = self.context_used().await;
+        let max = self.engine.cfg.limits.context_limit();
+        self.transcript.set_context(used, max);
+    }
+
+    /// Size estimate of the session's stored history (0 when empty or unreadable).
+    async fn context_used(&self) -> usize {
+        let store = self.engine.store.lock().await;
+        let Ok(Some(row)) = store.find(&self.key) else {
+            return 0;
+        };
+        match store.load(&row.id) {
+            Ok(history) => crate::model::estimate_tokens(&history),
+            Err(_) => 0,
+        }
+    }
+
     fn paint(&self, code: &str, text: &str) -> String {
         paint(self.color, code, text)
     }
@@ -157,8 +177,10 @@ impl Repl {
 
     /// Read one line: through the TUI when active, otherwise from piped stdin.
     async fn read_input(&mut self, label: &str) -> Result<crate::tui::PromptResult> {
-        // Pick up model/mode changes made by the previous command (or /menu).
+        // Pick up model/mode changes made by the previous command (or /menu),
+        // and refresh the context meter now that the turn/command has settled.
         self.sync_status();
+        self.sync_context().await;
         if let Some(live) = self.live.as_mut() {
             return live.read_line(label, None).await;
         }
@@ -206,7 +228,7 @@ impl Repl {
             "stats" => self.show_stats().await?,
             "compact" => self.compact().await,
             "autocompact" | "auto-compact" => self.autocompact(arg),
-            "status" | "doctor" => self.print_status(),
+            "status" | "doctor" => self.print_status().await,
             "update" => {
                 let check_only = arg.trim() == "check";
                 if let Err(e) = update::run(check_only, false).await {
@@ -405,7 +427,11 @@ impl Repl {
         Ok(())
     }
 
-    fn print_status(&self) {
+    async fn print_status(&self) {
+        let used = self.context_used().await;
+        let limit = self.engine.cfg.limits.context_limit();
+        let meter = crate::tui::Status { context_used: used, context_max: limit, ..Default::default() };
+        let summary = crate::tui::context_detail(&meter);
         self.say("");
         self.say(format!("session  : {}", self.key));
         self.say(format!("provider : {}", self.current.provider));
@@ -414,6 +440,7 @@ impl Repl {
         self.say(format!("name     : {}", self.current.name));
         self.say(format!("api key  : {}", if self.current.api_key.is_empty() { "missing" } else { "set" }));
         self.say(format!("mode     : {}", self.engine.mode()));
+        self.say(format!("context  : {} ({}, limit {} tokens)", summary, fmt_count(used as i64), fmt_count(limit as i64)));
         self.say(format!("presets  : {}", self.engine.cfg.preset.len()));
     }
 
@@ -628,6 +655,8 @@ impl Repl {
             ),
             Err(e) => self.say_scoped(format!("compact failed: {e:#}"), Scope::Error),
         }
+        // The stored history changed size, so the panel meter must follow.
+        self.sync_context().await;
     }
 
     /// `/autocompact [on|off]` — show or toggle automatic compaction.
@@ -669,6 +698,7 @@ impl Repl {
         let mut store = self.engine.store.lock().await;
         let n = store.reset(&self.key)?;
         drop(store);
+        self.sync_context().await;
         self.say(format!("session cleared ({n} messages removed)"));
         Ok(())
     }
@@ -715,6 +745,7 @@ impl Repl {
         self.pending_images.clear();
         self.pending_names.clear();
         self.sync_status();
+        self.sync_context().await;
         self.refresh_title();
         let (messages, turns) = {
             let store = self.engine.store.lock().await;

@@ -211,12 +211,50 @@ pub struct Snapshot {
     pub scroll: usize,
 }
 
-/// Live facts shown in the right-hand panel: provider/model and guardrail mode.
+/// Live facts shown in the right-hand panel: provider/model and guardrail mode,
+/// plus how full the context window is (tokens used vs the model's limit).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Status {
     pub model: String,
     pub provider: String,
     pub mode: String,
+    /// Tokens the next request would carry (history estimate).
+    pub context_used: usize,
+    /// The model's context window in tokens (0 = unknown).
+    pub context_max: usize,
+}
+
+impl Status {
+    /// `42%` of the window, clamped to 100. `None` when the window is unknown.
+    pub fn context_pct(&self) -> Option<usize> {
+        if self.context_max == 0 {
+            return None;
+        }
+        Some((self.context_used * 100 / self.context_max).min(100))
+    }
+}
+
+/// `12345` → `12k`, `1200000` → `1.2M`. Short enough for a 24-cell panel.
+pub fn compact_tokens(n: usize) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{}M", m.round() as usize)
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        if k >= 100.0 {
+            format!("{}k", k.round() as usize)
+        } else if (k - k.round()).abs() < 0.05 {
+            format!("{}k", k.round() as usize)
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        n.to_string()
+    }
 }
 
 #[derive(Default)]
@@ -350,10 +388,21 @@ impl Transcript {
         self.inner.lock().unwrap().busy
     }
 
-    /// Update the side-panel facts (model + provider + guardrail mode).
+    /// Update the side-panel facts (model + provider + guardrail mode) without
+    /// touching the context meter, which is fed separately by [`Self::set_context`].
     pub fn set_status(&self, model: &str, provider: &str, mode: &str) {
         let mut g = self.inner.lock().unwrap();
-        g.status = Status { model: model.into(), provider: provider.into(), mode: mode.into() };
+        g.status.model = model.into();
+        g.status.provider = provider.into();
+        g.status.mode = mode.into();
+    }
+
+    /// Update the context meter: tokens the next request would carry and the
+    /// window they have to fit in (0 = unknown, so no percentage is shown).
+    pub fn set_context(&self, used: usize, max: usize) {
+        let mut g = self.inner.lock().unwrap();
+        g.status.context_used = used;
+        g.status.context_max = max;
     }
 
     /// Current side-panel facts.
@@ -513,9 +562,30 @@ pub fn panel_width(cols: usize) -> usize {
     }
 }
 
+/// A small `████░░░░` bar for the context window. Ten cells wide, clipped for
+/// callers with less room.
+fn context_bar(status: &Status) -> String {
+    const CELLS: usize = 10;
+    let filled = match status.context_pct() {
+        Some(pct) => (pct * CELLS + 50) / 100,
+        None => 0,
+    };
+    let filled = filled.min(CELLS);
+    format!("{}{}", "█".repeat(filled), "░".repeat(CELLS - filled))
+}
+
+/// `42% · 53.8k / 128k` — the percentage of the window plus the raw numbers.
+pub fn context_detail(status: &Status) -> String {
+    let used = compact_tokens(status.context_used);
+    match status.context_pct() {
+        Some(pct) => format!("{pct}% · {used} / {}", compact_tokens(status.context_max)),
+        None => format!("{used} tokens"),
+    }
+}
+
 /// Text rows for the right-hand panel interior, clipped to `width` cells and
-/// `height` rows. "model", "permission" and "commands" are section labels the
-/// renderer paints dim.
+/// `height` rows. "model", "context", "permission" and "commands" are section
+/// labels the renderer paints dim.
 pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     rows.push("model".to_string());
@@ -523,6 +593,10 @@ pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String
         rows.push(format!(" {part}"));
     }
     rows.push(format!(" {}", status.provider));
+    rows.push(String::new());
+    rows.push("context".to_string());
+    rows.push(format!(" {}", context_bar(status)));
+    rows.push(format!(" {}", context_detail(status)));
     rows.push(String::new());
     rows.push("permission".to_string());
     rows.push(format!(" {}", status.mode));
@@ -1559,7 +1633,7 @@ impl Live {
         for i in 0..interior_h {
             let y = 2 + i as u16;
             let line = lines.get(i).map(String::as_str).unwrap_or("");
-            let label = matches!(line, "model" | "permission" | "commands");
+            let label = matches!(line, "model" | "context" | "permission" | "commands");
             queue!(
                 out,
                 MoveTo(x, y),
@@ -2465,6 +2539,8 @@ mod tests {
             model: "gpt-4o".into(),
             provider: "openai_compat".into(),
             mode: "yolo".into(),
+            context_used: 40_000,
+            context_max: 128_000,
         };
         let lines = sidebar_lines(&status, 24, 30);
         assert!(lines.iter().any(|l| l == "model"));
@@ -2477,11 +2553,77 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_lines_show_the_context_meter() {
+        let status = Status {
+            model: "gpt-4o".into(),
+            provider: "openai_compat".into(),
+            mode: "ask".into(),
+            context_used: 53_800,
+            context_max: 128_000,
+        };
+        let lines = sidebar_lines(&status, 24, 30);
+        assert!(lines.iter().any(|l| l == "context"), "context section label: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("42%")), "percentage of the window: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("53.8k / 128k")), "used / max in the panel: {lines:?}");
+        let bar = lines.iter().find(|l| l.contains('█') || l.contains('░')).expect("bar row");
+        assert_eq!(display_width(bar.trim()), 10, "bar is 10 cells: {bar:?}");
+        assert!(bar.contains('█') && bar.contains('░'), "bar shows fill and remainder: {bar:?}");
+    }
+
+    #[test]
+    fn context_meter_hides_the_percentage_when_no_window_is_known() {
+        let status = Status { context_used: 8_200, context_max: 0, ..Default::default() };
+        assert_eq!(status.context_pct(), None);
+        assert_eq!(context_detail(&status), "8.2k tokens");
+        let lines = sidebar_lines(&status, 24, 30);
+        assert!(lines.iter().any(|l| l.contains("8.2k tokens")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains('%')), "no fake percentage: {lines:?}");
+    }
+
+    #[test]
+    fn context_pct_clamps_to_one_hundred() {
+        let status = Status { context_used: 300_000, context_max: 128_000, ..Default::default() };
+        assert_eq!(status.context_pct(), Some(100), "over the window still reads 100%");
+        assert_eq!(context_detail(&status), "100% · 300k / 128k");
+    }
+
+    #[test]
+    fn compact_tokens_formats_thousands_and_millions() {
+        assert_eq!(compact_tokens(0), "0");
+        assert_eq!(compact_tokens(999), "999");
+        assert_eq!(compact_tokens(8_000), "8k");
+        assert_eq!(compact_tokens(53_800), "53.8k");
+        assert_eq!(compact_tokens(128_000), "128k");
+        assert_eq!(compact_tokens(1_200_000), "1.2M");
+        assert_eq!(compact_tokens(2_000_000), "2M");
+        for n in [1_000usize, 12_345, 999_999, 1_000_001] {
+            let s = compact_tokens(n);
+            assert!(display_width(&s) <= 6, "{n} -> {s:?} must fit a narrow panel");
+        }
+    }
+
+    #[test]
+    fn set_context_tracks_used_and_max() {
+        let t = Transcript::new();
+        t.set_status("gpt-4o", "openai_compat", "ask");
+        assert_eq!(t.status().context_max, 0, "no window known yet");
+        t.set_context(4_000, 80_000);
+        assert_eq!(t.status().context_used, 4_000);
+        assert_eq!(t.status().context_max, 80_000);
+        // A later model/mode change must not wipe the meter.
+        t.set_status("o3", "openai_compat", "yolo");
+        assert_eq!(t.status().context_max, 80_000, "set_status leaves the meter alone");
+        assert_eq!(t.status().model, "o3");
+    }
+
+    #[test]
     fn sidebar_lines_clip_to_width_and_height() {
         let status = Status {
             model: "some-very-long-model-id-that-wraps".into(),
             provider: "openai_compat".into(),
             mode: "ask".into(),
+            context_used: 1_200_000,
+            context_max: 2_000_000,
         };
         let lines = sidebar_lines(&status, 10, 5);
         assert!(lines.len() <= 5, "panel clipped to the requested height");

@@ -72,7 +72,7 @@ hx update --check  # only report current vs latest
 | Section | What it does |
 |---|---|
 | `[model]` | `provider` (`openai_compat` or `anthropic`), `model`, `base_url`, `api_key` / `api_key_env`, `stream_usage` |
-| `[limits]` | `context_budget` (default 80k tokens), `tool_output_limit` (chars), `max_steps`, `max_tokens`, `bash_timeout_secs`, `image_max_bytes` (default 5 MB), `image_history_keep` (default 2), `auto_compact` (default true), `compact_threshold` (0.8), `compact_keep_recent` (6) |
+| `[limits]` | `context_budget` (default 80k tokens), `context_window` (default 0 = use `context_budget`), `tool_output_limit` (chars), `max_steps`, `max_tokens`, `bash_timeout_secs`, `image_max_bytes` (default 5 MB), `image_history_keep` (default 2), `auto_compact` (default true), `compact_threshold` (0.8), `compact_keep_recent` (6) |
 | `[tools]` | `enabled` list (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`), `allow_shell`, `allow_shell_in_serve`, `workdir` |
 | `[guardrails]` | `mode`: `plan` \| `ask` (default) \| `yolo` (legacy `permission` / `full-access` still accepted); credential/database guardrails always enforced |
 | `[telegram]` | `enabled`, `bot_token` / `bot_token_env`, `allow_users` (numeric ids, empty = anyone) |
@@ -157,10 +157,34 @@ working.
 ### Status panel
 
 When the terminal is wide enough (≥ 60 columns) a status panel is drawn on the
-right: the active **model** (with provider), the **permission** guardrail mode,
-and the available **commands**. The model and mode update live — switch with
-`/model`, `/connect`, or `/mode` and the panel follows on the next frame. Below
-~60 columns the panel is hidden so the transcript keeps the full width.
+right: the active **model** (with provider), a **context** meter, the
+**permission** guardrail mode, and the available **commands**. The model and
+mode update live — switch with `/model`, `/connect`, or `/mode` and the panel
+follows on the next frame. Below ~60 columns the panel is hidden so the
+transcript keeps the full width.
+
+The context meter is a 10-cell bar plus `used / max`:
+
+```
+context
+ █████░░░░░
+ 42% · 53.8k / 128k
+```
+
+`used` is the estimate of the session's stored history (the same rough
+four-chars-per-unit estimate auto-compact uses, with images at a flat cost).
+`max` is `[limits] context_window` when set, otherwise the `[limits]
+context_budget` that triggers compaction at 80% — so with the default config
+the percentage is the share of the budget. Name the model's real window if you
+want it to read as a true window:
+
+```toml
+[limits]
+context_window = 128000
+```
+
+The meter refreshes after every turn and after `/compact`, `/clear`, `/new`,
+`/sessions` and `/session`; `/status` prints the same numbers as a line.
 
 The slash-command completion popup (press `/`) fills the input with Tab and runs
 the highlighted command with Enter. Enter and Tab use the bare command name —
