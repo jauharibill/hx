@@ -62,6 +62,17 @@ require_mention = true              # in channels; DMs always answered
 enabled = true
 extra_dirs = []
 
+# Agents memory: markdown files injected into the system prompt as standing
+# instructions (persona, rules, knowledge base, persistent notes). `~/` expands
+# to the home directory; other entries are relative to the working directory.
+# A missing file is skipped; CLAUDE.md is only used when no AGENTS.md sits next
+# to it. The `remember` tool appends notes to memory_file.
+[agents]
+enabled = true
+files = ["~/.hx/AGENTS.md", "AGENTS.md", "AGENTS.local.md", "CLAUDE.md"]
+memory_file = "AGENTS.local.md"
+max_file_bytes = 16384              # per file; longer files are clipped
+
 # MCP servers (Model Context Protocol). Transport: stdio | http | sse.
 [mcp]
 # [[mcp.servers]]
@@ -117,6 +128,7 @@ pub struct Config {
     pub telegram: TelegramSection,
     pub slack: SlackSection,
     pub skills: SkillsSection,
+    pub agents: AgentsSection,
     pub mcp: McpSection,
     pub preset: Vec<Preset>,
 }
@@ -198,6 +210,30 @@ pub struct SkillsSection {
 impl Default for SkillsSection {
     fn default() -> Self {
         SkillsSection { enabled: true, extra_dirs: Vec::new() }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentsSection {
+    /// Inject AGENTS.md-style files into the system prompt.
+    pub enabled: bool,
+    /// Files to load, in order. `~/` expands to home, others are workdir-relative.
+    pub files: Vec<String>,
+    /// File the `remember` tool appends notes to (workdir-relative or `~/...`).
+    pub memory_file: String,
+    /// Per-file prompt cap in bytes; 0 falls back to the default.
+    pub max_file_bytes: usize,
+}
+
+impl Default for AgentsSection {
+    fn default() -> Self {
+        AgentsSection {
+            enabled: true,
+            files: crate::agents::DEFAULT_FILES.iter().map(|s| s.to_string()).collect(),
+            memory_file: crate::agents::DEFAULT_MEMORY_FILE.to_string(),
+            max_file_bytes: crate::agents::DEFAULT_MAX_FILE_BYTES,
+        }
     }
 }
 

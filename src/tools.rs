@@ -17,11 +17,29 @@ pub struct ToolRegistry {
     pub workdir: PathBuf,
     pub limits: Limits,
     pub mcp: Option<Arc<McpManager>>,
+    /// Where `remember` appends persistent notes (see `[agents] memory_file`).
+    pub memory_file: Option<PathBuf>,
+    /// Byte cap for that file; 0 = no cap.
+    pub memory_max_bytes: usize,
 }
 
 impl ToolRegistry {
     pub fn new(enabled: Vec<String>, workdir: PathBuf, limits: Limits) -> Self {
-        ToolRegistry { enabled, workdir, limits, mcp: None }
+        ToolRegistry {
+            enabled,
+            workdir,
+            limits,
+            mcp: None,
+            memory_file: None,
+            memory_max_bytes: 0,
+        }
+    }
+
+    /// Enable the `remember` tool, writing to `path`.
+    pub fn with_memory(mut self, path: PathBuf, max_bytes: usize) -> Self {
+        self.memory_file = Some(path);
+        self.memory_max_bytes = max_bytes;
+        self
     }
 
     pub fn with_mcp(mut self, mcp: Arc<McpManager>) -> Self {
@@ -95,6 +113,21 @@ impl ToolRegistry {
                         "required": ["url"]
                     }),
                 }),
+                "remember" if self.memory_file.is_some() => out.push(ToolSpec {
+                    name: "remember".into(),
+                    description: "Append a durable note (a preference, rule, or fact worth keeping \
+                                  across sessions) to the project's AGENTS.local.md memory file. \
+                                  One concise line per note; use it instead of repeating facts in chat."
+                        .into(),
+                    schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "note": {"type": "string", "description": "The fact or rule to remember, one line"},
+                            "section": {"type": "string", "description": "Optional heading to file it under (default: Notes)"}
+                        },
+                        "required": ["note"]
+                    }),
+                }),
                 _ => {}
             }
         }
@@ -121,6 +154,7 @@ impl ToolRegistry {
             "write_file" => self.write_file(input),
             "edit_file" => self.edit_file(input),
             "web_fetch" => self.web_fetch(input).await,
+            "remember" => self.remember(input),
             _ => match &self.mcp {
                 Some(mcp) if mcp.has_tool(name) => mcp.call(name, input).await,
                 _ => Err(format!("unknown tool `{name}`")),
@@ -222,6 +256,23 @@ impl ToolRegistry {
         let updated = if replace_all { raw.replace(old, new) } else { raw.replacen(old, new, 1) };
         std::fs::write(&path, updated).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(format!("edited {} ({count} replacement{})", path.display(), if count == 1 { "" } else { "s" }))
+    }
+
+    fn remember(&self, input: &Value) -> Result<String, String> {
+        let Some(path) = &self.memory_file else {
+            return Err("the `remember` tool is not configured".into());
+        };
+        let note = input["note"].as_str().ok_or("missing `note`")?;
+        let section = input["section"].as_str().unwrap_or("");
+        match crate::agents::append_note(path, section, note, self.memory_max_bytes) {
+            Ok(crate::agents::NoteOutcome::Added { path }) => {
+                Ok(format!("remembered in {}", path.display()))
+            }
+            Ok(crate::agents::NoteOutcome::AlreadyThere { path }) => {
+                Ok(format!("already remembered in {}", path.display()))
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     async fn web_fetch(&self, input: &Value) -> Result<String, String> {

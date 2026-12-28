@@ -208,6 +208,20 @@ pub fn check(
                 PermissionMode::FullAccess => Decision::Allow,
             }
         }
+        "remember" => {
+            // Writes to the agent memory file, so it follows the write rules.
+            let note = input["note"].as_str().unwrap_or("");
+            let summary = format!("remember: {}", preview(note, 200));
+            match mode {
+                PermissionMode::Plan => Decision::Deny(
+                    "plan mode is read-only: saving memory notes is disabled".into(),
+                ),
+                PermissionMode::Permission => {
+                    ask(tool, summary, "saving a memory note requires approval in ask mode", false)
+                }
+                PermissionMode::FullAccess => Decision::Allow,
+            }
+        }
         "bash" => {
             let cmd = input["command"].as_str().unwrap_or("");
             check_bash(mode, workdir, cmd, user_input)
