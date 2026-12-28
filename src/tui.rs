@@ -278,6 +278,11 @@ struct Inner {
     in_code: bool,
     scroll: usize,
     content_rows: usize,
+    /// Bumped on every mutation of `lines`/`partial`.
+    rev: u64,
+    /// Wrapped rows cached for `(width, rev)`; a long session with a static
+    /// transcript no longer re-wraps every line on every keypress/tick.
+    cache: Option<(usize, u64, Vec<Row>)>,
     busy: bool,
     /// Model + mode shown by the side panel.
     status: Status,
@@ -298,6 +303,7 @@ impl Transcript {
     pub fn push(&self, text: impl Into<String>, scope: Scope) {
         let mut g = self.inner.lock().unwrap();
         g.lines.push(LogLine::new(text, scope));
+        g.rev += 1;
     }
 
 
@@ -311,6 +317,7 @@ impl Transcript {
             continuation: false,
             running: true,
         });
+        g.rev += 1;
     }
 
     /// Complete the newest running call to `name`, turning the row green (or
@@ -330,9 +337,11 @@ impl Transcript {
             line.text = text;
             line.scope = scope;
             line.running = false;
+            g.rev += 1;
             return;
         }
         g.lines.push(LogLine::new(text, scope));
+        g.rev += 1;
     }
 
     /// Feed streamed text: complete rows become log lines, the tail stays as a
@@ -402,6 +411,7 @@ impl Transcript {
             }
         }
         g.in_code = in_code;
+        g.rev += 1;
     }
 
     /// Flush a pending partial row into a normal line.
@@ -414,6 +424,7 @@ impl Transcript {
         } else {
             g.partial_scope = None;
         }
+        g.rev += 1;
     }
 
     #[allow(dead_code)]
@@ -422,6 +433,7 @@ impl Transcript {
         g.lines.clear();
         g.partial.clear();
         g.scroll = 0;
+        g.rev += 1;
     }
 
     pub fn set_busy(&self, busy: bool) {
@@ -480,34 +492,41 @@ impl Transcript {
     /// Wrap the transcript at `width` and return the visible slice.
     pub fn snapshot(&self, width: usize, height: usize) -> Snapshot {
         let mut g = self.inner.lock().unwrap();
-        let mut rows: Vec<Row> = Vec::new();
-        for line in &g.lines {
-            for (i, part) in wrap_line(&line.text, width).into_iter().enumerate() {
-                rows.push(Row {
-                    text: part,
-                    scope: line.scope,
-                    // only the first row of an entry carries the gutter/label
-                    continuation: line.continuation || i > 0,
-                    running: line.running && i == 0,
-                });
+        let stale = match &g.cache {
+            Some((w, rev, _)) => *w != width || *rev != g.rev,
+            None => true,
+        };
+        if stale {
+            let mut rows: Vec<Row> = Vec::new();
+            for line in &g.lines {
+                for (i, part) in wrap_line(&line.text, width).into_iter().enumerate() {
+                    rows.push(Row {
+                        text: part,
+                        scope: line.scope,
+                        // only the first row of an entry carries the gutter/label
+                        continuation: line.continuation || i > 0,
+                        running: line.running && i == 0,
+                    });
+                }
             }
-        }
-        if !g.partial.is_empty() {
-            let sc = g.partial_scope.unwrap_or(Scope::Assistant);
-            for (i, part) in wrap_line(&g.partial, width).into_iter().enumerate() {
-                rows.push(Row { text: part, scope: sc, continuation: i > 0, running: false });
+            if !g.partial.is_empty() {
+                let sc = g.partial_scope.unwrap_or(Scope::Assistant);
+                for (i, part) in wrap_line(&g.partial, width).into_iter().enumerate() {
+                    rows.push(Row { text: part, scope: sc, continuation: i > 0, running: false });
+                }
             }
+            g.cache = Some((width, g.rev, rows));
         }
-        g.content_rows = rows.len();
-        let max_scroll = rows.len().saturating_sub(height);
+        let total = g.cache.as_ref().unwrap().2.len();
+        g.content_rows = total;
+        let max_scroll = total.saturating_sub(height);
         if g.scroll > max_scroll {
             g.scroll = max_scroll;
         }
         let scroll = g.scroll;
-        let total = rows.len();
         let end = total.saturating_sub(scroll);
         let start = end.saturating_sub(height);
-        let visible = rows[start..end].to_vec();
+        let visible = g.cache.as_ref().unwrap().2[start..end].to_vec();
         Snapshot { rows: visible, scroll }
     }
 }
@@ -1856,11 +1875,10 @@ impl Live {
                         _ => {}
                     }
                 }
-                _ = tokio::time::sleep(TICK) => {
-                    self.spinner += 1;
-                    self.last_tick = Instant::now();
-                    self.draw(prompt, approval)?;
-                }
+                // Idle prompt: no spinner is running, so repainting on every
+                // tick only burned CPU and made typing feel laggy in long
+                // sessions. Key/mouse/resize events already trigger a draw.
+                _ = tokio::time::sleep(TICK) => {}
             }
         }
     }
