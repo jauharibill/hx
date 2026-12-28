@@ -239,8 +239,8 @@ fn cmd_skills(cfg_arg: Option<&std::path::Path>) -> Result<()> {
         );
         return Ok(());
     }
-    for s in found {
-        println!("{}: {}\n  {}", s.name, s.description, s.path.display());
+    for line in skills::table_lines(&found) {
+        println!("{line}");
     }
     Ok(())
 }

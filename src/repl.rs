@@ -406,9 +406,8 @@ impl Repl {
             self.say("no skills found (put SKILL.md in ~/.hx/skills/<name>/ or <workdir>/.hx/skills/<name>/)");
             return;
         }
-        for s in &self.engine.skills {
-            self.say(format!("{}: {}", s.name, s.description));
-            self.say(format!("  {}", s.path.display()));
+        for line in crate::skills::table_lines_tui(&self.engine.skills) {
+            self.say(line);
         }
     }
 

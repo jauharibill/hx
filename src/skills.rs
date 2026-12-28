@@ -1,4 +1,5 @@
 use crate::config::SkillsSection;
+use crate::tui::{display_width, truncate_display};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -152,6 +153,79 @@ fn parse_skill_with_fallback(path: &Path, fallback_name: &str) -> Option<Skill> 
 
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Render the skill list for the TUI transcript. The log box wraps rows to
+/// `cols - panel - borders - gutter/label`, so the table has to be narrower
+/// than the plain CLI version or every row would wrap onto a second line.
+pub fn table_lines_tui(skills: &[Skill]) -> Vec<String> {
+    table_lines_for(skills, default_table_width().saturating_sub(LOG_GUTTER))
+}
+
+/// Cells the log box spends before body text starts: the `head_w` gutter
+/// (5-cell label + two spaces) plus the ` │ ` separator, i.e. `· sys  │ `.
+const LOG_GUTTER: usize = 9;
+
+/// Widest a skill name column may get before names are clipped.
+const NAME_COL_MAX: usize = 24;
+
+/// Render the skill list as a tidy two-column table: `skill` + `description`.
+/// Paths are deliberately left out — they are long, noisy and only useful when
+/// editing a skill. Descriptions are clipped to whatever the terminal can show.
+pub fn table_lines(skills: &[Skill]) -> Vec<String> {
+    table_lines_for(skills, default_table_width())
+}
+
+/// Best guess at the width available for a table row: the log box is the main
+/// area (`cols` minus the side panel, minus the two border cells). The real
+/// terminal wins, then `$COLUMNS` when piped, then a 100-column default.
+fn default_table_width() -> usize {
+    let cols = crossterm::terminal::size()
+        .ok()
+        .map(|(c, _)| c as usize)
+        .filter(|c| *c > 0)
+        .or_else(|| {
+            std::env::var("COLUMNS").ok().and_then(|v| v.trim().parse::<usize>().ok())
+        })
+        .filter(|c| *c > 0)
+        .unwrap_or(100);
+    cols.saturating_sub(crate::tui::panel_width(cols)).saturating_sub(2)
+}
+
+pub fn table_lines_for(skills: &[Skill], width: usize) -> Vec<String> {
+    if skills.is_empty() {
+        return Vec::new();
+    }
+    let header_name = "skill";
+    let header_desc = "description";
+    // The name column never eats more than a third of the row, so a narrow
+    // terminal still gets a readable description.
+    let name_cap = NAME_COL_MAX.min((width / 3).max(display_width(header_name)));
+    let name_w = skills
+        .iter()
+        .map(|s| display_width(&s.name))
+        .chain(std::iter::once(display_width(header_name)))
+        .max()
+        .unwrap_or(0)
+        .min(name_cap)
+        .max(display_width(header_name));
+    // name column + two spaces of gap + description column
+    let desc_w = width.saturating_sub(name_w + 2).max(display_width(header_desc));
+    let mut out = Vec::with_capacity(skills.len() + 3);
+    out.push(format!("{}  {}", pad_right(header_name, name_w), truncate_display(header_desc, desc_w)));
+    out.push(format!("{}  {}", "─".repeat(name_w), "─".repeat(desc_w)));
+    for s in skills {
+        let name = pad_right(&truncate_display(&s.name, name_w), name_w);
+        let desc = truncate_display(&s.description, desc_w);
+        out.push(format!("{name}  {desc}"));
+    }
+    out.push(format!("{} skills", skills.len()));
+    out
+}
+
+fn pad_right(s: &str, width: usize) -> String {
+    let w = display_width(s);
+    format!("{s}{}", " ".repeat(width.saturating_sub(w)))
 }
 
 fn clip_chars(s: &str, max: usize) -> String {
@@ -312,6 +386,63 @@ mod tests {
         assert!(section.contains("SKILL.md"));
         let _ = std::fs::remove_dir_all(global);
         let _ = std::fs::remove_dir_all(project);
+    }
+
+    fn skill_rows(name: &str, desc: &str) -> Skill {
+        Skill {
+            name: name.into(),
+            description: desc.into(),
+            path: PathBuf::from("/home/u/.hx/skills").join(name).join("SKILL.md"),
+        }
+    }
+
+    #[test]
+    fn table_lists_names_and_descriptions_without_paths() {
+        let skills = vec![
+            skill_rows("arxiv", "Search arXiv papers by keyword, author, category, or ID."),
+            skill_rows("very-long-skill-name-here", "A description that is long enough to be clipped by a narrow table."),
+        ];
+        let lines = table_lines_for(&skills, 60);
+        assert_eq!(lines.len(), 5, "header, rule, two rows, count footer");
+        // header: name column padded, two-space gap, then "description"
+        let head = &lines[0];
+        assert!(head.starts_with("skill"), "{head}");
+        assert!(head.trim_end().ends_with("description"), "{head}");
+        let gap = head.find("description").unwrap() - "skill".len();
+        assert!(gap >= 2, "at least a two-space gap: {head}");
+        assert!(lines[1].starts_with("────"), "rule line: {}", lines[1]);
+        assert!(lines[2].starts_with("arxiv"));
+        assert!(lines[2].contains("Search arXiv papers"));
+        assert!(lines[3].starts_with("very-long-skill-nam"), "long name is clipped: {}", lines[3]);
+        assert!(lines[3].contains('…'), "clipped name ends with an ellipsis: {}", lines[3]);
+        for line in &lines {
+            assert!(!line.contains("SKILL.md"), "paths are not shown: {line}");
+            assert!(!line.contains("/home/u/"), "paths are not shown: {line}");
+            assert!(display_width(line) <= 60, "row fits the width: {} cells: {line}", display_width(line));
+        }
+        // every row's description starts in the same column as the rule's break
+        let name_w = lines[1].chars().take_while(|c| *c == '─').count();
+        for line in &lines[2..4] {
+            let chars: Vec<char> = line.chars().collect();
+            assert_eq!(chars[name_w], ' ', "gap after the name column: {line}");
+            assert_eq!(chars[name_w + 1], ' ', "two-space gap: {line}");
+            assert_ne!(chars[name_w + 2], ' ', "description starts: {line}");
+        }
+        assert_eq!(lines.last().unwrap(), "2 skills");
+    }
+
+    #[test]
+    fn table_keeps_descriptions_readable_when_narrow() {
+        let skills = vec![skill_rows("one", "First description here.")];
+        let lines = table_lines_for(&skills, 34);
+        assert!(lines[0].contains("description"), "header survives: {}", lines[0]);
+        assert!(lines[2].contains("First description"), "{}", lines[2]);
+        assert!(display_width(&lines[2]) <= 34, "{} cells: {}", display_width(&lines[2]), lines[2]);
+    }
+
+    #[test]
+    fn table_is_empty_for_no_skills() {
+        assert!(table_lines_for(&[], 80).is_empty());
     }
 
     #[test]
