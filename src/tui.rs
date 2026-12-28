@@ -32,8 +32,10 @@ const TYPE_TICK: Duration = Duration::from_millis(30);
 /// Rows of the slash-command popup that are visible at once.
 const POPUP_ROWS: usize = 6;
 /// Rows reserved below the input box for the live model/permission/context
-/// footer (model+provider line, then mode+context meter line).
+/// footer (permission + context + model on one line, key hints on the next).
 pub const FOOTER_ROWS: usize = 2;
+/// Rows the input box's own frame costs: its top and bottom border.
+pub const INPUT_FRAME_ROWS: usize = 2;
 
 /// One slash command, shown in `/help` and in the completion popup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -937,17 +939,40 @@ pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String
         .collect()
 }
 
-/// Rows shown *below* the input box: live model + provider on the first line,
-/// then permission mode and the context meter on the second. These used to
-/// live in the side panel; they moved under the prompt so the input box sits
-/// a little higher on screen and the facts stay visible while typing.
-pub fn footer_lines(status: &Status, width: usize) -> Vec<String> {
-    let mut rows = Vec::with_capacity(2);
-    rows.push(format!("{} ({})", status.model, status.provider));
+/// Rows shown *below* the input box. The first line carries the live facts —
+/// permission mode and context meter on the left, model + provider pushed to
+/// the right edge — and the second carries the working/scroll status on the
+/// left with the key hints (`Shift/Alt+Enter newline · …`) right-aligned
+/// beside them. `status_left`/`hint` are passed in because the spinner and the
+/// scroll offset change per frame.
+pub fn footer_lines(status: &Status, width: usize, status_left: &str, hint: &str) -> Vec<String> {
     let mode = if status.mode.is_empty() { "ask".to_string() } else { status.mode.clone() };
-    rows.push(format!("{} · {} {}", mode, context_bar(status), context_detail(status)));
-    rows.iter().map(|l| truncate_display(l, width)).collect()
+    let facts = format!("{} · {} {}", mode, context_bar(status), context_detail(status));
+    let model = format!("{} ({})", status.model, status.provider);
+    vec![
+        justify_row(&facts, &model, width),
+        justify_row(status_left, hint, width),
+    ]
 }
+
+/// Lay out one footer row: `left` at the margin, `right` flush to the right
+/// edge. When both cannot fit, `left` is clipped so the facts on the right
+/// (model, hints) stay whole.
+pub fn justify_row(left: &str, right: &str, width: usize) -> String {
+    let right = truncate_display(right, width);
+    let right_w = display_width(&right);
+    let left_room = width.saturating_sub(right_w + 1);
+    let left = truncate_display(left, left_room);
+    let gap = width.saturating_sub(display_width(&left) + right_w);
+    if left.is_empty() {
+        return format!("{}{right}", " ".repeat(gap));
+    }
+    if right.is_empty() {
+        return left;
+    }
+    format!("{left}{}{right}", " ".repeat(gap.max(1)))
+}
+
 
 /// Display width in terminal cells (ANSI escapes count as zero).
 pub fn display_width(s: &str) -> usize {
@@ -1820,12 +1845,13 @@ impl Live {
         let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
         queue!(out, terminal::BeginSynchronizedUpdate, Hide)?;
 
-        // ---- input area geometry: the prompt label, then the wrapped buffer.
-        // Continuation rows are indented under the first one, and one cell is
-        // kept free on the right for the cursor.
+        // ---- input box geometry: the frame costs one cell on each side, the
+        // prompt label sits inside it, and the wrapped buffer fills the rest.
+        // One cell next to the last character stays free for the cursor.
         let prompt_label = format!("{prompt} ");
         let prompt_w = display_width(&prompt_label);
-        let text_w = main_w.saturating_sub(prompt_w + 1).max(8);
+        let box_inner = main_w.saturating_sub(2);
+        let text_w = box_inner.saturating_sub(prompt_w + 1).max(8);
         let shown_input = if self.secret_input {
             // never echo a secret: show stars instead
             let n = self.input.buf.chars().count();
@@ -1835,15 +1861,20 @@ impl Live {
             self.input.clone()
         };
         let (input_lines, cur_row, cur_col) = input_rows(&shown_input, text_w);
-        let input_h = input_lines.len().min(INPUT_MAX_ROWS).min(rows.saturating_sub(7 + FOOTER_ROWS).max(1));
+        let input_h = input_lines.len().min(INPUT_MAX_ROWS).min(input_max_rows(rows));
         let input_top = input_window_start(input_lines.len(), cur_row, input_h);
 
         let (box_h, approval_lines) = frame_layout_with_popup(
             main_w,
             rows,
             approval,
-            self.completion_popup_h() + self.picker_popup_h(rows) + (input_h - 1) + FOOTER_ROWS,
+            self.completion_popup_h()
+                + self.picker_popup_h(rows)
+                + (input_h - 1)
+                + INPUT_FRAME_ROWS
+                + FOOTER_ROWS,
         );
+
         let inner_w = main_w.saturating_sub(2);
         let inner_h = box_h.saturating_sub(2);
 
@@ -1995,25 +2026,20 @@ impl Live {
             y += approval_lines.len() as u16 + 2;
         }
 
-        // ---- status line (spinner + scroll hint)
+        // ---- rows under the log box: the input box (frame + interior) and the
+        // footer below it. The status line that used to sit here is gone; the
+        // spinner and scroll hint now live in the footer.
         let spinning = self.transcript.is_busy();
-        let status = if spinning {
+        let status_left = if spinning {
             format!("{} working…", SPINNER[self.spinner % SPINNER.len()])
         } else if snap.scroll > 0 {
             format!("↑ {} more lines above · End to bottom", snap.scroll)
         } else {
             String::new()
-        };        queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
-        queue!(out, Print(self.dim(&truncate_display(&status, main_w))))?;
+        };
         let hint = if spinning { "" } else { "Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-C" };
-        let hint = truncate_display(hint, main_w);
-        let hint_x = main_w.saturating_sub(display_width(&hint));
-        if !hint.is_empty() {
-            queue!(out, MoveTo(hint_x as u16, y), Print(self.dim(&hint)))?;
-        }
-        y += 1;
 
-        // ---- slash-command popup (between status and input)
+        // ---- slash-command popup (above the input box)
         if self.completion.is_open() {
             self.draw_completion(&mut out, y, main_w)?;
             y += self.completion_popup_h() as u16;
@@ -2031,34 +2057,53 @@ impl Live {
             self.draw_panel(&mut out, main_w as u16, panel_w, rows.saturating_sub(1))?;
         }
 
-        // ---- input area (grows up to INPUT_MAX_ROWS, then scrolls with the cursor)
-        for (i, line) in input_lines.iter().skip(input_top).take(input_h).enumerate() {
-            let row_y = y + i as u16;
-            // The frame was cleared above; do not clear to the end of the row
-            // here or the side panel next to the input loses its borders.
-            queue!(out, MoveTo(0, row_y))?;
-            if i == 0 {
+        // ---- input box: the prompt and the wrapped buffer inside a frame, so
+        // the editable area has a visible edge (grows up to INPUT_MAX_ROWS,
+        // then scrolls with the cursor).
+        let box_inner = main_w.saturating_sub(2);
+        let title = " input ";
+        queue!(
+            out,
+            MoveTo(0, y),
+            Print(self.dim(&format!("╭─{}{}╮", title, "─".repeat(box_inner.saturating_sub(display_width(title) + 1)))))
+        )?;
+        for r in 0..input_h {
+            let row_y = y + 1 + r as u16;
+            queue!(out, MoveTo(0, row_y), Print(self.dim("│")))?;
+            if r == 0 {
                 queue!(out, Print(self.sgr("36", &prompt_label)))?;
             } else {
                 queue!(out, Print(" ".repeat(prompt_w)))?;
             }
-            queue!(out, Print(line))?;
+            let text = input_lines.get(input_top + r).map(String::as_str).unwrap_or("");
+            queue!(out, Print(text))?;
+            // The cell the cursor may sit in is kept clear of the border.
+            let used = prompt_w + display_width(text) + 1;
+            queue!(
+                out,
+                Print(" ".repeat(box_inner.saturating_sub(used))),
+                Print(self.dim("│"))
+            )?;
+        }
+        let bottom_y = y + 1 + input_h as u16;
+        if (bottom_y as usize) < rows {
+            queue!(out, MoveTo(0, bottom_y), Print(self.dim(&format!("╰{}╯", "─".repeat(box_inner)))))?;
         }
 
-        // ---- footer under the input: live model + provider, then
-        // permission + context meter. The sidebar no longer carries these, so
-        // the prompt box sits a little higher on screen.
-        let footer_rows = footer_lines(&self.transcript.status(), main_w);
+        // ---- footer under the input box: permission + context on the left and
+        // the model on the right, then the status and key hints right-aligned
+        // beside them.
+        let footer_rows = footer_lines(&self.transcript.status(), main_w, &status_left, hint);
         for (i, line) in footer_rows.iter().enumerate() {
-            let row_y = y + input_h as u16 + i as u16;
+            let row_y = bottom_y + 1 + i as u16;
             if row_y as usize >= rows {
                 break;
             }
-            queue!(out, MoveTo(0, row_y), Print(self.dim(line)))?;
+            queue!(out, MoveTo(0, row_y), Clear(ClearType::CurrentLine), Print(self.dim(line)))?;
         }
 
-        let cx = (prompt_w + cur_col).min(main_w.saturating_sub(1));
-        let cy = y + cur_row.saturating_sub(input_top) as u16;
+        let cx = (1 + prompt_w + cur_col).min(main_w.saturating_sub(2));
+        let cy = y + 1 + cur_row.saturating_sub(input_top) as u16;
         queue!(out, MoveTo(cx as u16, cy), Show, terminal::EndSynchronizedUpdate)?;
 
         let mut stdout = std::io::stdout().lock();
@@ -2516,6 +2561,13 @@ fn approval_prompt(buf: &str) -> String {
 
 /// Most rows the input area grows to before it scrolls.
 const INPUT_MAX_ROWS: usize = 8;
+
+/// Interior rows the input box can be given on a `rows`-tall terminal: the
+/// header, the log box at its minimum height, the gap row, the box's own frame
+/// and the footer under it all have to fit alongside it.
+pub fn input_max_rows(rows: usize) -> usize {
+    rows.saturating_sub(1 + 2 + 1 + INPUT_FRAME_ROWS + FOOTER_ROWS).max(1)
+}
 
 /// Wrap the input at `width` cells (breaking on `\n` too) and return the rows
 /// plus the cursor's `(row, col)`. The cursor may sit one cell past the last
@@ -3192,6 +3244,10 @@ mod tests {
         assert!(!lines.iter().any(|l| l == "model" || l == "context" || l == "permission"));
     }
 
+    fn footer(status: &Status, width: usize) -> Vec<String> {
+        footer_lines(status, width, "", "Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-C interrupt")
+    }
+
     #[test]
     fn footer_lines_show_model_permission_and_context() {
         let status = Status {
@@ -3202,19 +3258,75 @@ mod tests {
             context_max: 128_000,
             ..Status::default()
         };
-        let lines = footer_lines(&status, 80);
+        let lines = footer(&status, 120);
         assert_eq!(lines.len(), 2, "footer is two rows: {lines:?}");
-        assert!(lines[0].contains("gpt-4o"), "model line: {lines:?}");
-        assert!(lines[0].contains("openai_compat"), "provider line: {lines:?}");
-        assert!(lines[1].contains("yolo"), "permission line: {lines:?}");
-        assert!(lines[1].contains('█') || lines[1].contains('░'), "context bar: {lines:?}");
-        assert!(lines[1].contains("31%"), "context percentage: {lines:?}");
+        // Row 1 carries permission + context on the left, model + provider right.
+        assert!(lines[0].starts_with("yolo"), "permission first: {lines:?}");
+        assert!(lines[0].contains('█') || lines[0].contains('░'), "context bar: {lines:?}");
+        assert!(lines[0].contains("31%"), "context percentage: {lines:?}");
+        assert!(lines[0].contains("gpt-4o"), "model on the right: {lines:?}");
+        assert!(lines[0].contains("openai_compat"), "provider on the right: {lines:?}");
+        assert!(lines[1].contains("Shift/Alt+Enter newline"), "shortcuts row: {lines:?}");
+        assert!(!lines[1].contains('█'), "the meter stays on row 1: {lines:?}");
+    }
+
+    #[test]
+    fn footer_lines_right_align_the_model_with_permission_and_context() {
+        let status = Status {
+            model: "gpt-4o".into(),
+            provider: "openai_compat".into(),
+            mode: "ask".into(),
+            context_used: 40_000,
+            context_max: 128_000,
+            ..Status::default()
+        };
+        let lines = footer(&status, 100);
+        let left = format!("{} · {} {}", status.mode, context_bar(&status), context_detail(&status));
+        let right = format!("{} ({})", status.model, status.provider);
+        assert!(lines[0].starts_with(&left), "left group: {:?}", lines[0]);
+        assert!(lines[0].ends_with(&right), "right group: {:?}", lines[0]);
+        // Right-aligned: the model ends exactly on the frame's inner width.
+        assert_eq!(display_width(&lines[0]), 100);
+    }
+
+    #[test]
+    fn footer_lines_keep_both_groups_on_one_row_at_minimum_width() {
+        let status = Status {
+            model: "gpt-4o".into(),
+            provider: "anthropic".into(),
+            mode: "ask".into(),
+            context_used: 40_000,
+            context_max: 128_000,
+            ..Status::default()
+        };
+        let lines = footer(&status, 40);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("ask"), "{lines:?}");
+        assert!(lines[0].contains("gpt-4o"), "model still shown narrow: {lines:?}");
+        assert!(display_width(&lines[0]) <= 40, "fits the frame: {:?}", lines[0]);
+    }
+
+    #[test]
+    fn footer_lines_show_the_left_side_spinner_and_scroll_state() {
+        // The spinner + history position come in as the left-hand status text,
+        // so they land on the shortcuts row, right of nothing, left of the hint.
+        let lines = footer_lines(
+            &Status::default(),
+            90,
+            "⠋ working · [3/17]",
+            "Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-C interrupt",
+        );
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains('⠋'), "spinner row: {lines:?}");
+        assert!(lines[1].contains("[3/17]"), "history position: {lines:?}");
+        assert!(lines[1].contains("PgUp/PgDn"), "shortcuts on the same row: {lines:?}");
+        assert!(display_width(&lines[1]) <= 90, "fits the frame: {:?}", lines[1]);
     }
 
     #[test]
     fn footer_lines_fall_back_to_ask_when_mode_is_empty() {
-        let lines = footer_lines(&Status::default(), 80);
-        assert!(lines[1].starts_with("ask "), "{lines:?}");
+        let lines = footer(&Status::default(), 120);
+        assert!(lines[0].starts_with("ask "), "{lines:?}");
     }
 
     #[test]
@@ -3227,13 +3339,13 @@ mod tests {
             context_max: 128_000,
             ..Status::default()
         };
-        let lines = footer_lines(&status, 60);
-        assert!(lines[1].contains("42%"), "percentage of the window: {lines:?}");
-        assert!(lines[1].contains("53.8k / 128k"), "used / max in the footer: {lines:?}");
+        let lines = footer(&status, 120);
+        assert!(lines[0].contains("42%"), "percentage of the window: {lines:?}");
+        assert!(lines[0].contains("53.8k / 128k"), "used / max in the footer: {lines:?}");
         assert!(
-            lines[1].contains('█') && lines[1].contains('░'),
+            lines[0].contains('█') && lines[0].contains('░'),
             "bar shows fill and remainder: {:?}",
-            lines[1]
+            lines[0]
         );
     }
 
@@ -3242,9 +3354,20 @@ mod tests {
         let status = Status { context_used: 8_200, context_max: 0, ..Default::default() };
         assert_eq!(status.context_pct(), None);
         assert_eq!(context_detail(&status), "8.2k tokens");
-        let lines = footer_lines(&status, 60);
-        assert!(lines[1].contains("8.2k tokens"), "{lines:?}");
+        let lines = footer(&status, 100);
+        assert!(lines[0].contains("8.2k tokens"), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains('%')), "no fake percentage: {lines:?}");
+    }
+
+    #[test]
+    fn input_frame_reserves_rows_for_its_own_borders() {
+        // With the input boxed, its two border rows must come out of what is
+        // left for the input itself, never off the bottom of the screen.
+        // Reserved: header 1 + log box minimum 2 + gap 1 + input frame 2 +
+        // footer 2 = 8 rows before any input interior.
+        assert_eq!(input_max_rows(100), 92);
+        assert_eq!(input_max_rows(12), 4);
+        assert_eq!(input_max_rows(6), 1, "never zero, never negative");
     }
 
     #[test]

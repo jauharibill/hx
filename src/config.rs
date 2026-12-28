@@ -573,6 +573,163 @@ pub fn state_db_path() -> PathBuf {
     hx_dir().join("state.db")
 }
 
+/// Per-session chat settings, so `hx chat --resume <name>` comes back with the
+/// model and permission mode that session was last left in instead of the
+/// global default. Written to a small JSON file next to the config
+/// (`~/.hx/session_settings.json`, or `$HX_SESSION_SETTINGS`), keyed by the
+/// full session key — the state DB schema is not touched.
+///
+/// No credentials are stored: only the model/preset name, the provider dialect
+/// and base url needed to rebuild a [`ResolvedModel`]. The api key is resolved
+/// again from the config every time the settings are applied.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionSettings {
+    /// Preset name or raw model id used in the session.
+    #[serde(default)]
+    pub model: String,
+    /// Provider the model was reached through (`anthropic`, `openai_compat`, …).
+    #[serde(default)]
+    pub provider: String,
+    /// Endpoint of that provider.
+    #[serde(default)]
+    pub base_url: String,
+    /// Permission mode label: `plan` / `ask` / `yolo`.
+    #[serde(default)]
+    pub mode: String,
+}
+
+impl SessionSettings {
+    /// Snapshot of the live model + permission mode for one session.
+    pub fn from_resolved(model: &ResolvedModel, mode: &str) -> Self {
+        SessionSettings {
+            model: model.name.clone(),
+            provider: model.provider.clone(),
+            base_url: model.base_url.clone(),
+            mode: mode.to_string(),
+        }
+    }
+
+    /// Rebuild the resolved model this session used. A stored name that still
+    /// matches a preset wins (the preset carries its own key/env), so renaming
+    /// a provider's key in the config keeps working. Anything else is layered
+    /// onto the default resolution with the session's own provider/endpoint.
+    /// `Err` when the config has no model at all to fall back on.
+    pub fn resolve(&self, cfg: &Config) -> Result<ResolvedModel> {
+        let mut base = if !self.model.is_empty() && cfg.preset.iter().any(|p| p.name == self.model) {
+            cfg.resolve(Some(&self.model))?
+        } else {
+            let mut base = cfg.resolve(None)?;
+            if !self.model.is_empty() {
+                base.name = self.model.clone();
+                base.model = self.model.clone();
+            }
+            if !self.provider.is_empty() {
+                base.provider = self.provider.clone();
+            }
+            if !self.base_url.is_empty() {
+                base.base_url = self.base_url.clone();
+            }
+            base.api_key = base.key();
+            base
+        };
+        base.api_key = base.key();
+        Ok(base)
+    }
+
+    /// Nothing worth writing (e.g. an untouched brand-new session).
+    pub fn is_empty(&self) -> bool {
+        self.model.is_empty() && self.mode.is_empty()
+    }
+
+    /// True when this differs from what a fresh session would have started
+    /// with, i.e. the config default model and guardrail mode. Sessions left on
+    /// the defaults store nothing, so the sidecar only holds real overrides.
+    pub fn differs_from_defaults(&self, cfg: &Config) -> bool {
+        let Ok(def) = cfg.resolve(None) else {
+            return !self.is_empty();
+        };
+        let default_mode = cfg.guardrails.mode.to_string();
+        (!self.model.is_empty() && self.model != def.name)
+            || (!self.provider.is_empty() && self.provider != def.provider)
+            || (!self.base_url.is_empty() && self.base_url != def.base_url)
+            || (!self.mode.is_empty() && self.mode != default_mode)
+    }
+}
+
+/// Path of the per-session settings file.
+pub fn session_settings_path() -> PathBuf {
+    if let Ok(p) = std::env::var("HX_SESSION_SETTINGS") {
+        return PathBuf::from(p);
+    }
+    hx_dir().join("session_settings.json")
+}
+
+/// All stored per-session settings. A missing or corrupt file is an empty map,
+/// never an error: losing remembered settings must not stop a chat from
+/// starting.
+pub fn read_session_settings() -> std::collections::HashMap<String, SessionSettings> {
+    let raw = match std::fs::read_to_string(session_settings_path()) {
+        Ok(s) => s,
+        Err(_) => return std::collections::HashMap::new(),
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// The settings a session was last left in, if any.
+pub fn load_session_settings(key: &str) -> Option<SessionSettings> {
+    let all = read_session_settings();
+    let s = all.get(key)?;
+    if s.is_empty() {
+        return None;
+    }
+    Some(s.clone())
+}
+
+/// Remember the settings for one session. The file is tiny, so the whole map is
+/// rewritten; a single chat owns its key, so a lost race only loses one write.
+pub fn save_session_settings(key: &str, settings: &SessionSettings) -> Result<()> {
+    let path = session_settings_path();
+    let mut all = read_session_settings();
+    if settings.is_empty() {
+        all.remove(key);
+    } else {
+        all.insert(key.to_string(), settings.clone());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    write_private(&path, &serde_json::to_string_pretty(&all)?)?;
+    Ok(())
+}
+
+/// Drop a session's remembered settings (`/session delete`).
+pub fn forget_session_settings(key: &str) -> Result<()> {
+    let mut all = read_session_settings();
+    if all.remove(key).is_none() {
+        return Ok(());
+    }
+    let path = session_settings_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    write_private(&path, &serde_json::to_string_pretty(&all)?)?;
+    Ok(())
+}
+
+/// Follow a session key through a rename (`/session rename`).
+pub fn move_session_settings(from: &str, to: &str) -> Result<()> {
+    let mut all = read_session_settings();
+    let Some(s) = all.remove(from) else { return Ok(()) };
+    all.insert(to.to_string(), s);
+    let path = session_settings_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    write_private(&path, &serde_json::to_string_pretty(&all)?)?;
+    Ok(())
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

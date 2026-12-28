@@ -575,7 +575,7 @@ async fn cmd_chat(
 ) -> Result<()> {
     let allow_shell = Config::load(cfg_arg)?.tools.allow_shell;
     let engine = load_engine(cfg_arg, allow_shell, mode)?;
-    repl::run(engine, session, model).await
+    repl::run(engine, session, model, mode).await
 }
 
 async fn cmd_serve(

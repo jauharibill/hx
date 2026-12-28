@@ -1,6 +1,6 @@
 use crate::agent::AgentEvent;
 use crate::agents;
-use crate::config::ResolvedModel;
+use crate::config::{ResolvedModel, SessionSettings};
 use crate::engine::Engine;
 use crate::guard::{self, PermissionMode};
 use crate::connect::{self, Prompter};
@@ -21,7 +21,15 @@ type LineReader = Lines<BufReader<Stdin>>;
 /// `resume` is a session name or key to continue; `None` always opens a brand
 /// new session. A brand-new session that exits without a single prompt sent is
 /// discarded, so an empty key never lingers in the store.
-pub async fn run(engine: Engine, resume: Option<String>, model: Option<String>) -> Result<()> {
+///
+/// `cli_mode` is the `--mode` flag (if any): it outranks what the session
+/// remembered, and so does the mode already armed on the engine.
+pub async fn run(
+    mut engine: Engine,
+    resume: Option<String>,
+    model: Option<String>,
+    cli_mode: Option<PermissionMode>,
+) -> Result<()> {
     let (key, fresh) = match resume.as_deref() {
         Some(name) => {
             let name = name.trim();
@@ -43,7 +51,23 @@ pub async fn run(engine: Engine, resume: Option<String>, model: Option<String>) 
             (key, true)
         }
     };
-    let current = engine.cfg.resolve(model.as_deref())?;
+    // Per-session model/permission live in a JSON sidecar (never the DB, never
+    // a credential). A resumed session comes back exactly as it was left; an
+    // explicit `--model` / `--mode` always wins over what was remembered.
+    let stored = crate::config::load_session_settings(&key);
+    let current = match model.as_deref() {
+        Some(flag) => engine.cfg.resolve(Some(flag.trim()))?,
+        None => match stored.as_ref().and_then(|s| s.resolve(&engine.cfg).ok()) {
+            Some(r) => r,
+            None => engine.cfg.resolve(None)?,
+        },
+    };
+    if cli_mode.is_none() {
+        if let Some(m) = stored.as_ref().map(|s| s.mode.trim()).and_then(|m| m.parse().ok()) {
+            engine.set_mode(m);
+        }
+    }
+
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     // Full-screen log box when attached to a terminal; plain lines when piped/CI.
     let transcript = crate::tui::Transcript::new();
@@ -65,9 +89,14 @@ pub async fn run(engine: Engine, resume: Option<String>, model: Option<String>) 
         pending_names: Vec::new(),
         transcript,
         live,
+        remembered: stored,
     };
     repl.banner();
     let res = repl.main_loop().await;
+    // Whatever the last command armed is what this session is resumed into.
+    if let Err(e) = repl.remember() {
+        tracing::warn!("could not remember the session settings: {e:#}");
+    }
     if repl.fresh {
         // Exited without ever prompting in the session this chat opened: drop
         // it so no empty `cli:chat-N` key is left behind in the store.
@@ -79,7 +108,11 @@ pub async fn run(engine: Engine, resume: Option<String>, model: Option<String>) 
         };
         if empty {
             match store.delete(&key) {
-                Ok(true) => tracing::info!("discarded unused session `{key}`"),
+                Ok(true) => {
+                    tracing::info!("discarded unused session");
+                    // The sidecar entry goes with the key it was written for.
+                    let _ = crate::config::forget_session_settings(&key);
+                }
                 Ok(false) => {}
                 Err(e) => tracing::warn!("could not discard unused session `{key}`: {e:#}"),
             }
@@ -112,6 +145,9 @@ struct Repl {
     transcript: crate::tui::Transcript,
     /// Present only when stdout is a terminal.
     live: Option<crate::tui::Live>,
+    /// Settings last written to the sidecar for this session, so no-op changes
+    /// do not rewrite the file on every prompt.
+    remembered: Option<SessionSettings>,
 }
 
 impl Repl {
@@ -146,14 +182,41 @@ impl Repl {
     }
 
     /// Mirror the live model/provider/mode into the panel + footer, along with
-    /// the working directory and current session key.
-    fn sync_status(&self) {
+    /// the working directory and current session key, and keep this session's
+    /// remembered settings in sync with what is actually armed. A failed write
+    /// is a warning, never a reason to stop a chat.
+    fn sync_status(&mut self) {
         self.transcript.set_status(
             &self.current.model,
             &self.current.provider,
             &self.engine.mode().to_string(),
         );
         self.sync_location();
+        if let Err(e) = self.remember() {
+            tracing::warn!("could not remember settings for {}: {e:#}", self.key);
+        }
+    }
+
+    /// Persist the current model/permission for this session under its own key.
+    /// A session still sitting on the config defaults is stored as *nothing*, so
+    /// the sidecar only ever holds real per-session overrides and a resume
+    /// rebuilds exactly what the user last saw in the footer.
+    fn remember(&mut self) -> Result<()> {
+        let settings = SessionSettings::from_resolved(&self.current, &self.engine.mode().to_string());
+        let store = if settings.differs_from_defaults(&self.engine.cfg) {
+            Some(settings.clone())
+        } else {
+            None
+        };
+        if self.remembered == store {
+            return Ok(());
+        }
+        match &store {
+            Some(s) => crate::config::save_session_settings(&self.key, s)?,
+            None => crate::config::forget_session_settings(&self.key)?,
+        }
+        self.remembered = store;
+        Ok(())
     }
 
     /// Feed the side panel's context meter: the history estimate of this
@@ -829,12 +892,24 @@ impl Repl {
         self.transcript.set_location(&dir, &self.key);
     }
 
-    /// Point the REPL at another session key and refresh the UI.
+    /// Point the REPL at another session key and refresh the UI. Each session
+    /// carries its own remembered model/permission, so switching restores what
+    /// that session was last left in; `stash` is false only when the session
+    /// being left no longer exists (its settings were just deleted).
     async fn switch_session(&mut self, key: String) -> Result<()> {
+        self.switch_session_from(key, true).await
+    }
+
+    async fn switch_session_from(&mut self, key: String, stash: bool) -> Result<()> {
+        if stash {
+            // Persist the session being left under its own key.
+            self.remember()?;
+        }
         let previous = std::mem::replace(&mut self.key, key);
+        self.remembered = crate::config::load_session_settings(&self.key);
         self.pending_images.clear();
         self.pending_names.clear();
-        self.sync_status();
+        self.apply_remembered();
         self.sync_context().await;
         self.refresh_title();
         let (messages, turns) = {
@@ -856,6 +931,25 @@ impl Repl {
             self.say("type /history to review it, or just continue chatting");
         }
         Ok(())
+    }
+
+    /// Re-arm the model/permission remembered for the current session. A
+    /// session nothing was remembered for keeps whatever is armed now — being
+    /// switched to is not a reason to change the user's model under them — and
+    /// the next `remember` stores it as that session's own setting. A remembered
+    /// model that no longer resolves is skipped rather than fatal.
+    fn apply_remembered(&mut self) {
+        let Some(settings) = self.remembered.clone() else {
+            self.sync_status();
+            return;
+        };
+        if let Ok(resolved) = settings.resolve(&self.engine.cfg) {
+            self.current = resolved;
+        }
+        if let Some(m) = settings.mode.trim().parse::<PermissionMode>().ok() {
+            self.engine.set_mode(m);
+        }
+        self.sync_status();
     }
 
     /// `/session [name|rename <new>|delete [name]]`.
@@ -889,6 +983,11 @@ impl Repl {
                     Ok(()) => {
                         drop(store);
                         let previous = std::mem::replace(&mut self.key, target);
+                        // The remembered model/permission follow the rename.
+                        if let Err(e) = crate::config::move_session_settings(&previous, &self.key) {
+                            tracing::warn!("could not move settings for {previous}: {e:#}");
+                        }
+                        self.remembered = crate::config::load_session_settings(&self.key);
                         self.sync_status();
                         self.refresh_title();
                         self.say(format!("session renamed → {} (was {})", self.key, previous));
@@ -929,6 +1028,10 @@ impl Repl {
                     return Ok(());
                 }
                 self.say(format!("session deleted · {target}"));
+                // A deleted session's remembered model/permission go with it.
+                if let Err(e) = crate::config::forget_session_settings(&target) {
+                    tracing::warn!("could not drop settings for {target}: {e:#}");
+                }
                 if target == self.key {
                     // Land on cli:default (what a fresh `hx chat` opens); if
                     // that is the key just deleted, take the lowest free one.
@@ -938,7 +1041,8 @@ impl Repl {
                     } else {
                         "cli:default".to_string()
                     };
-                    self.switch_session(key).await?;
+                    // The session just deleted must not be written to again.
+                    self.switch_session_from(key, false).await?;
                 }
                 Ok(())
             }
