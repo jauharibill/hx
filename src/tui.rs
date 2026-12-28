@@ -3,15 +3,18 @@
 //! A bordered log box keeps its own scroll offset (mouse wheel, PgUp/PgDn,
 //! arrows, End) so long output never relies on the terminal's scrollback. The
 //! box redraws on a tick, which is also where the "working" spinner lives, and
-//! approval prompts are answered inline in a box above the input line.
+//! approval prompts are answered inline in a box above the input line. The
+//! input is a small multi-line editor: ←/→/↑/↓, Home/End, Ctrl-A/E, Delete,
+//! Shift/Alt+Enter or Ctrl-J for a line break, and bracketed paste.
 //!
 //! Built on crossterm only — no ratatui, no extra runtime.
 
 use anyhow::Result;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::style::Print;
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
@@ -811,7 +814,7 @@ pub fn scope_prefix(scope: Scope, text: &str) -> String {
     format!("{label} │ {}", strip_markdown(text))
 }
 
-/// One-line input buffer with a byte cursor.
+/// Input buffer (may span several lines) with a byte cursor.
 #[derive(Default, Debug, Clone)]
 pub struct InputState {
     pub buf: String,
@@ -822,6 +825,75 @@ impl InputState {
     fn insert(&mut self, ch: char) {
         self.buf.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
+    }
+
+    /// Insert pasted text at the cursor. `\r\n` and lone `\r` become `\n`;
+    /// other control characters are dropped so they cannot move the cursor.
+    fn insert_str(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        for ch in text.chars() {
+            match ch {
+                '\n' => self.insert('\n'),
+                '\t' => self.insert(' '),
+                c if c.is_control() => {}
+                c => self.insert(c),
+            }
+        }
+    }
+
+    /// Delete the character under the cursor.
+    fn delete(&mut self) {
+        if let Some(ch) = self.buf[self.cursor..].chars().next() {
+            self.buf.replace_range(self.cursor..self.cursor + ch.len_utf8(), "");
+        }
+    }
+
+    /// Byte range `(start, end)` of the logical line holding byte `at`.
+    fn line_bounds(&self, at: usize) -> (usize, usize) {
+        let start = self.buf[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let end = self.buf[at..].find('\n').map(|i| at + i).unwrap_or(self.buf.len());
+        (start, end)
+    }
+
+    fn line_start(&mut self) {
+        self.cursor = self.line_bounds(self.cursor).0;
+    }
+
+    fn line_end(&mut self) {
+        self.cursor = self.line_bounds(self.cursor).1;
+    }
+
+    /// Put the cursor `col` characters into the line `start..end` (clamped).
+    fn goto_col(&mut self, start: usize, end: usize, col: usize) {
+        self.cursor = self.buf[start..end]
+            .char_indices()
+            .nth(col)
+            .map(|(i, _)| start + i)
+            .unwrap_or(end);
+    }
+
+    /// Move to the same column on the previous line. False on the first line.
+    fn up(&mut self) -> bool {
+        let (start, _) = self.line_bounds(self.cursor);
+        if start == 0 {
+            return false;
+        }
+        let col = self.buf[start..self.cursor].chars().count();
+        let (prev_start, prev_end) = self.line_bounds(start - 1);
+        self.goto_col(prev_start, prev_end, col);
+        true
+    }
+
+    /// Move to the same column on the next line. False on the last line.
+    fn down(&mut self) -> bool {
+        let (start, end) = self.line_bounds(self.cursor);
+        if end == self.buf.len() {
+            return false;
+        }
+        let col = self.buf[start..self.cursor].chars().count();
+        let (next_start, next_end) = self.line_bounds(end + 1);
+        self.goto_col(next_start, next_end, col);
+        true
     }
 
     fn backspace(&mut self) {
@@ -1035,7 +1107,14 @@ impl Screen {
     pub fn enter() -> Result<Self> {
         terminal::enable_raw_mode()?;
         let mut out = std::io::stdout();
-        execute!(out, EnterAlternateScreen, EnableMouseCapture, Hide)?;
+        execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, Hide)?;
+        // Ask for unambiguous key codes so Shift+Enter differs from Enter
+        // (kitty, WezTerm, Ghostty, foot, recent iTerm2). Terminals without
+        // the protocol ignore the sequence; Alt+Enter and Ctrl+J still work.
+        let _ = execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
         out.flush()?;
         Ok(Screen { active: true })
     }
@@ -1046,7 +1125,14 @@ impl Screen {
         }
         self.active = false;
         let mut out = std::io::stdout();
-        let _ = execute!(out, Show, DisableMouseCapture, LeaveAlternateScreen);
+        let _ = execute!(
+            out,
+            PopKeyboardEnhancementFlags,
+            Show,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = terminal::disable_raw_mode();
         let _ = out.flush();
     }
@@ -1256,11 +1342,29 @@ impl Live {
         let main_w = cols - panel_w;
         let mut out = std::io::stdout();
 
+        // ---- input area geometry: the prompt label, then the wrapped buffer.
+        // Continuation rows are indented under the first one, and one cell is
+        // kept free on the right for the cursor.
+        let prompt_label = format!("{prompt} ");
+        let prompt_w = display_width(&prompt_label);
+        let text_w = main_w.saturating_sub(prompt_w + 1).max(8);
+        let shown_input = if self.secret_input {
+            // never echo a secret: show stars instead
+            let n = self.input.buf.chars().count();
+            let at = self.input.buf[..self.input.cursor.min(self.input.buf.len())].chars().count();
+            InputState { buf: "*".repeat(n), cursor: at }
+        } else {
+            self.input.clone()
+        };
+        let (input_lines, cur_row, cur_col) = input_rows(&shown_input, text_w);
+        let input_h = input_lines.len().min(INPUT_MAX_ROWS).min(rows.saturating_sub(7).max(1));
+        let input_top = input_window_start(input_lines.len(), cur_row, input_h);
+
         let (box_h, approval_lines) = frame_layout_with_popup(
             main_w,
             rows,
             approval,
-            self.completion_popup_h() + self.picker_popup_h(rows),
+            self.completion_popup_h() + self.picker_popup_h(rows) + (input_h - 1),
         );
         let inner_w = main_w.saturating_sub(2);
         let inner_h = box_h.saturating_sub(2);
@@ -1383,7 +1487,7 @@ impl Live {
             String::new()
         };        queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
         queue!(out, Print(self.dim(&truncate_display(&status, main_w))))?;
-        let hint = if spinning { "" } else { "PgUp/PgDn scroll · /help · Ctrl-C" };
+        let hint = if spinning { "" } else { "Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-C" };
         let hint = truncate_display(hint, main_w);
         let hint_x = main_w.saturating_sub(display_width(&hint));
         if !hint.is_empty() {
@@ -1403,27 +1507,28 @@ impl Live {
             y += self.picker_popup_h(rows) as u16;
         }
 
-        // ---- input line
-        queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
-        let label = format!("{prompt} ");
-        let label_w = display_width(&label);
-        let avail = main_w.saturating_sub(label_w + 1).max(8);
-        let (shown_text, cursor_col) = visible_slice(&self.input, avail);
-        let (shown_text, cursor_col) = if self.secret_input {
-            // never echo a secret: show dots instead
-            let n = display_width(&shown_text).min(avail);
-            ("*".repeat(n), n)
-        } else {
-            (shown_text, cursor_col)
-        };
-        queue!(out, Print(self.sgr("36", &label)), Print(&shown_text))?;
-        let cx = (label_w + cursor_col).min(main_w.saturating_sub(1));
-        queue!(out, MoveTo(cx as u16, y), Show)?;
-
-        // ---- right-hand panel: live model, permission mode, command options
+        // ---- right-hand panel: live model, permission mode, command options.
+        // Painted before the input so the terminal cursor ends up in the input.
         if panel_w > 0 {
             self.draw_panel(&mut out, main_w as u16, panel_w, rows.saturating_sub(1))?;
         }
+
+        // ---- input area (grows up to INPUT_MAX_ROWS, then scrolls with the cursor)
+        for (i, line) in input_lines.iter().skip(input_top).take(input_h).enumerate() {
+            let row_y = y + i as u16;
+            // The frame was cleared above; do not clear to the end of the row
+            // here or the side panel next to the input loses its borders.
+            queue!(out, MoveTo(0, row_y))?;
+            if i == 0 {
+                queue!(out, Print(self.sgr("36", &prompt_label)))?;
+            } else {
+                queue!(out, Print(" ".repeat(prompt_w)))?;
+            }
+            queue!(out, Print(line))?;
+        }
+        let cx = (prompt_w + cur_col).min(main_w.saturating_sub(1));
+        let cy = y + cur_row.saturating_sub(input_top) as u16;
+        queue!(out, MoveTo(cx as u16, cy), Show)?;
 
         out.flush()?;
         Ok(())
@@ -1440,18 +1545,26 @@ impl Live {
         let interior_w = width.saturating_sub(2);
         let interior_h = height.saturating_sub(2);
         let lines = sidebar_lines(&self.transcript.status(), interior_w, interior_h);
-        let top = format!("╭─{}{}", " status ", "─".repeat(width.saturating_sub(10)));
-        let bottom = format!("╰{}╯", "─".repeat(width.saturating_sub(2)));
+        let title = truncate_display(" status ", interior_w.saturating_sub(1));
+        let top = format!(
+            "╭─{}{}╮",
+            title,
+            "─".repeat(interior_w.saturating_sub(display_width(&title) + 1))
+        );
+        let bottom = format!("╰{}╯", "─".repeat(interior_w));
 
         queue!(out, MoveTo(x, 1), Print(self.dim(&top)))?;
-        for (i, line) in lines.iter().enumerate() {
+        // Every interior row gets both side borders, also the empty ones below
+        // the content, so the box is closed all the way down.
+        for i in 0..interior_h {
             let y = 2 + i as u16;
-            let label = matches!(line.as_str(), "model" | "permission" | "commands");
+            let line = lines.get(i).map(String::as_str).unwrap_or("");
+            let label = matches!(line, "model" | "permission" | "commands");
             queue!(
                 out,
                 MoveTo(x, y),
                 Print(self.dim("│")),
-                Print(if label { self.dim(line) } else { line.clone() }),
+                Print(if label { self.dim(line) } else { line.to_string() }),
                 Print(" ".repeat(interior_w.saturating_sub(display_width(line)))),
                 Print(self.dim("│"))
             )?;
@@ -1541,6 +1654,16 @@ impl Live {
                                 (KeyCode::Char('d'), KeyModifiers::CONTROL) if self.input.buf.is_empty() => {
                                     return Ok(PromptResult::Eof);
                                 }
+                                // Shift+Enter (terminals with the kitty keyboard
+                                // protocol), Alt+Enter and Ctrl+J add a line break.
+                                (KeyCode::Enter, m) if m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                                    self.input.insert('\n');
+                                    self.completion.refresh(&self.input.buf);
+                                }
+                                (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                                    self.input.insert('\n');
+                                    self.completion.refresh(&self.input.buf);
+                                }
                                 (KeyCode::Enter, _) => {
                                     // Enter runs the highlighted command by bare name: the
                                     // `[name]`/`<path>` placeholders are hints, not arguments.
@@ -1571,13 +1694,38 @@ impl Live {
                                     self.input.backspace();
                                     self.completion.refresh(&self.input.buf);
                                 }
+                                (KeyCode::Delete, _) => {
+                                    self.input.delete();
+                                    self.completion.refresh(&self.input.buf);
+                                }
                                 (KeyCode::Left, _) => self.input.left(),
                                 (KeyCode::Right, _) => self.input.right(),
+                                (KeyCode::Char('a'), KeyModifiers::CONTROL) => self.input.line_start(),
+                                (KeyCode::Char('e'), KeyModifiers::CONTROL) => self.input.line_end(),
+                                // Home/End move within the typed text; on an empty
+                                // input they keep their scroll meaning.
+                                (KeyCode::Home, KeyModifiers::NONE) if !self.input.buf.is_empty() => {
+                                    self.input.line_start()
+                                }
+                                (KeyCode::End, KeyModifiers::NONE) if !self.input.buf.is_empty() => {
+                                    self.input.line_end()
+                                }
+                                // Plain ↑/↓ move between input lines; at the first/last
+                                // line (or on one-line input) they scroll the log.
+                                (KeyCode::Up, KeyModifiers::NONE) if self.input.up() => {}
+                                (KeyCode::Down, KeyModifiers::NONE) if self.input.down() => {}
                                 (KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End, _) => {
                                     self.handle_scroll_key(code, modifiers);
                                 }
                                 _ => {}
                             }
+                            self.draw(prompt, approval)?;
+                        }
+                        Event::Paste(text) => {
+                            // Bracketed paste: keep line breaks instead of
+                            // submitting at the first one.
+                            self.input.insert_str(&text);
+                            self.completion.refresh(&self.input.buf);
                             self.draw(prompt, approval)?;
                         }
                         Event::Mouse(m) => {
@@ -1806,38 +1954,52 @@ fn approval_prompt(buf: &str) -> String {
     format!("Allow? [y/N] › {buf}")
 }
 
-/// Slice of the input buffer that keeps the cursor on screen.
-fn visible_slice(input: &InputState, avail: usize) -> (String, usize) {
-    let buf = &input.buf;
-    let cursor = input.cursor.min(buf.len());
-    if display_width(buf) <= avail {
-        return (buf.clone(), display_width(&buf[..cursor]));
-    }
-    let before = &buf[..cursor];
-    // Walk backwards from the cursor to find the visible start.
-    let mut start = before.len();
-    let mut w = 0usize;
-    for (i, ch) in before.char_indices().rev() {
-        let cw = ch.width().unwrap_or(1);
-        if w + cw > avail.saturating_sub(1) {
-            break;
+/// Most rows the input area grows to before it scrolls.
+const INPUT_MAX_ROWS: usize = 8;
+
+/// Wrap the input at `width` cells (breaking on `\n` too) and return the rows
+/// plus the cursor's `(row, col)`. The cursor may sit one cell past the last
+/// character of a row; callers leave that cell free.
+fn input_rows(input: &InputState, width: usize) -> (Vec<String>, usize, usize) {
+    let width = width.max(1);
+    let cursor = input.cursor.min(input.buf.len());
+    let mut rows = vec![String::new()];
+    let mut cells = 0usize;
+    let mut at = (0usize, 0usize);
+    for (i, ch) in input.buf.char_indices() {
+        if i == cursor {
+            at = (rows.len() - 1, cells);
         }
-        w += cw;
-        start = i;
-    }
-    // Grow forward from the cursor while there is room.
-    let mut end = cursor;
-    let mut w2 = w;
-    for (i, ch) in buf[cursor..].char_indices() {
-        let cw = ch.width().unwrap_or(1);
-        if w2 + cw > avail.saturating_sub(1) {
-            break;
+        if ch == '\n' {
+            rows.push(String::new());
+            cells = 0;
+            continue;
         }
-        w2 += cw;
-        end = cursor + i + ch.len_utf8();
+        let w = ch.width().unwrap_or(1);
+        if cells + w > width && cells > 0 {
+            rows.push(String::new());
+            cells = 0;
+            if i == cursor {
+                at = (rows.len() - 1, 0);
+            }
+        }
+        rows.last_mut().unwrap().push(ch);
+        cells += w;
     }
-    let cursor_col = display_width(&buf[start..cursor]);
-    (buf[start..end].to_string(), cursor_col)
+    if cursor >= input.buf.len() {
+        at = (rows.len() - 1, cells);
+    }
+    (rows, at.0, at.1)
+}
+
+/// First row of the `max`-row window that keeps `cursor_row` visible.
+fn input_window_start(total: usize, cursor_row: usize, max: usize) -> usize {
+    let max = max.max(1);
+    if total <= max {
+        0
+    } else {
+        cursor_row.saturating_sub(max - 1).min(total - max)
+    }
 }
 
 #[cfg(test)]
@@ -2217,15 +2379,50 @@ mod tests {
     }
 
     #[test]
-    fn visible_slice_keeps_cursor_on_screen() {
+    fn input_rows_wrap_and_track_the_cursor() {
         let mut s = InputState::default();
-        for ch in "0123456789".chars() {
-            s.insert(ch);
-        }
-        let (text, col) = visible_slice(&s, 5);
-        assert!(display_width(&text) <= 5);
-        assert_eq!(col, display_width(&text), "cursor at end of visible tail");
-        assert!(text.ends_with('9'));
+        s.insert_str("abcdef\r\nxy");
+        assert_eq!(s.buf, "abcdef\nxy");
+        let (rows, r, c) = input_rows(&s, 4);
+        assert_eq!(rows, vec!["abcd", "ef", "xy"]);
+        assert_eq!((r, c), (2, 2), "cursor after the last character");
+        s.cursor = 4; // before 'e'
+        let (_, r, c) = input_rows(&s, 4);
+        assert_eq!((r, c), (1, 0));
+        s.cursor = 6; // on the newline, end of "ef"
+        let (_, r, c) = input_rows(&s, 4);
+        assert_eq!((r, c), (1, 2));
+        let (rows, r, c) = input_rows(&InputState::default(), 4);
+        assert_eq!((rows, r, c), (vec![String::new()], 0, 0));
+    }
+
+    #[test]
+    fn input_window_keeps_cursor_row_visible() {
+        assert_eq!(input_window_start(3, 2, 8), 0);
+        assert_eq!(input_window_start(20, 0, 8), 0);
+        assert_eq!(input_window_start(20, 15, 8), 8);
+        assert_eq!(input_window_start(20, 19, 8), 12);
+    }
+
+    #[test]
+    fn input_moves_between_lines_keeping_the_column() {
+        let mut s = InputState::default();
+        s.insert_str("hello\nab\nworld");
+        assert!(!s.down(), "already on the last line");
+        assert!(s.up());
+        assert_eq!(&s.buf[s.cursor..], "\nworld", "column clamped to the short line");
+        assert!(s.up());
+        assert_eq!(&s.buf[s.cursor..], "llo\nab\nworld", "column 2 kept on the long line");
+        assert!(!s.up(), "first line");
+        s.line_start();
+        assert_eq!(s.cursor, 0);
+        s.line_end();
+        assert_eq!(s.cursor, 5);
+        assert!(s.down());
+        assert_eq!(s.cursor, 8, "end of \"ab\"");
+        s.cursor = 0;
+        s.delete();
+        assert_eq!(s.buf, "ello\nab\nworld");
     }
 
     #[test]
