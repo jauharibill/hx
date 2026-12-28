@@ -109,6 +109,20 @@ impl Store {
         Ok(id)
     }
 
+    /// A `cli:chat-N` key that is not in the store yet: the lowest free number,
+    /// never returning `exclude` (the session being left) so a deleted session
+    /// is not handed straight back.
+    pub fn new_chat_key(&self, exclude: Option<&str>) -> Result<String> {
+        let mut n = 1usize;
+        loop {
+            let cand = format!("cli:chat-{n}");
+            if exclude != Some(cand.as_str()) && !self.exists(&cand)? {
+                return Ok(cand);
+            }
+            n += 1;
+        }
+    }
+
     pub fn model_for(&self, session_id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -351,6 +365,24 @@ mod tests {
         let loaded = store.load(&sid).unwrap();
         assert_eq!(loaded.len(), 2);
         assert_eq!(serde_json::to_string(&loaded).unwrap(), serde_json::to_string(&compacted).unwrap());
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn new_chat_key_hands_out_the_lowest_free_key() {
+        let db = std::env::temp_dir().join(format!("hx-session-{}.db", uuid::Uuid::new_v4()));
+        let mut store = Store::open(&db).unwrap();
+        assert_eq!(store.new_chat_key(None).unwrap(), "cli:chat-1");
+        store.session_id("cli:chat-1", "m").unwrap();
+        assert_eq!(store.new_chat_key(None).unwrap(), "cli:chat-2");
+        store.session_id("cli:chat-2", "m").unwrap();
+        store.session_id("cli:chat-3", "m").unwrap();
+        // a freed number is reused, so keys stay short
+        store.delete("cli:chat-2").unwrap();
+        assert_eq!(store.new_chat_key(None).unwrap(), "cli:chat-2");
+        // the session being left is never handed straight back
+        assert_eq!(store.new_chat_key(Some("cli:chat-2")).unwrap(), "cli:chat-4");
         drop(store);
         let _ = std::fs::remove_file(&db);
     }
