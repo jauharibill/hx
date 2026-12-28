@@ -1441,7 +1441,7 @@ impl Live {
     /// Draw the list picker popup (model / provider selection).
     fn draw_picker_popup(
         &self,
-        out: &mut std::io::Stdout,
+        out: &mut Vec<u8>,
         top: u16,
         cols: usize,
         max: usize,
@@ -1490,7 +1490,7 @@ impl Live {
         Ok(())
     }
 
-    fn draw_completion(&self, out: &mut std::io::Stdout, top: u16, cols: usize) -> Result<()> {
+    fn draw_completion(&self, out: &mut Vec<u8>, top: u16, cols: usize) -> Result<()> {
         let rows = self.completion.visible();
         if rows.is_empty() {
             return Ok(());
@@ -1544,7 +1544,13 @@ impl Live {
         let rows = rows.max(10) as usize;
         let panel_w = panel_width(cols);
         let main_w = cols - panel_w;
-        let mut out = std::io::stdout();
+        // Compose the whole frame in memory and hand it to the terminal in one
+        // write, wrapped in a synchronized update with the cursor hidden.
+        // Writing straight to stdout flushed partial frames (LineWriter spills
+        // every ~1 KiB), so the cleared screen and a jumping cursor flashed
+        // mid-repaint while the agent streamed.
+        let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
+        queue!(out, terminal::BeginSynchronizedUpdate, Hide)?;
 
         // ---- input area geometry: the prompt label, then the wrapped buffer.
         // Continuation rows are indented under the first one, and one cell is
@@ -1733,16 +1739,18 @@ impl Live {
         }
         let cx = (prompt_w + cur_col).min(main_w.saturating_sub(1));
         let cy = y + cur_row.saturating_sub(input_top) as u16;
-        queue!(out, MoveTo(cx as u16, cy), Show)?;
+        queue!(out, MoveTo(cx as u16, cy), Show, terminal::EndSynchronizedUpdate)?;
 
-        out.flush()?;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&out)?;
+        stdout.flush()?;
         Ok(())
     }
 
     /// Paint the right-hand panel (model / permission / commands).
     fn draw_panel(
         &self,
-        out: &mut std::io::Stdout,
+        out: &mut Vec<u8>,
         x: u16,
         width: usize,
         height: usize,
