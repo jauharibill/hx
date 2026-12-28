@@ -8,7 +8,7 @@ pub const DEFAULT_CONFIG: &str = r#"# Helix (hx) — a Hermes alternative built 
 # Default model. Any OpenAI-compatible endpoint works (LiteLLM, OpenRouter,
 # DeepSeek, Groq, Ollama, aswap proxy, ...).
 [model]
-provider = "openai_compat"          # openai_compat | anthropic
+provider = "openai_compat"          # openai_compat | anthropic | a [[custom_providers]] name
 model = "claude-opus-5-5"
 base_url = "http://127.0.0.1:8787/v1"
 api_key = ""
@@ -95,6 +95,21 @@ max_file_bytes = 16384              # per file; longer files are clipped
 # enabled_tools = []
 # disabled_tools = []
 
+# Named providers: reusable base_url + key + dialect, referenced by name from
+# [model] or a [[preset]] (`provider = "aswap"`). `dialect` is the wire
+# protocol: openai_compat | anthropic. [model].base_url / api_key /
+# api_key_env only override the entry while non-empty; stream_usage comes
+# from the entry. `models` is an optional hint list shown in the pickers.
+# Manage them with `hx providers` (list / add / remove) or `hx connect`.
+# [[custom_providers]]
+# name = "aswap"
+# dialect = "openai_compat"
+# base_url = "http://127.0.0.1:8787/v1"
+# api_key = ""
+# api_key_env = "ASWAP_PROXY_TOKEN"
+# models = ["round-robin"]
+# stream_usage = true
+
 # Named models: `hx run --model opus`, `/model opus` in chat.
 # [[preset]]
 # name = "opus"
@@ -116,6 +131,12 @@ max_file_bytes = 16384              # per file; longer files are clipped
 # model = "gpt-5"
 # base_url = "https://api.openai.com/v1"
 # api_key_env = "OPENAI_API_KEY"
+#
+# # a preset can reuse a named provider instead of repeating url + key
+# [[preset]]
+# name = "proxy"
+# provider = "aswap"
+# model = "round-robin"
 "#;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -131,6 +152,7 @@ pub struct Config {
     pub agents: AgentsSection,
     pub mcp: McpSection,
     pub preset: Vec<Preset>,
+    pub custom_providers: Vec<CustomProvider>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,6 +175,97 @@ pub struct Preset {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
+}
+
+/// Built-in provider names; `[model].provider` and `[[preset]].provider` may
+/// use these, or the `name` of a `[[custom_providers]]` entry.
+pub const BUILTIN_PROVIDERS: &[&str] = &["openai_compat", "anthropic"];
+
+/// A named, reusable provider: base url, key and dialect in one place,
+/// referenced from `[model]` or a `[[preset]]` by `name`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomProvider {
+    /// Unique id, `[a-z0-9_-]+`; built-in names are reserved.
+    pub name: String,
+    /// Wire protocol: `openai_compat` | `anthropic`.
+    pub dialect: String,
+    pub base_url: String,
+    /// Literal key (kept private); `api_key_env` is used when this is empty.
+    pub api_key: String,
+    /// Env var holding the key.
+    pub api_key_env: String,
+    /// Optional model ids shown in the pickers.
+    pub models: Vec<String>,
+    /// Send `stream_options.include_usage`; some proxies reject it.
+    pub stream_usage: bool,
+}
+
+impl Default for CustomProvider {
+    fn default() -> Self {
+        CustomProvider {
+            name: String::new(),
+            dialect: "openai_compat".into(),
+            base_url: String::new(),
+            api_key: String::new(),
+            api_key_env: String::new(),
+            models: Vec::new(),
+            stream_usage: true,
+        }
+    }
+}
+
+impl CustomProvider {
+    /// Check the entry on its own: name format, reserved/duplicate names, known dialect.
+    pub fn validate(&self, existing: &[CustomProvider]) -> Result<()> {
+        let name = self.name.trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-') {
+            bail!("invalid provider name `{}` (use [a-z0-9_-]+)", self.name);
+        }
+        if BUILTIN_PROVIDERS.contains(&name) {
+            bail!("`{name}` is a built-in provider name and cannot be used for a custom provider");
+        }
+        if existing.iter().any(|c| c.name == name) {
+            bail!("a custom provider named `{name}` already exists");
+        }
+        match builtin_dialect(&self.dialect) {
+            Some(_) => Ok(()),
+            None => bail!("unknown dialect `{}` for provider `{name}` (use openai_compat or anthropic)", self.dialect),
+        }
+    }
+
+    /// Effective key: literal value, else the named env var, else empty. Never printed.
+    pub fn key(&self) -> String {
+        if !self.api_key.is_empty() {
+            return self.api_key.clone();
+        }
+        if self.api_key_env.is_empty() {
+            return String::new();
+        }
+        std::env::var(&self.api_key_env).unwrap_or_default()
+    }
+
+    /// Describe the key source without touching the value.
+    pub fn key_state(&self) -> &'static str {
+        if !self.api_key.is_empty() {
+            "set"
+        } else if self.api_key_env.is_empty() {
+            "missing"
+        } else if std::env::var(&self.api_key_env).ok().filter(|v| !v.is_empty()).is_some() {
+            "from env"
+        } else {
+            "env not set"
+        }
+    }
+}
+
+/// Built-in names, plus the legacy aliases `hx` has always accepted.
+fn builtin_dialect(name: &str) -> Option<&'static str> {
+    match name.trim() {
+        "openai_compat" | "openai" | "custom" => Some("openai_compat"),
+        "anthropic" => Some("anthropic"),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -446,6 +559,7 @@ impl Config {
         let mut base = ResolvedModel {
             name: self.model.model.clone(),
             provider: self.model.provider.clone(),
+            provider_name: self.model.provider.trim().to_string(),
             model: self.model.model.clone(),
             base_url: self.model.base_url.clone(),
             api_key: self.model.api_key.clone(),
@@ -456,7 +570,11 @@ impl Config {
             if let Some(p) = self.preset.iter().find(|p| p.name == want) {
                 base.name = p.name.clone();
                 if let Some(v) = &p.provider {
-                    base.provider = v.clone();
+                    // An empty preset provider inherits the [model] provider.
+                    if !v.trim().is_empty() {
+                        base.provider = v.clone();
+                        base.provider_name = v.trim().to_string();
+                    }
                 }
                 if let Some(v) = &p.model {
                     base.model = v.clone();
@@ -478,8 +596,53 @@ impl Config {
                 base.model = want.to_string();
             }
         }
+        base.apply_provider(self)?;
         base.api_key = base.key();
         Ok(base)
+    }
+
+    /// Look up a `[[custom_providers]]` entry by name.
+    pub fn custom_provider(&self, name: &str) -> Option<&CustomProvider> {
+        self.custom_providers.iter().find(|c| c.name == name)
+    }
+
+    /// All names a `provider` field may take: built-ins plus the custom entries.
+    pub fn provider_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = BUILTIN_PROVIDERS.iter().map(|s| s.to_string()).collect();
+        for c in &self.custom_providers {
+            out.push(c.name.clone());
+        }
+        out
+    }
+
+    /// Insert or replace a `[[custom_providers]]` entry (validates name/dialect).
+    pub fn set_custom_provider(&mut self, entry: &CustomProvider) -> Result<()> {
+        let others: Vec<CustomProvider> = self
+            .custom_providers
+            .iter()
+            .filter(|c| c.name != entry.name)
+            .cloned()
+            .collect();
+        entry.validate(&others)?;
+        match self.custom_providers.iter_mut().find(|c| c.name == entry.name) {
+            Some(slot) => *slot = entry.clone(),
+            None => self.custom_providers.push(entry.clone()),
+        }
+        Ok(())
+    }
+
+    /// Remove a `[[custom_providers]]` entry. Any `[model]` or `[[preset]]`
+    /// that points at it would fail to resolve with the standard error.
+    pub fn remove_custom_provider(&mut self, name: &str) -> Result<()> {
+        if BUILTIN_PROVIDERS.contains(&name) {
+            bail!("`{name}` is a built-in provider and cannot be removed");
+        }
+        let before = self.custom_providers.len();
+        self.custom_providers.retain(|c| c.name != name);
+        if self.custom_providers.len() == before {
+            bail!("no custom provider named `{name}` (run `hx providers` to list them)");
+        }
+        Ok(())
     }
 
     pub fn telegram_token(&self) -> Result<String> {
@@ -510,7 +673,11 @@ impl Config {
 #[derive(Clone, Debug)]
 pub struct ResolvedModel {
     pub name: String,
+    /// Wire dialect: `openai_compat` or `anthropic`. All dispatch sites use this.
     pub provider: String,
+    /// The configured provider string: a built-in name, or the
+    /// `[[custom_providers]]` name that `provider` was resolved from.
+    pub provider_name: String,
     pub model: String,
     pub base_url: String,
     pub api_key: String,
@@ -519,6 +686,47 @@ pub struct ResolvedModel {
 }
 
 impl ResolvedModel {
+    /// Turn the configured provider into a dispatchable dialect. A name that is
+    /// not built-in must be a `[[custom_providers]]` entry; it supplies the
+    /// dialect, and the base url / key for any field left empty here.
+    fn apply_provider(&mut self, cfg: &Config) -> Result<()> {
+        let want = self.provider.trim().to_string();
+        if want.is_empty() {
+            self.provider = "openai_compat".into();
+            self.provider_name = "openai_compat".into();
+            return Ok(());
+        }
+        if let Some(d) = builtin_dialect(&want) {
+            self.provider = d.to_string();
+            return Ok(());
+        }
+        let cp = cfg.custom_provider(&want).ok_or_else(|| {
+            let names = cfg.provider_names().iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+            anyhow!("unknown provider `{want}` — expected one of {names}; add one with a [[custom_providers]] entry or `hx providers add`")
+        })?;
+        let dialect = match builtin_dialect(&cp.dialect) {
+            Some(d) => d,
+            None if cp.dialect.trim().is_empty() => "openai_compat",
+            None => bail!(
+                "provider `{want}` has unknown dialect `{}` (use openai_compat or anthropic)",
+                cp.dialect
+            ),
+        };
+        if self.base_url.trim().is_empty() {
+            self.base_url = cp.base_url.clone();
+        }
+        if self.api_key.trim().is_empty() && self.api_key_env.trim().is_empty() {
+            self.api_key = cp.api_key.clone();
+        }
+        if self.api_key_env.trim().is_empty() {
+            self.api_key_env = cp.api_key_env.clone();
+        }
+        // include_usage is a property of the endpoint, so the entry decides it.
+        self.stream_usage = cp.stream_usage;
+        self.provider = dialect.to_string();
+        Ok(())
+    }
+
     fn key(&self) -> String {
         if !self.api_key.is_empty() {
             return self.api_key.clone();
@@ -534,7 +742,12 @@ impl ResolvedModel {
     }
 
     pub fn describe(&self) -> String {
-        format!("{} ({}, {} @ {})", self.name, self.provider, self.model, self.base_url)
+        let provider = if self.provider_name.is_empty() || self.provider_name == self.provider {
+            self.provider.clone()
+        } else {
+            format!("{} → {}", self.provider_name, self.provider)
+        };
+        format!("{} ({}, {} @ {})", self.name, provider, self.model, self.base_url)
     }
 
     /// Same provider/base/key, different raw model id (e.g. picked from /models).
@@ -605,6 +818,9 @@ mod tests {
         assert!(c.skills.extra_dirs.is_empty());
         assert!(c.mcp.servers.is_empty());
         assert_eq!(c.guardrails.mode, PermissionMode::Permission);
+        assert_eq!(c.limits.bash_timeout_secs, 180);
+        let template: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert_eq!(template.limits.bash_timeout_secs, 180);
     }
 
     #[test]
@@ -762,5 +978,193 @@ enabled = false
         assert_eq!(loaded.preset.len(), 1);
         assert_eq!(loaded.preset[0].name, "fast");
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn config_with_aswap_custom_provider() -> Config {
+        toml::from_str(
+            r#"
+[model]
+provider = "aswap"
+model = "round-robin"
+base_url = ""
+api_key = ""
+api_key_env = ""
+
+[[custom_providers]]
+name = "aswap"
+dialect = "anthropic"
+base_url = "http://127.0.0.1:8787/v1"
+api_key = "literal-key"
+api_key_env = "HX_TEST_ASWAP_KEY"
+models = ["round-robin"]
+stream_usage = false
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resolve_custom_provider_supplies_dialect_base_and_key() {
+        let c = config_with_aswap_custom_provider();
+        let r = c.resolve(None).unwrap();
+        assert_eq!(r.provider, "anthropic", "the dialect comes from the entry");
+        assert_eq!(r.provider_name, "aswap");
+        assert_eq!(r.base_url, "http://127.0.0.1:8787/v1");
+        assert_eq!(r.api_key, "literal-key");
+        assert!(!r.stream_usage, "stream_usage comes from the entry");
+        assert!(r.describe().contains("aswap"));
+    }
+
+    #[test]
+    fn custom_provider_key_env_is_used_when_literal_is_empty() {
+        let mut c = config_with_aswap_custom_provider();
+        c.custom_providers[0].api_key.clear();
+        std::env::set_var("HX_TEST_ASWAP_KEY", "env-key");
+        let r = c.resolve(None).unwrap();
+        assert_eq!(r.api_key, "env-key");
+    }
+
+    #[test]
+    fn custom_provider_fields_do_not_override_explicit_model_values() {
+        // Non-empty [model].base_url / api_key win over the entry (by the rule).
+        let mut c = config_with_aswap_custom_provider();
+        c.model.base_url = "http://other/v1".into();
+        c.model.api_key = "model-key".into();
+        let r = c.resolve(None).unwrap();
+        assert_eq!(r.base_url, "http://other/v1");
+        assert_eq!(r.api_key, "model-key");
+    }
+
+    #[test]
+    fn unknown_provider_lists_builtins_and_custom_names() {
+        let mut c = config_with_aswap_custom_provider();
+        c.model.provider = "nope".into();
+        let err = c.resolve(None).unwrap_err().to_string();
+        assert!(err.contains("`nope`"), "{err}");
+        assert!(err.contains("`openai_compat`"), "{err}");
+        assert!(err.contains("`anthropic`"), "{err}");
+        assert!(err.contains("`aswap`"), "{err}");
+        assert!(err.contains("custom_providers"), "{err}");
+    }
+
+    #[test]
+    fn preset_can_point_at_a_custom_provider() {
+        let c: Config = toml::from_str(
+            r#"
+[model]
+provider = "openai_compat"
+model = "default-model"
+base_url = ""
+api_key = ""
+
+[[custom_providers]]
+name = "myco"
+dialect = "anthropic"
+base_url = "https://myco.example"
+
+[[preset]]
+name = "myco-fast"
+provider = "myco"
+model = "fast-1"
+"#,
+        )
+        .unwrap();
+        let r = c.resolve(Some("myco-fast")).unwrap();
+        assert_eq!(r.provider, "anthropic");
+        assert_eq!(r.provider_name, "myco");
+        assert_eq!(r.base_url, "https://myco.example");
+        assert_eq!(r.model, "fast-1");
+        // The default model still resolves via the built-in.
+        let r2 = c.resolve(None).unwrap();
+        assert_eq!(r2.provider, "openai_compat");
+    }
+
+    #[test]
+    fn legacy_provider_aliases_still_resolve() {
+        let c: Config = toml::from_str(
+            r#"[model]
+provider = "custom"
+model = "m"
+base_url = "http://x/v1"
+"#,
+        )
+        .unwrap();
+        let r = c.resolve(None).unwrap();
+        assert_eq!(r.provider, "openai_compat");
+        assert_eq!(r.provider_name, "custom");
+    }
+
+    #[test]
+    fn save_roundtrips_custom_providers() {
+        let mut c = config_with_aswap_custom_provider();
+        c.custom_providers[0].models = vec!["a".into(), "b".into()];
+        c.custom_providers[0].stream_usage = false;
+        let path = std::env::temp_dir().join(format!("hx-cp-{}.toml", uuid::Uuid::new_v4()));
+        Config::save(&path, &c).unwrap();
+        let loaded = Config::load(Some(&path)).unwrap();
+        assert_eq!(loaded.custom_providers.len(), 1);
+        let e = &loaded.custom_providers[0];
+        assert_eq!(e.name, "aswap");
+        assert_eq!(e.dialect, "anthropic");
+        assert_eq!(e.base_url, "http://127.0.0.1:8787/v1");
+        assert_eq!(e.api_key, "literal-key");
+        assert_eq!(e.api_key_env, "HX_TEST_ASWAP_KEY");
+        assert_eq!(e.models, vec!["a".to_string(), "b".to_string()]);
+        assert!(!e.stream_usage);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn custom_provider_defaults_are_sane() {
+        let c: Config = toml::from_str(
+            r#"
+[[custom_providers]]
+name = "z"
+base_url = "http://z"
+"#,
+        )
+        .unwrap();
+        let e = &c.custom_providers[0];
+        assert_eq!(e.dialect, "openai_compat", "default dialect");
+        assert!(e.stream_usage, "default stream_usage");
+        assert!(e.api_key.is_empty());
+        assert!(e.api_key_env.is_empty());
+    }
+
+    #[test]
+    fn set_and_remove_custom_provider_validate() {
+        let mut c = Config::default();
+        let mut p = CustomProvider {
+            name: "aswap".into(),
+            dialect: "anthropic".into(),
+            base_url: "http://u".into(),
+            ..Default::default()
+        };
+        c.set_custom_provider(&p).unwrap();
+        assert_eq!(c.custom_providers.len(), 1);
+        // same name = update, not a duplicate
+        p.api_key = "new-key".into();
+        c.set_custom_provider(&p).unwrap();
+        assert_eq!(c.custom_providers.len(), 1);
+        assert_eq!(c.custom_providers[0].api_key, "new-key");
+        // validate() rejects a name that already exists
+        assert!(p.validate(&c.custom_providers).is_err());
+        // reserved / built-in name rejected
+        p.name = "anthropic".into();
+        assert!(c.set_custom_provider(&p).is_err());
+        // bad chars rejected
+        p.name = "Bad Name".into();
+        assert!(c.set_custom_provider(&p).is_err());
+        // unknown dialect rejected
+        p.name = "ok".into();
+        p.dialect = "bogus".into();
+        assert!(c.set_custom_provider(&p).is_err());
+        // remove works
+        assert!(c.remove_custom_provider("aswap").is_ok());
+        assert!(c.custom_providers.is_empty());
+        // removing a built-in is rejected
+        assert!(c.remove_custom_provider("anthropic").is_err());
+        // removing a missing custom provider is rejected
+        assert!(c.remove_custom_provider("ghost").is_err());
     }
 }
