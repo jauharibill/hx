@@ -434,6 +434,7 @@ impl Repl {
             self.current.with_model(arg)
         };
         self.current = next;
+        self.refresh_title();
         self.say(format!("model → {}", self.current.describe()));
     }
 
@@ -453,6 +454,7 @@ impl Repl {
                 };
                 if let Ok(r) = resolved {
                     self.current = r;
+                    self.refresh_title();
                 }
                 self.say_scoped(format!("connected · {}", self.current.describe()), Scope::System);
             }
@@ -539,6 +541,7 @@ impl Repl {
                 Ok(r) if !entry.preset.is_empty() => r,
                 _ => self.current.with_model(&entry.model),
             };
+            self.refresh_title();
             self.say_scoped(format!("model → {}", self.current.describe()), Scope::System);
         } else {
             self.say_scoped("cancelled", Scope::System);
@@ -679,18 +682,31 @@ impl Repl {
             self.switch_session(key).await?;
             return Ok(());
         }
-        let store = self.engine.store.lock().await;
-        let mut n = 1usize;
-        let key = loop {
-            let cand = format!("cli:chat-{n}");
-            if !store.exists(&cand)? {
-                break cand;
-            }
-            n += 1;
-        };
-        drop(store);
+        let key = self.next_free_chat_key(None).await?;
         self.switch_session(key).await?;
         Ok(())
+    }
+
+    /// Lowest unused `cli:chat-N` key, skipping `current` when given so a
+    /// deleted session is never handed straight back.
+    async fn next_free_chat_key(&self, current: Option<&str>) -> Result<String> {
+        let store = self.engine.store.lock().await;
+        let mut n = 1usize;
+        loop {
+            let cand = format!("cli:chat-{n}");
+            if current != Some(cand.as_str()) && !store.exists(&cand)? {
+                return Ok(cand);
+            }
+            n += 1;
+        }
+    }
+
+    /// Repaint the window title after a session or model change.
+    fn refresh_title(&mut self) {
+        if let Some(live) = self.live.as_mut() {
+            let title = format!("hx chat · {} · {}", self.key, self.current.describe());
+            live.set_title(title);
+        }
     }
 
     /// Point the REPL at another session key and refresh the UI.
@@ -699,10 +715,7 @@ impl Repl {
         self.pending_images.clear();
         self.pending_names.clear();
         self.sync_status();
-        if let Some(live) = self.live.as_mut() {
-            let title = format!("hx chat · {} · {}", self.key, self.current.describe());
-            live.set_title(title);
-        }
+        self.refresh_title();
         let (messages, turns) = {
             let store = self.engine.store.lock().await;
             match store.find(&self.key)? {
@@ -710,7 +723,9 @@ impl Repl {
                 None => (0, 0),
             }
         };
-        if messages == 0 {
+        if messages == 0 && previous == self.key {
+            self.say(format!("session → {} (empty — send a message to start it)", self.key));
+        } else if messages == 0 {
             self.say(format!("session → {} (new, was {})", self.key, previous));
         } else {
             self.say(format!(
@@ -754,10 +769,7 @@ impl Repl {
                         drop(store);
                         let previous = std::mem::replace(&mut self.key, target);
                         self.sync_status();
-                        if let Some(live) = self.live.as_mut() {
-                            let title = format!("hx chat · {} · {}", self.key, self.current.describe());
-                            live.set_title(title);
-                        }
+                        self.refresh_title();
                         self.say(format!("session renamed → {} (was {})", self.key, previous));
                     }
                     Err(e) => self.say_scoped(format!("rename failed: {e}"), Scope::Error),
@@ -797,7 +809,15 @@ impl Repl {
                 }
                 self.say(format!("session deleted · {target}"));
                 if target == self.key {
-                    self.switch_session("cli:default".to_string()).await?;
+                    // Land on cli:default (what a fresh `hx chat` opens); if
+                    // that is the key just deleted, take the lowest free one.
+                    let key = if target == "cli:default" {
+                        let current = self.key.clone();
+                        self.next_free_chat_key(Some(&current)).await?
+                    } else {
+                        "cli:default".to_string()
+                    };
+                    self.switch_session(key).await?;
                 }
                 Ok(())
             }
@@ -1114,48 +1134,25 @@ fn format_history(rows: &[(crate::model::Message, i64)]) -> Vec<(Scope, String)>
             crate::model::Role::User => Scope::User,
             crate::model::Role::Assistant => Scope::Assistant,
         };
-        let mut first = true;
-        let mut emit = |line: String, scope: Scope| {
-            out.push((scope, line));
-        };
         for part in &msg.parts {
             match part {
                 Part::Text { text } => {
                     for line in text.lines() {
-                        emit(line.to_string(), scope);
-                        first = false;
-                    }
-                    if text.trim().is_empty() && first {
-                        first = false;
+                        out.push((scope, line.to_string()));
                     }
                 }
-                Part::ToolUse { name, .. } => {
-                    emit(format!("→ {name}"), Scope::Tool);
-                    first = false;
-                }
+                Part::ToolUse { name, .. } => out.push((Scope::Tool, format!("→ {name}"))),
                 Part::ToolResult { content, is_error, .. } => {
                     let mark = if *is_error { "✗" } else { "✓" };
                     let flat = content.split_whitespace().collect::<Vec<_>>().join(" ");
-                    emit(format!("{mark} {}", clip_line(&flat, 100)), Scope::Tool);
-                    first = false;
+                    let flat = crate::session::clip_chars(&flat, 100);
+                    out.push((Scope::Tool, format!("{mark} {flat}")));
                 }
-                Part::Image { .. } => {
-                    emit("[image]".to_string(), Scope::Tool);
-                    first = false;
-                }
+                Part::Image { .. } => out.push((Scope::Tool, "[image]".to_string())),
             }
         }
-        let _ = first;
     }
     out
-}
-
-fn clip_line(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
-    format!("{cut}…")
 }
 
 fn fmt_count(n: i64) -> String {
