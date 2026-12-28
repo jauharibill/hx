@@ -469,6 +469,16 @@ fn frame_layout(cols: usize, rows: usize, approval: Option<&str>) -> (usize, Vec
     frame_layout_with_popup(cols, rows, approval, 0)
 }
 
+/// Rows available for the list picker in a terminal `rows` tall. The frame
+/// keeps the header, the status line and the input line (3 rows), plus at
+/// least a 2-row log box when there is room, so the picker shrinks instead of
+/// being painted off-screen.
+fn picker_rows_for(rows: usize, want: usize) -> usize {
+    // 1 header + 1 status + 1 input + 2 box borders + 2 picker borders = 7
+    let cap = rows.saturating_sub(7).min(POPUP_ROWS);
+    want.min(cap)
+}
+
 /// Same as [`frame_layout`], but reserving `popup_h` rows for the completion
 /// popup above the input line.
 fn frame_layout_with_popup(
@@ -911,13 +921,34 @@ impl Picker {
         }
     }
 
-    /// Rows to draw: (text, is_selected).
+    /// Rows to draw: (text, is_selected), at most `max`.
+    #[cfg(test)]
     pub fn visible(&self) -> Vec<(String, bool)> {
+        self.visible_in(POPUP_ROWS)
+    }
+
+    /// Rows to draw when the popup can be at most `max` rows tall. The window
+    /// is shifted so the highlight stays in view even when the terminal is
+    /// shorter than [`POPUP_ROWS`].
+    pub fn visible_in(&self, max: usize) -> Vec<(String, bool)> {
+        if max == 0 || self.items.is_empty() {
+            return Vec::new();
+        }
+        let mut offset = self.offset;
+        if self.selected < offset {
+            offset = self.selected;
+        } else if self.selected >= offset + max {
+            offset = self.selected + 1 - max;
+        }
+        let max_offset = self.items.len().saturating_sub(max);
+        if offset > max_offset {
+            offset = max_offset;
+        }
         self.items
             .iter()
             .enumerate()
-            .skip(self.offset)
-            .take(POPUP_ROWS)
+            .skip(offset)
+            .take(max)
             .map(|(i, t)| (t.clone(), i == self.selected))
             .collect()
     }
@@ -1089,7 +1120,7 @@ impl Live {
         self.draw(prompt, None)
     }
 
-    /// Number of rows the completion popup needs (0 when closed).
+    /// Number of rows the slash-command popup needs (0 when closed).
     fn completion_popup_h(&self) -> usize {
         if self.completion.is_open() {
             // border + visible rows + border
@@ -1099,11 +1130,34 @@ impl Live {
         }
     }
 
-    /// Draw the slash-command popup above the input line.
+    /// Item rows the list picker can show in a terminal `rows` tall (0 when
+    /// closed). Reserved in the frame layout, or the picker paints over the
+    /// status/input lines and the screen looks empty while it is open.
+    fn picker_rows(&self, rows: usize) -> usize {
+        match &self.picker_state {
+            Some(p) if !p.items.is_empty() => picker_rows_for(rows, p.items.len()),
+            _ => 0,
+        }
+    }
+
+    /// Number of rows the picker popup needs, borders included.
+    fn picker_popup_h(&self, rows: usize) -> usize {
+        match self.picker_rows(rows) {
+            0 => 0,
+            n => n + 2,
+        }
+    }
+
     /// Draw the list picker popup (model / provider selection).
-    fn draw_picker_popup(&self, out: &mut std::io::Stdout, top: u16, cols: usize) -> Result<()> {
+    fn draw_picker_popup(
+        &self,
+        out: &mut std::io::Stdout,
+        top: u16,
+        cols: usize,
+        max: usize,
+    ) -> Result<()> {
         let Some(picker) = &self.picker_state else { return Ok(()) };
-        if picker.items.is_empty() {
+        if picker.items.is_empty() || max == 0 {
             return Ok(());
         }
         let title = format!(
@@ -1118,7 +1172,7 @@ impl Live {
             format!("╭─{}{}╮", label, "─".repeat(dashes))
         };
         queue!(out, MoveTo(0, top), Print(self.dim(&border(&title))))?;
-        for (i, (text, selected)) in picker.visible().iter().enumerate() {
+        for (i, (text, selected)) in picker.visible_in(max).iter().enumerate() {
             let y = top + 1 + i as u16;
             queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
             let marker = if *selected { "▸" } else { " " };
@@ -1135,6 +1189,14 @@ impl Live {
                 queue!(out, MoveTo(1, y), Print(&clipped))?;
             }
         }
+        let rows = picker.visible_in(max);
+        let rows = rows.len();
+        let bottom = top + rows as u16 + 1;
+        queue!(
+            out,
+            MoveTo(0, bottom),
+            Print(self.dim(&format!("╰{}╯", "─".repeat(cols.saturating_sub(2)))))
+        )?;
         Ok(())
     }
 
@@ -1198,7 +1260,7 @@ impl Live {
             main_w,
             rows,
             approval,
-            self.completion_popup_h(),
+            self.completion_popup_h() + self.picker_popup_h(rows),
         );
         let inner_w = main_w.saturating_sub(2);
         let inner_h = box_h.saturating_sub(2);
@@ -1337,8 +1399,8 @@ impl Live {
 
         // ---- list picker popup (model / provider selection)
         if self.picker_state.as_ref().map(|p| !p.items.is_empty()).unwrap_or(false) {
-            self.draw_picker_popup(&mut out, y, main_w)?;
-            y += POPUP_ROWS as u16 + 2;
+            self.draw_picker_popup(&mut out, y, main_w, self.picker_rows(rows))?;
+            y += self.picker_popup_h(rows) as u16;
         }
 
         // ---- input line
@@ -2101,6 +2163,57 @@ mod tests {
         let (box_h, lines) = frame_layout_with_popup(80, 24, None, 8);
         assert!(box_h + 8 + 3 <= 24, "box={box_h}");
         assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn frame_layout_reserves_picker_rows() {
+        // The list picker must fit above the input line together with the log
+        // box, otherwise it is painted past the bottom of the screen.
+        for rows in 10..40usize {
+            for items in [1usize, 3, 6, 40] {
+                let picker_h = match picker_rows_for(rows, items) {
+                    0 => 0,
+                    n => n + 2,
+                };
+                let (box_h, _) = frame_layout_with_popup(80, rows, None, picker_h);
+                assert!(
+                    box_h + picker_h + 3 <= rows,
+                    "rows={rows} items={items} box={box_h} picker={picker_h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn picker_rows_shrink_on_short_terminals() {
+        // Never more than POPUP_ROWS, never negative, and always room for the
+        // header/status/input plus a 2-row log box.
+        assert_eq!(picker_rows_for(10, 40), 3);
+        assert_eq!(picker_rows_for(24, 40), POPUP_ROWS);
+        assert_eq!(picker_rows_for(24, 2), 2);
+        assert_eq!(picker_rows_for(5, 40), 0);
+        // `draw` never works below 10 rows, and there the picker always gets
+        // at least one item row.
+        for rows in 10..60usize {
+            let n = picker_rows_for(rows, 40);
+            assert!(n <= POPUP_ROWS);
+            assert!(n >= 1, "rows={rows} n={n}");
+            let picker_h = n + 2;
+            let (box_h, _) = frame_layout_with_popup(80, rows, None, picker_h);
+            assert!(box_h + picker_h + 3 <= rows, "rows={rows}");
+        }
+        assert_eq!(picker_rows_for(5, 40), 0);
+    }
+
+    #[test]
+    fn picker_visible_in_keeps_highlight_in_view() {
+        let items: Vec<String> = (0..20).map(|i| format!("item {i}")).collect();
+        let mut p = Picker::new(items);
+        p.selected = 19;
+        let shown = p.visible_in(3);
+        assert_eq!(shown.len(), 3);
+        assert!(shown.iter().any(|(_, sel)| *sel), "highlight must be visible");
+        assert!(p.visible_in(0).is_empty());
     }
 
     #[test]
