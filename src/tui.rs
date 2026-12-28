@@ -418,6 +418,7 @@ impl Transcript {
 /// Wrap text at `width` display cells, splitting on `\n` first.
 pub fn wrap_line(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
+    let text = sanitize_for_box(text);
     let mut out: Vec<String> = Vec::new();
     for raw in text.split('\n') {
         let mut cells = 0usize;
@@ -435,6 +436,24 @@ pub fn wrap_line(text: &str, width: usize) -> Vec<String> {
     }
     if out.is_empty() {
         out.push(String::new());
+    }
+    out
+}
+
+/// Make tool/model output safe to paint inside a box: ANSI escapes and control
+/// characters (`\r`, backspace, …) move the terminal cursor and tabs jump to a
+/// tab stop, so any of them would push the right border out of line. Tabs
+/// become spaces, newlines are kept, everything else is dropped.
+fn sanitize_for_box(text: &str) -> String {
+    let text = strip_ansi(text);
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
     }
     out
 }
@@ -1195,7 +1214,13 @@ impl Live {
         }
 
         // ---- log box
-        let snap = self.transcript.snapshot(inner_w, inner_h);
+        // Gutter + label (head_w) and the separator bar + space take the
+        // left of every log row; wrap the body to what is left so nothing is
+        // clipped and every row is exactly as wide as the box.
+        let label_w = 5usize;
+        let head_w = label_w + 2;
+        let body_w = inner_w.saturating_sub(head_w + 2);
+        let snap = self.transcript.snapshot(body_w, inner_h);
         let box_title = if snap.scroll > 0 {
             format!(" log · {}↑ scrolled · End to bottom ", snap.scroll)
         } else {
@@ -1209,12 +1234,9 @@ impl Live {
         };
         if box_h >= 2 {
             queue!(out, MoveTo(0, 1), Print(self.dim(&border(&box_title))))?;
-            // Left column: gutter + right-aligned scope label, then a separator.
-            // Width is fixed so every scope lines up in the same columns.
-            // gutter + space + label + space + separator + space
-            let label_w = 6usize;
-            let head_w = label_w + 3;
-            let body_w = inner_w.saturating_sub(head_w);
+            // Every row (labelled, continuation or blank) spends exactly
+            // `head_w` cells before the bar, so the bar and the right border
+            // stay in the same column.
             for r in 0..inner_h {
                 let y = 2 + r as u16;
                 queue!(out, MoveTo(0, y), Print(self.dim("│")))?;
@@ -1227,14 +1249,14 @@ impl Live {
                     // continuation/blank row: no gutter or label, just the bar
                     queue!(
                         out,
-                        Print(" ".repeat(head_w - 1)),
+                        Print(" ".repeat(head_w)),
                         Print(self.dim("│")),
                         Print(" ")
                     )?;
                 } else {
                     let gutter = scope.gutter();
                     let label = scope.label();
-                    let pad = label_w.saturating_sub(display_width(label) + 1);
+                    let pad = label_w.saturating_sub(display_width(label));
                     let code = scope.sgr();
                     let head = format!("{gutter} {label}");
                     let painted_head = if self.color && !code.is_empty() {
@@ -1783,6 +1805,16 @@ mod tests {
         let t = truncate_display("hello world", 6);
         assert!(display_width(&t) <= 6, "{t}");
         assert!(t.ends_with('…'));
+    }
+
+    #[test]
+    fn wrap_line_drops_cursor_moving_bytes_so_rows_keep_their_width() {
+        let rows = wrap_line("a\tb\x1b[31mred\x1b[0m\rx\x08y", 40);
+        assert_eq!(rows, vec!["a    bredxy".to_string()]);
+        for row in wrap_line("compiling\r\x1b[2Kerror[E0277]: \tOption<String>", 12) {
+            assert!(display_width(&row) <= 12, "{row:?}");
+            assert!(!row.chars().any(|c| c.is_control()), "{row:?}");
+        }
     }
 
     #[test]
