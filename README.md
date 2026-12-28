@@ -364,20 +364,22 @@ Claude Code's `CLAUDE.md` is picked up as an alias when no `AGENTS.md` sits next
 to it.
 
 ```
-~/.hx/AGENTS.md          # global: every project
+~/AGENTS.md             # user-wide: every project, any agent tool
+~/.hx/AGENTS.md          # hx's own internal rules
 <workdir>/AGENTS.md      # project rules
 <workdir>/AGENTS.local.md # persistent notes (the `remember` tool writes here)
 <workdir>/CLAUDE.md      # alias, only used if AGENTS.md is absent
 ```
 
-Injection order is fixed (global → project → local → CLAUDE.md alias), missing
+Injection order is fixed (user-wide → hx internal → project → local →
+CLAUDE.md alias), missing
 files are skipped, and each file is clipped to `[agents] max_file_bytes` (16 KB
 default). Full control via config:
 
 ```toml
 [agents]
 enabled = true
-files = ["~/.hx/AGENTS.md", "AGENTS.md", "AGENTS.local.md", "CLAUDE.md"]
+files = ["~/AGENTS.md", "~/.hx/AGENTS.md", "AGENTS.md", "AGENTS.local.md", "CLAUDE.md"]
 memory_file = "AGENTS.local.md"
 max_file_bytes = 16384
 ```

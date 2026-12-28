@@ -473,7 +473,7 @@ impl Repl {
         }
         if self.engine.agents_files.is_empty() {
             self.say(format!(
-                "no memory file (create AGENTS.md in {} or ~/.hx/AGENTS.md)",
+                "no memory file (create AGENTS.md in {}, or ~/.hx/AGENTS.md or ~/AGENTS.md)",
                 self.engine.workdir.display()
             ));
             return;

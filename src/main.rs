@@ -298,7 +298,7 @@ fn cmd_memory(cfg_arg: Option<&std::path::Path>, note: String) -> Result<()> {
     }
     let files = agents::discover(&workdir, &cfg.agents);
     if files.is_empty() {
-        println!("no memory file (create AGENTS.md in {} or ~/.hx/AGENTS.md)", workdir.display());
+        println!("no memory file (create AGENTS.md in {}, or ~/.hx/AGENTS.md or ~/AGENTS.md)", workdir.display());
         return Ok(());
     }
     for f in &files {
