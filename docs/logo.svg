@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Helix">
+  <rect width="64" height="64" rx="14" fill="#14161a"/>
+  <g fill="#eceef1">
+    <path d="M17 10 27 15.8V25.9L17 31.7Z"/>
+    <path d="M17 54V35.2L37 23.6V15.8L47 10V28.8L27 40.4V48.2Z"/>
+    <path d="M47 54 37 48.2V38.1L47 32.3Z"/>
+  </g>
+</svg>
