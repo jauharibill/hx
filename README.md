@@ -60,7 +60,7 @@ hx setup telegram    # Telegram bot wizard (verifies token)
 hx setup slack       # Slack Socket Mode wizard (verifies tokens)
 hx doctor          # checks config, key, provider reachability
 hx run "say hi"    # one-shot
-hx chat            # interactive REPL: /help, /menu, /model, /update
+hx chat            # interactive REPL, always a new session (--resume S to continue one)
 hx update          # check GitHub release and install the latest binary
 hx update --check  # only report current vs latest
 ```
@@ -421,12 +421,19 @@ headers = { Authorization = "Bearer ..." }
 Every conversation is stored in `~/.hx/state.db` and can be resumed later.
 
 ```sh
-hx chat                      # resumes cli:default
-hx chat --session fix-bug    # cli:fix-bug
+hx chat                      # always a brand-new session (cli:chat-N)
+hx chat --resume fix-bug     # continue cli:fix-bug
+hx chat --resume cli:fix-bug # full keys work too
 hx sessions                  # list with msgs/turns/tokens/cache% and a preview
 hx history fix-bug           # last 20 stored messages as plain text
 hx history cli:fix-bug --limit 0   # everything
 ```
+
+`hx chat` never silently reopens an old conversation: every bare invocation
+starts a fresh `cli:chat-N` key. If you leave before sending a single prompt,
+that empty session is discarded — nothing is written to the history. Use
+`hx chat --resume <session>` (or `/sessions` inside the chat) to continue an
+existing one.
 
 In `hx chat`:
 
@@ -458,7 +465,7 @@ hx setup [telegram|slack|channels] [--force]
 hx [--mode plan|ask|yolo] <command>
 hx run [--session S] [--model M] [--image PATH]... TEXT
                                        one-shot prompt (streams to stdout, tool log to stderr; asks in ask mode)
-hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /image /skills /mcp /connect /stats /sessions /session [name|rename|delete] /history [n|all] /new [name] /clear /status /update /help /quit
+hx chat [--resume S] [--model M]       REPL: /menu /model [name|pick] /models /mode [name] /image /skills /mcp /connect /stats /sessions /session [name|rename|delete] /history [n|all] /new [name] /clear /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
