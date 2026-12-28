@@ -21,7 +21,7 @@ context_window = 0                  # model's context window in tokens; 0 = use 
 tool_output_limit = 8000            # chars per tool result
 max_steps = 200                     # tool-call rounds per turn
 max_tokens = 4096                   # assistant reply cap
-bash_timeout_secs = 60
+bash_timeout_secs = 180             # bash tool timeout in seconds (3 min)
 image_max_bytes = 5242880           # max attached image size (bytes)
 image_history_keep = 2              # recent images kept inline; older ones dropped
 auto_compact = true                  # summarise the chat when the context gets too big
@@ -356,7 +356,7 @@ impl Default for Limits {
             tool_output_limit: 8_000,
             max_steps: 200,
             max_tokens: 4096,
-            bash_timeout_secs: 60,
+            bash_timeout_secs: 180,
             image_max_bytes: crate::image::DEFAULT_MAX_BYTES,
             image_history_keep: 2,
             auto_compact: true,
