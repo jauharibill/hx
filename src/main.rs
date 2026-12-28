@@ -1,4 +1,5 @@
 mod agent;
+mod agents;
 mod channel;
 mod config;
 mod connect;
@@ -77,7 +78,12 @@ enum Cmd {
     },
     /// Interactive REPL (slash commands, /menu, /model picker)
     Chat {
-        #[arg(long)]
+        /// Resume an existing session (a name, e.g. fix-bug, or a full key).
+        /// Without it, `hx chat` always starts a brand-new session.
+        #[arg(long, value_name = "SESSION")]
+        resume: Option<String>,
+        /// Deprecated alias of --resume
+        #[arg(long, hide = true)]
         session: Option<String>,
         #[arg(long)]
         model: Option<String>,
@@ -102,6 +108,11 @@ enum Cmd {
     Skills,
     /// List MCP servers and their tools
     Mcp,
+    /// Show or append the agent memory (AGENTS.md / AGENTS.local.md)
+    Memory {
+        /// Text to remember; appends `- text` to the memory file
+        note: Vec<String>,
+    },
     /// List sessions with token usage
     Sessions,
     /// Token usage stats (all sessions or one)
@@ -178,6 +189,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Models => cmd_models(cfg_arg),
         Cmd::Skills => cmd_skills(cfg_arg),
         Cmd::Mcp => cmd_mcp(cfg_arg).await,
+        Cmd::Memory { note } => cmd_memory(cfg_arg, note.join(" ")),
         Cmd::Sessions => cmd_sessions(),
         Cmd::Stats { session } => cmd_stats(session.as_deref()),
         Cmd::Reset { session } => cmd_reset(&session),
@@ -186,7 +198,9 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Run { prompt, session, model, images } => {
             cmd_run(cfg_arg, prompt.join(" "), session, model, images, mode).await
         }
-        Cmd::Chat { session, model } => cmd_chat(cfg_arg, session, model, mode).await,
+        Cmd::Chat { resume, session, model } => {
+            cmd_chat(cfg_arg, resume.or(session), model, mode).await
+        }
         Cmd::Update { check, force } => update::run(check, force).await,
         Cmd::Serve { channel, model } => cmd_serve(cfg_arg, &channel, model, mode).await,
     }
@@ -256,6 +270,40 @@ async fn cmd_mcp(cfg_arg: Option<&std::path::Path>) -> Result<()> {
         for t in manager.tools() {
             println!("  {} <- {}/{}", t.name, t.server, t.raw_name);
         }
+    }
+    Ok(())
+}
+
+/// `hx memory` — show the loaded memory files, or append a note when given.
+fn cmd_memory(cfg_arg: Option<&std::path::Path>, note: String) -> Result<()> {
+    let cfg = Config::load(cfg_arg)?;
+    let workdir = if cfg.tools.workdir.is_empty() {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    } else {
+        PathBuf::from(&cfg.tools.workdir)
+    };
+    let memory_file = agents::memory_file(&workdir, &cfg.agents);
+    let note = note.trim().to_string();
+    if !note.is_empty() {
+        match agents::append_note(&memory_file, "", &note, cfg.agents.max_file_bytes) {
+            Ok(outcome) => {
+                let path = match &outcome {
+                    agents::NoteOutcome::Added { path } | agents::NoteOutcome::AlreadyThere { path } => path,
+                };
+                println!("{} {}", path.display(), if matches!(outcome, agents::NoteOutcome::AlreadyThere { .. }) { "(already remembered)" } else { "" });
+            }
+            Err(e) => bail!("{e}"),
+        }
+        return Ok(());
+    }
+    let files = agents::discover(&workdir, &cfg.agents);
+    if files.is_empty() {
+        println!("no memory file (create AGENTS.md in {} or ~/.hx/AGENTS.md)", workdir.display());
+        return Ok(());
+    }
+    for f in &files {
+        println!("{}: {} bytes{}", f.display, f.bytes, if f.truncated { " (clipped)" } else { "" });
+        println!("{}", f.content);
     }
     Ok(())
 }

@@ -84,6 +84,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "clear", args: "", desc: "clear this session's history" },
     SlashCommand { name: "image", args: "<path>", desc: "attach an image (png/jpeg/gif/webp) to the next message" },
     SlashCommand { name: "skills", args: "", desc: "list discovered skills" },
+    SlashCommand { name: "memory", args: "[note]", desc: "show loaded memory files, or append a note with `hx memory <note>`" },
     SlashCommand { name: "mcp", args: "", desc: "list connected MCP servers and tools" },
     SlashCommand { name: "stats", args: "", desc: "session token usage" },
     SlashCommand { name: "compact", args: "", desc: "summarise older messages now to free up context" },

@@ -1,4 +1,5 @@
 use crate::agent::AgentEvent;
+use crate::agents;
 use crate::config::ResolvedModel;
 use crate::engine::Engine;
 use crate::guard::{self, PermissionMode};
@@ -271,6 +272,7 @@ impl Repl {
             "session" => self.handle_session(arg).await?,
             "history" | "hist" => self.show_history(arg).await?,
             "skills" => self.print_skills(),
+            "memory" | "memo" => self.handle_memory(arg),
             "image" | "images" | "img" => self.attach_image(arg),
             "mcp" => self.print_mcp().await?,
             "new" => self.new_session(arg).await?,
@@ -444,6 +446,41 @@ impl Repl {
             self.say_scoped("cancelled", Scope::System);
         }
         Ok(())
+    }
+
+    fn handle_memory(&self, arg: &str) {
+        self.say("");
+        if !self.engine.cfg.agents.enabled {
+            self.say("agents memory disabled in config ([agents] enabled = false)");
+            return;
+        }
+        let note = arg.trim().to_string();
+        if !note.is_empty() {
+            let path = agents::memory_file(&self.engine.workdir, &self.engine.cfg.agents);
+            match agents::append_note(&path, "", &note, self.engine.cfg.agents.max_file_bytes) {
+                Ok(crate::agents::NoteOutcome::Added { path }) => {
+                    self.say(format!("remembered in {}", path.display()));
+                }
+                Ok(crate::agents::NoteOutcome::AlreadyThere { path }) => {
+                    self.say(format!("already remembered in {}", path.display()));
+                }
+                Err(e) => self.say(format!("memory error: {e}")),
+            }
+            return;
+        }
+        if self.engine.agents_files.is_empty() {
+            self.say(format!(
+                "no memory file (create AGENTS.md in {} or ~/.hx/AGENTS.md)",
+                self.engine.workdir.display()
+            ));
+            return;
+        }
+        for f in &self.engine.agents_files {
+            self.say(format!("{}: {} bytes{}", f.display, f.bytes, if f.truncated { " (clipped)" } else { "" }));
+            for line in f.content.lines() {
+                self.say(line);
+            }
+        }
     }
 
     fn print_skills(&self) {

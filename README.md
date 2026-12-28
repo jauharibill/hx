@@ -78,6 +78,7 @@ hx update --check  # only report current vs latest
 | `[telegram]` | `enabled`, `bot_token` / `bot_token_env`, `allow_users` (numeric ids, empty = anyone) |
 | `[slack]` | `enabled`, `bot_token` / `app_token` (+ `_env`), `allow_users`, `require_mention` |
 | `[skills]` | `enabled`, `extra_dirs`; scans `~/.hx/skills` and `<workdir>/.hx/skills` for `SKILL.md` |
+| `[agents]` | AGENTS.md memory: `enabled`, `files` (injected standing instructions), `memory_file` (where `remember` writes), `max_file_bytes` |
 | `[[mcp.servers]]` | MCP servers: `name`, `transport` (`stdio` / `http` / `sse`), `command`/`args`/`env` or `url`/`headers`, `enabled_tools`, `disabled_tools`, `timeout_secs` |
 | `[[preset]]` | named models: `hx run --model opus "..."` or `/model opus` in chat |
 
@@ -354,6 +355,39 @@ description: Review a diff for bugs and risky changes
 
 `hx` scans these folders at startup. The project skill overrides a global skill with the same name. Only a compact index (name, description, path) is added to the system prompt; the model loads the full `SKILL.md` with `read_file` when needed. Supporting files in the skill folder are read the same way. Add extra roots with `[skills] extra_dirs = ["..."]`, or disable with `enabled = false`. In chat, `/skills` lists what was found.
 
+## Agent memory (AGENTS.md)
+
+The agent can carry a persistent knowledge base, rules, persona, or memory across
+sessions: just drop markdown files into the project (or your home) and they are
+injected into the system prompt, before the skills index and the guardrails.
+Claude Code's `CLAUDE.md` is picked up as an alias when no `AGENTS.md` sits next
+to it.
+
+```
+~/.hx/AGENTS.md          # global: every project
+<workdir>/AGENTS.md      # project rules
+<workdir>/AGENTS.local.md # persistent notes (the `remember` tool writes here)
+<workdir>/CLAUDE.md      # alias, only used if AGENTS.md is absent
+```
+
+Injection order is fixed (global → project → local → CLAUDE.md alias), missing
+files are skipped, and each file is clipped to `[agents] max_file_bytes` (16 KB
+default). Full control via config:
+
+```toml
+[agents]
+enabled = true
+files = ["~/.hx/AGENTS.md", "AGENTS.md", "AGENTS.local.md", "CLAUDE.md"]
+memory_file = "AGENTS.local.md"
+max_file_bytes = 16384
+```
+
+For durable notes the agent has a `remember` tool that appends `- note` to
+`memory_file` (creating the file and a `## Notes` section when needed, deduping
+exact lines). You can do the same by hand: `hx memory "staging host is blue-7"`,
+and `hx memory` (or `/memory` in chat) shows what is loaded right now — useful
+to check what actually reached the prompt.
+
 ## MCP servers
 
 `hx` is an MCP client. Servers are configured as `[[mcp.servers]]` tables; enabled servers connect lazily on the first turn.
@@ -429,6 +463,7 @@ hx update [--check] [--force]          check GitHub latest release; install bina
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
 hx skills                              list discovered skills (~/.hx/skills, project)
+hx memory [note]                       show loaded AGENTS.md memory files, or append `note`
 hx mcp                                 connect configured MCP servers and list tools
 hx sessions                            sessions with msgs/turns/tokens/cache% + preview
 hx history KEY [--limit N]             print a session's stored messages (N=0 → all, default 20)
