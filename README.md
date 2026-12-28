@@ -72,7 +72,7 @@ hx update --check  # only report current vs latest
 | Section | What it does |
 |---|---|
 | `[model]` | `provider` (`openai_compat` or `anthropic`), `model`, `base_url`, `api_key` / `api_key_env`, `stream_usage` |
-| `[limits]` | `context_budget` (default 80k tokens), `context_window` (default 0 = use `context_budget`), `tool_output_limit` (chars), `max_steps`, `max_tokens`, `bash_timeout_secs`, `image_max_bytes` (default 5 MB), `image_history_keep` (default 2), `auto_compact` (default true), `compact_threshold` (0.8), `compact_keep_recent` (6) |
+| `[limits]` | `context_budget` (default 80k tokens), `context_window` (default 0 = use `context_budget`), `tool_output_limit` (chars), `max_steps` (default 200 tool-call rounds per turn), `max_tokens`, `bash_timeout_secs`, `image_max_bytes` (default 5 MB), `image_history_keep` (default 2), `auto_compact` (default true), `compact_threshold` (0.8), `compact_keep_recent` (6) |
 | `[tools]` | `enabled` list (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`), `allow_shell`, `allow_shell_in_serve`, `workdir` |
 | `[guardrails]` | `mode`: `plan` \| `ask` (default) \| `yolo` (legacy `permission` / `full-access` still accepted); credential/database guardrails always enforced |
 | `[telegram]` | `enabled`, `bot_token` / `bot_token_env`, `allow_users` (numeric ids, empty = anyone) |

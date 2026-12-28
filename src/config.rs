@@ -19,7 +19,7 @@ stream_usage = true                 # send stream_options.include_usage
 context_budget = 80000              # tokens; older tool output is pruned locally
 context_window = 0                  # model's context window in tokens; 0 = use context_budget
 tool_output_limit = 8000            # chars per tool result
-max_steps = 12                      # tool-call rounds per turn
+max_steps = 200                     # tool-call rounds per turn
 max_tokens = 4096                   # assistant reply cap
 bash_timeout_secs = 60
 image_max_bytes = 5242880           # max attached image size (bytes)
@@ -318,7 +318,7 @@ impl Default for Limits {
             context_budget: 80_000,
             context_window: 0,
             tool_output_limit: 8_000,
-            max_steps: 12,
+            max_steps: 200,
             max_tokens: 4096,
             bash_timeout_secs: 60,
             image_max_bytes: crate::image::DEFAULT_MAX_BYTES,
