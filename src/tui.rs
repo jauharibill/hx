@@ -31,6 +31,9 @@ const TICK: Duration = Duration::from_millis(90);
 const TYPE_TICK: Duration = Duration::from_millis(30);
 /// Rows of the slash-command popup that are visible at once.
 const POPUP_ROWS: usize = 6;
+/// Rows reserved below the input box for the live model/permission/context
+/// footer (model+provider line, then mode+context meter line).
+pub const FOOTER_ROWS: usize = 2;
 
 /// One slash command, shown in `/help` and in the completion popup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +244,10 @@ pub struct Status {
     pub model: String,
     pub provider: String,
     pub mode: String,
+    /// Working directory the chat was started in (shown in the panel).
+    pub dir: String,
+    /// Session title shown in the panel (the current store key).
+    pub session: String,
     /// Tokens the next request would carry (history estimate).
     pub context_used: usize,
     /// The model's context window in tokens (0 = unknown).
@@ -527,6 +534,13 @@ impl Transcript {
         g.status.model = model.into();
         g.status.provider = provider.into();
         g.status.mode = mode.into();
+    }
+
+    /// Update the working directory and session title shown in the side panel.
+    pub fn set_location(&self, dir: &str, session: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.status.dir = dir.into();
+        g.status.session = session.into();
     }
 
     /// Update the context meter: tokens the next request would carry and the
@@ -852,22 +866,20 @@ pub fn context_detail(status: &Status) -> String {
 }
 
 /// Text rows for the right-hand panel interior, clipped to `width` cells and
-/// `height` rows. "model", "context", "permission" and "commands" are section
-/// labels the renderer paints dim.
+/// `height` rows. "session", "folder" and "commands" are section labels the
+/// renderer paints dim. Live model/mode/context facts live in the footer
+/// below the input instead, so the prompt box sits a little higher.
 pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
-    rows.push("model".to_string());
-    for part in wrap_line(&status.model, width.saturating_sub(1).max(8)) {
+    rows.push("session".to_string());
+    for part in wrap_line(&status.session, width.saturating_sub(1).max(8)) {
         rows.push(format!(" {part}"));
     }
-    rows.push(format!(" {}", status.provider));
     rows.push(String::new());
-    rows.push("context".to_string());
-    rows.push(format!(" {}", context_bar(status)));
-    rows.push(format!(" {}", context_detail(status)));
-    rows.push(String::new());
-    rows.push("permission".to_string());
-    rows.push(format!(" {}", status.mode));
+    rows.push("folder".to_string());
+    for part in wrap_line(&status.dir, width.saturating_sub(1).max(8)) {
+        rows.push(format!(" {part}"));
+    }
     rows.push(String::new());
     rows.push("commands".to_string());
     for line in [
@@ -883,6 +895,18 @@ pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String
         .map(|l| truncate_display(l, width))
         .take(height)
         .collect()
+}
+
+/// Rows shown *below* the input box: live model + provider on the first line,
+/// then permission mode and the context meter on the second. These used to
+/// live in the side panel; they moved under the prompt so the input box sits
+/// a little higher on screen and the facts stay visible while typing.
+pub fn footer_lines(status: &Status, width: usize) -> Vec<String> {
+    let mut rows = Vec::with_capacity(2);
+    rows.push(format!("{} ({})", status.model, status.provider));
+    let mode = if status.mode.is_empty() { "ask".to_string() } else { status.mode.clone() };
+    rows.push(format!("{} · {} {}", mode, context_bar(status), context_detail(status)));
+    rows.iter().map(|l| truncate_display(l, width)).collect()
 }
 
 /// Display width in terminal cells (ANSI escapes count as zero).
@@ -1771,14 +1795,14 @@ impl Live {
             self.input.clone()
         };
         let (input_lines, cur_row, cur_col) = input_rows(&shown_input, text_w);
-        let input_h = input_lines.len().min(INPUT_MAX_ROWS).min(rows.saturating_sub(7).max(1));
+        let input_h = input_lines.len().min(INPUT_MAX_ROWS).min(rows.saturating_sub(7 + FOOTER_ROWS).max(1));
         let input_top = input_window_start(input_lines.len(), cur_row, input_h);
 
         let (box_h, approval_lines) = frame_layout_with_popup(
             main_w,
             rows,
             approval,
-            self.completion_popup_h() + self.picker_popup_h(rows) + (input_h - 1),
+            self.completion_popup_h() + self.picker_popup_h(rows) + (input_h - 1) + FOOTER_ROWS,
         );
         let inner_w = main_w.saturating_sub(2);
         let inner_h = box_h.saturating_sub(2);
@@ -1962,6 +1986,19 @@ impl Live {
             }
             queue!(out, Print(line))?;
         }
+
+        // ---- footer under the input: live model + provider, then
+        // permission + context meter. The sidebar no longer carries these, so
+        // the prompt box sits a little higher on screen.
+        let footer_rows = footer_lines(&self.transcript.status(), main_w);
+        for (i, line) in footer_rows.iter().enumerate() {
+            let row_y = y + input_h as u16 + i as u16;
+            if row_y as usize >= rows {
+                break;
+            }
+            queue!(out, MoveTo(0, row_y), Print(self.dim(line)))?;
+        }
+
         let cx = (prompt_w + cur_col).min(main_w.saturating_sub(1));
         let cy = y + cur_row.saturating_sub(input_top) as u16;
         queue!(out, MoveTo(cx as u16, cy), Show, terminal::EndSynchronizedUpdate)?;
@@ -1997,7 +2034,7 @@ impl Live {
         for i in 0..interior_h {
             let y = 2 + i as u16;
             let line = lines.get(i).map(String::as_str).unwrap_or("");
-            let label = matches!(line, "model" | "context" | "permission" | "commands");
+            let label = matches!(line, "session" | "folder" | "commands");
             queue!(
                 out,
                 MoveTo(x, y),
@@ -3032,40 +3069,66 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_lines_show_model_mode_and_commands() {
+    fn sidebar_lines_show_session_folder_and_commands() {
+        let status = Status {
+            session: "cli:knowledgebase".into(),
+            dir: "/Users/bill/Project".into(),
+            ..Status::default()
+        };
+        let lines = sidebar_lines(&status, 24, 30);
+        assert!(lines.iter().any(|l| l == "session"), "session label: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("knowledgebase")), "session value: {lines:?}");
+        assert!(lines.iter().any(|l| l == "folder"), "folder label: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("/Users/bill")), "folder value: {lines:?}");
+        assert!(lines.iter().any(|l| l == "commands"), "commands label: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("/help /model /mode")));
+        // The live facts moved to the footer under the input, not the panel.
+        assert!(!lines.iter().any(|l| l == "model" || l == "context" || l == "permission"));
+    }
+
+    #[test]
+    fn footer_lines_show_model_permission_and_context() {
         let status = Status {
             model: "gpt-4o".into(),
             provider: "openai_compat".into(),
             mode: "yolo".into(),
             context_used: 40_000,
             context_max: 128_000,
+            ..Status::default()
         };
-        let lines = sidebar_lines(&status, 24, 30);
-        assert!(lines.iter().any(|l| l == "model"));
-        assert!(lines.iter().any(|l| l.contains("gpt-4o")));
-        assert!(lines.iter().any(|l| l.contains("openai_compat")));
-        assert!(lines.iter().any(|l| l == "permission"));
-        assert!(lines.iter().any(|l| l.contains("yolo")));
-        assert!(lines.iter().any(|l| l == "commands"));
-        assert!(lines.iter().any(|l| l.contains("/help /model /mode")));
+        let lines = footer_lines(&status, 80);
+        assert_eq!(lines.len(), 2, "footer is two rows: {lines:?}");
+        assert!(lines[0].contains("gpt-4o"), "model line: {lines:?}");
+        assert!(lines[0].contains("openai_compat"), "provider line: {lines:?}");
+        assert!(lines[1].contains("yolo"), "permission line: {lines:?}");
+        assert!(lines[1].contains('█') || lines[1].contains('░'), "context bar: {lines:?}");
+        assert!(lines[1].contains("31%"), "context percentage: {lines:?}");
     }
 
     #[test]
-    fn sidebar_lines_show_the_context_meter() {
+    fn footer_lines_fall_back_to_ask_when_mode_is_empty() {
+        let lines = footer_lines(&Status::default(), 80);
+        assert!(lines[1].starts_with("ask "), "{lines:?}");
+    }
+
+    #[test]
+    fn footer_lines_show_the_context_meter() {
         let status = Status {
             model: "gpt-4o".into(),
             provider: "openai_compat".into(),
             mode: "ask".into(),
             context_used: 53_800,
             context_max: 128_000,
+            ..Status::default()
         };
-        let lines = sidebar_lines(&status, 24, 30);
-        assert!(lines.iter().any(|l| l == "context"), "context section label: {lines:?}");
-        assert!(lines.iter().any(|l| l.contains("42%")), "percentage of the window: {lines:?}");
-        assert!(lines.iter().any(|l| l.contains("53.8k / 128k")), "used / max in the panel: {lines:?}");
-        let bar = lines.iter().find(|l| l.contains('█') || l.contains('░')).expect("bar row");
-        assert_eq!(display_width(bar.trim()), 10, "bar is 10 cells: {bar:?}");
-        assert!(bar.contains('█') && bar.contains('░'), "bar shows fill and remainder: {bar:?}");
+        let lines = footer_lines(&status, 60);
+        assert!(lines[1].contains("42%"), "percentage of the window: {lines:?}");
+        assert!(lines[1].contains("53.8k / 128k"), "used / max in the footer: {lines:?}");
+        assert!(
+            lines[1].contains('█') && lines[1].contains('░'),
+            "bar shows fill and remainder: {:?}",
+            lines[1]
+        );
     }
 
     #[test]
@@ -3073,8 +3136,8 @@ mod tests {
         let status = Status { context_used: 8_200, context_max: 0, ..Default::default() };
         assert_eq!(status.context_pct(), None);
         assert_eq!(context_detail(&status), "8.2k tokens");
-        let lines = sidebar_lines(&status, 24, 30);
-        assert!(lines.iter().any(|l| l.contains("8.2k tokens")), "{lines:?}");
+        let lines = footer_lines(&status, 60);
+        assert!(lines[1].contains("8.2k tokens"), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains('%')), "no fake percentage: {lines:?}");
     }
 
@@ -3117,6 +3180,8 @@ mod tests {
     #[test]
     fn sidebar_lines_clip_to_width_and_height() {
         let status = Status {
+            session: "cli:some-very-long-session-name".into(),
+            dir: "/Users/bill/Project/hx/src".into(),
             model: "some-very-long-model-id-that-wraps".into(),
             provider: "openai_compat".into(),
             mode: "ask".into(),

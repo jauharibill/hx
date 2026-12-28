@@ -47,7 +47,7 @@ pub async fn run(engine: Engine, resume: Option<String>, model: Option<String>) 
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     // Full-screen log box when attached to a terminal; plain lines when piped/CI.
     let transcript = crate::tui::Transcript::new();
-    let title = format!("hx chat · {} · {}", key, current.describe());
+    let title = format!("hx chat · {key}");
     let live = if std::io::stdout().is_terminal() {
         Some(crate::tui::Live::start(transcript.clone(), color, title)?)
     } else {
@@ -132,7 +132,8 @@ impl Repl {
     fn banner(&self) {
         self.say_scoped("hx chat", Scope::System);
         self.say_scoped(format!("session  {}", self.key), Scope::System);
-        // The side panel already shows model, mode and commands in the TUI.
+        // The panel shows the session + folder, and the footer under the input
+        // shows model, mode and context; only repeat them when there is no TUI.
         if self.live.is_none() {
             self.say_scoped(format!("model    {}", self.current.describe()), Scope::System);
             self.say_scoped(format!("mode     {}", self.engine.mode()), Scope::System);
@@ -144,13 +145,15 @@ impl Repl {
         self.say("");
     }
 
-    /// Mirror the live model/provider/mode into the TUI side panel.
+    /// Mirror the live model/provider/mode into the panel + footer, along with
+    /// the working directory and current session key.
     fn sync_status(&self) {
         self.transcript.set_status(
             &self.current.model,
             &self.current.provider,
             &self.engine.mode().to_string(),
         );
+        self.sync_location();
     }
 
     /// Feed the side panel's context meter: the history estimate of this
@@ -813,9 +816,17 @@ impl Repl {
     /// Repaint the window title after a session or model change.
     fn refresh_title(&mut self) {
         if let Some(live) = self.live.as_mut() {
-            let title = format!("hx chat · {} · {}", self.key, self.current.describe());
+            let title = format!("hx chat · {}", self.key);
             live.set_title(title);
+            self.sync_location();
         }
+    }
+
+    /// Push the working directory + current session key into the side panel's
+    /// "session" and "folder" sections.
+    fn sync_location(&self) {
+        let dir = self.engine.workdir.display().to_string();
+        self.transcript.set_location(&dir, &self.key);
     }
 
     /// Point the REPL at another session key and refresh the UI.
