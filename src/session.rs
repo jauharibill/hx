@@ -9,7 +9,6 @@ pub struct Store {
 
 #[derive(Clone, Debug)]
 pub struct SessionRow {
-    #[allow(dead_code)]
     pub id: String,
     pub key: String,
     pub model: String,
@@ -22,6 +21,30 @@ pub struct SessionRow {
     pub output: i64,
     pub cache_read: i64,
     pub cache_write: i64,
+}
+
+fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok(SessionRow {
+        id: r.get(0)?,
+        key: r.get(1)?,
+        model: r.get(2)?,
+        created: r.get(3)?,
+        updated: r.get(4)?,
+        turns: r.get(5)?,
+        input: r.get(6)?,
+        output: r.get(7)?,
+        cache_read: r.get(8)?,
+        cache_write: r.get(9)?,
+        messages: r.get(10)?,
+    })
+}
+
+pub fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
 }
 
 impl SessionRow {
@@ -99,13 +122,19 @@ impl Store {
     }
 
     pub fn load(&self, session_id: &str) -> Result<Vec<Message>> {
-        let mut stmt = self.conn.prepare("SELECT parts FROM messages WHERE session_id = ?1 ORDER BY id ASC")?;
-        let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+        Ok(self.load_with_ts(session_id)?.into_iter().map(|(m, _)| m).collect())
+    }
+
+    /// Like [`Store::load`] but keeps each message's stored timestamp,
+    /// so `/history` and `hx history` can show when a line was written.
+    pub fn load_with_ts(&self, session_id: &str) -> Result<Vec<(Message, i64)>> {
+        let mut stmt = self.conn.prepare("SELECT parts, ts FROM messages WHERE session_id = ?1 ORDER BY id ASC")?;
+        let rows = stmt.query_map(params![session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
         let mut out = Vec::new();
         for row in rows {
-            let raw = row?;
+            let (raw, ts) = row?;
             if let Ok(msg) = serde_json::from_str::<Message>(&raw) {
-                out.push(msg);
+                out.push((msg, ts));
             }
         }
         Ok(out)
@@ -162,21 +191,7 @@ impl Store {
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
              FROM sessions s ORDER BY s.updated DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(SessionRow {
-                id: r.get(0)?,
-                key: r.get(1)?,
-                model: r.get(2)?,
-                created: r.get(3)?,
-                updated: r.get(4)?,
-                turns: r.get(5)?,
-                input: r.get(6)?,
-                output: r.get(7)?,
-                cache_read: r.get(8)?,
-                cache_write: r.get(9)?,
-                messages: r.get(10)?,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_session)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -185,7 +200,83 @@ impl Store {
     }
 
     pub fn find(&self, key: &str) -> Result<Option<SessionRow>> {
-        Ok(self.list()?.into_iter().find(|s| s.key == key))
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT s.id, s.key, s.model, s.created, s.updated, s.turns, s.input_tokens, s.output_tokens,
+                        s.cache_read, s.cache_write,
+                        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+                 FROM sessions s WHERE s.key = ?1",
+                params![key],
+                row_to_session,
+            )
+            .optional()?)
+    }
+
+    /// True when a session with this exact key exists.
+    pub fn exists(&self, key: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM sessions WHERE key = ?1", params![key], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// First line of the most recent user message, clipped to `max` chars.
+    /// Used as the one-line preview in session lists.
+    pub fn preview(&self, session_id: &str, max: usize) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT parts FROM messages WHERE session_id = ?1 AND role = 'user' ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let raw = row?;
+            let Ok(msg) = serde_json::from_str::<Message>(&raw) else { continue };
+            for part in msg.parts {
+                if let crate::model::Part::Text { text } = part {
+                    let line = text
+                        .lines()
+                        .map(|l| l.trim())
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("");
+                    if line.is_empty() {
+                        continue;
+                    }
+                    return Ok(Some(clip_chars(line, max)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Rename a session key. Refuses to overwrite an existing key.
+    pub fn rename(&mut self, from_key: &str, to_key: &str) -> Result<()> {
+        if from_key == to_key {
+            return Ok(());
+        }
+        let Some(row) = self.find(from_key)? else {
+            anyhow::bail!("no session `{from_key}`");
+        };
+        if self.exists(to_key)? {
+            anyhow::bail!("session `{to_key}` already exists");
+        }
+        self.conn.execute(
+            "UPDATE sessions SET key = ?1, updated = ?2 WHERE id = ?3",
+            params![to_key, now_ts(), row.id],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a session and its messages. Returns false when the key is unknown.
+    pub fn delete(&mut self, key: &str) -> Result<bool> {
+        let Some(row) = self.find(key)? else {
+            return Ok(false);
+        };
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM messages WHERE session_id = ?1", params![row.id])?;
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![row.id])?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Map a user-typed session name to its stored key. `hx run/chat
@@ -224,6 +315,25 @@ pub fn now_ts() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// Session key for a CLI chat session name: `cli:<name>`.
+/// A key that already carries a channel prefix (`cli:`, `tg:`, `slack:`)
+/// is kept as typed so `/session tg:42` resumes a channel session.
+pub fn cli_key(name: &str) -> String {
+    let name = name.trim();
+    if name.contains(':') {
+        name.to_string()
+    } else {
+        format!("cli:{name}")
+    }
+}
+
+/// The bare session name of a key: `cli:demo` → `demo`,
+/// `tg:42` → `42`.
+#[allow(dead_code)]
+pub fn bare_name(key: &str) -> &str {
+    key.split_once(':').map(|(_, n)| n).unwrap_or(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +351,80 @@ mod tests {
         let loaded = store.load(&sid).unwrap();
         assert_eq!(loaded.len(), 2);
         assert_eq!(serde_json::to_string(&loaded).unwrap(), serde_json::to_string(&compacted).unwrap());
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn preview_uses_first_line_of_last_user_message() {
+        let db = std::env::temp_dir().join(format!("hx-session-{}.db", uuid::Uuid::new_v4()));
+        let mut store = Store::open(&db).unwrap();
+        let sid = store.session_id("cli:p", "m").unwrap();
+        assert_eq!(store.preview(&sid, 40).unwrap(), None);
+        store.append(&sid, &Message::user_text("older question")).unwrap();
+        store
+            .append(
+                &sid,
+                &Message::user_text("\n  fix the build\nsecond line that must not show\n"),
+            )
+            .unwrap();
+        assert_eq!(store.preview(&sid, 40).unwrap().as_deref(), Some("fix the build"));
+        let long = "x".repeat(80);
+        store.append(&sid, &Message::user_text(&long)).unwrap();
+        let p = store.preview(&sid, 10).unwrap().unwrap();
+        assert_eq!(p.chars().count(), 10);
+        assert!(p.ends_with('…'));
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn load_with_ts_keeps_order_and_timestamps() {
+        let db = std::env::temp_dir().join(format!("hx-session-{}.db", uuid::Uuid::new_v4()));
+        let mut store = Store::open(&db).unwrap();
+        let sid = store.session_id("cli:ts", "m").unwrap();
+        for i in 0..3 {
+            store.append(&sid, &Message::user_text(format!("m{i}"))).unwrap();
+        }
+        let rows = store.load_with_ts(&sid).unwrap();
+        assert_eq!(rows.len(), 3);
+        for (i, (msg, ts)) in rows.iter().enumerate() {
+            let crate::model::Part::Text { text } = &msg.parts[0] else { panic!("text part") };
+            assert_eq!(text, &format!("m{i}"));
+            assert!(*ts > 0);
+        }
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn rename_and_delete_session() {
+        let db = std::env::temp_dir().join(format!("hx-session-{}.db", uuid::Uuid::new_v4()));
+        let mut store = Store::open(&db).unwrap();
+        let sid = store.session_id("cli:a", "m").unwrap();
+        store.append(&sid, &Message::user_text("hi")).unwrap();
+        store.session_id("cli:b", "m").unwrap();
+
+        // an existing key cannot be overwritten
+        assert!(store.rename("cli:a", "cli:b").is_err());
+        assert_eq!(store.find("cli:a").unwrap().unwrap().messages, 1);
+        // an unknown key cannot be renamed
+        assert!(store.rename("cli:missing", "cli:c").is_err());
+        // renaming to itself is a no-op
+        store.rename("cli:a", "cli:a").unwrap();
+
+        store.rename("cli:a", "cli:renamed").unwrap();
+        assert!(store.find("cli:a").unwrap().is_none());
+        let row = store.find("cli:renamed").unwrap().unwrap();
+        assert_eq!(row.messages, 1);
+        assert_eq!(store.load(&row.id).unwrap().len(), 1);
+
+        assert!(store.delete("cli:renamed").unwrap());
+        assert!(!store.delete("cli:renamed").unwrap());
+        assert!(store.find("cli:renamed").unwrap().is_none());
+        assert_eq!(store.load(&row.id).unwrap().len(), 0);
+        assert!(store.exists("cli:b").unwrap());
+        assert!(!store.exists("cli:renamed").unwrap());
         drop(store);
         let _ = std::fs::remove_file(&db);
     }

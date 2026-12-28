@@ -86,7 +86,7 @@ impl Repl {
             self.say_scoped(format!("model    {}", self.current.describe()), Scope::System);
             self.say_scoped(format!("mode     {}", self.engine.mode()), Scope::System);
             self.say_scoped(
-                "commands /help · /menu · /model · /permission · /image — or just type a task",
+                "commands /help · /menu · /model · /permission · /sessions · /history · /new · /image",
                 Scope::System,
             );
         }
@@ -195,10 +195,14 @@ impl Repl {
             "models" | "model-list" => self.pick_model().await?,
             "connect" | "provider" => self.connect_provider().await?,
             "permission" | "mode" => self.handle_permission(arg).await?,
+            "sessions" => self.pick_session().await?,
+            "session" => self.handle_session(arg).await?,
+            "history" | "hist" => self.show_history(arg).await?,
             "skills" => self.print_skills(),
             "image" | "images" | "img" => self.attach_image(arg),
             "mcp" => self.print_mcp().await?,
-            "new" | "clear" | "reset" => self.reset_session().await?,
+            "new" => self.new_session(arg).await?,
+            "clear" | "reset" => self.reset_session().await?,
             "stats" => self.show_stats().await?,
             "compact" => self.compact().await,
             "autocompact" | "auto-compact" => self.autocompact(arg),
@@ -551,11 +555,13 @@ impl Repl {
             self.say("  3) Skills");
             self.say("  4) MCP servers & tools");
             self.say("  5) Session stats");
-            self.say("  6) New session (clear history)");
+            self.say("  6) Clear this session's history");
             self.say("  7) Check & install update");
             self.say("  8) Help");
             self.say("  9) Quit");
             self.say(format!("  m) Permission mode (current: {})", self.engine.mode().label()));
+            self.say("  s) Sessions (list & resume)");
+            self.say("  h) History (this session)");
             self.say("  0) Back to chat");
             let Some(choice) = self.prompt("menu › ").await? else { return Ok(false) };
             match choice.trim() {
@@ -574,6 +580,8 @@ impl Repl {
                 "m" | "mode" | "p" | "permission" => {
                     self.pick_permission().await?;
                 }
+                "s" | "sessions" => self.pick_session().await?,
+                "h" | "history" => self.show_history("").await?,
                 "9" => {
                     self.say("bye");
                     return Ok(true);
@@ -659,6 +667,305 @@ impl Repl {
         let n = store.reset(&self.key)?;
         drop(store);
         self.say(format!("session cleared ({n} messages removed)"));
+        Ok(())
+    }
+
+    /// `/new [name]` — start a fresh session; the old one stays in the store.
+    /// Without a name, pick the lowest unused `chat-N`.
+    async fn new_session(&mut self, arg: &str) -> Result<()> {
+        let name = arg.trim();
+        if !name.is_empty() {
+            let key = crate::session::cli_key(name);
+            self.switch_session(key).await?;
+            return Ok(());
+        }
+        let store = self.engine.store.lock().await;
+        let mut n = 1usize;
+        let key = loop {
+            let cand = format!("cli:chat-{n}");
+            if !store.exists(&cand)? {
+                break cand;
+            }
+            n += 1;
+        };
+        drop(store);
+        self.switch_session(key).await?;
+        Ok(())
+    }
+
+    /// Point the REPL at another session key and refresh the UI.
+    async fn switch_session(&mut self, key: String) -> Result<()> {
+        let previous = std::mem::replace(&mut self.key, key);
+        self.pending_images.clear();
+        self.pending_names.clear();
+        self.sync_status();
+        if let Some(live) = self.live.as_mut() {
+            let title = format!("hx chat · {} · {}", self.key, self.current.describe());
+            live.set_title(title);
+        }
+        let (messages, turns) = {
+            let store = self.engine.store.lock().await;
+            match store.find(&self.key)? {
+                Some(s) => (s.messages, s.turns),
+                None => (0, 0),
+            }
+        };
+        if messages == 0 {
+            self.say(format!("session → {} (new, was {})", self.key, previous));
+        } else {
+            self.say(format!(
+                "session → {} ({} messages · {} turns, was {})",
+                self.key, messages, turns, previous
+            ));
+            self.say("type /history to review it, or just continue chatting");
+        }
+        Ok(())
+    }
+
+    /// `/session [name|rename <new>|delete [name]]`.
+    async fn handle_session(&mut self, arg: &str) -> Result<()> {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            let store = self.engine.store.lock().await;
+            match store.find(&self.key)? {
+                Some(s) => self.say(format!(
+                    "session : {} · {} messages · {} turns · model {}",
+                    s.key, s.messages, s.turns, s.model
+                )),
+                None => self.say(format!("session : {} (no messages yet)", self.key)),
+            }
+            self.say("switch: /session <name> · rename: /session rename <new> · delete: /session delete [name]");
+            return Ok(());
+        }
+        let (sub, rest) = arg
+            .split_once(char::is_whitespace)
+            .map(|(a, b)| (a, b.trim()))
+            .unwrap_or((arg, ""));
+        match sub {
+            "rename" | "mv" => {
+                if rest.is_empty() {
+                    self.say_scoped("usage: /session rename <new-name>", Scope::Error);
+                    return Ok(());
+                }
+                let target = crate::session::cli_key(rest);
+                let mut store = self.engine.store.lock().await;
+                match store.rename(&self.key, &target) {
+                    Ok(()) => {
+                        drop(store);
+                        let previous = std::mem::replace(&mut self.key, target);
+                        self.sync_status();
+                        if let Some(live) = self.live.as_mut() {
+                            let title = format!("hx chat · {} · {}", self.key, self.current.describe());
+                            live.set_title(title);
+                        }
+                        self.say(format!("session renamed → {} (was {})", self.key, previous));
+                    }
+                    Err(e) => self.say_scoped(format!("rename failed: {e}"), Scope::Error),
+                }
+                Ok(())
+            }
+            "delete" | "rm" => {
+                let target = if rest.is_empty() {
+                    self.key.clone()
+                } else {
+                    let store = self.engine.store.lock().await;
+                    store.resolve_key(rest)?
+                };
+                let (messages, turns) = {
+                    let store = self.engine.store.lock().await;
+                    match store.find(&target)? {
+                        Some(s) => (s.messages, s.turns),
+                        None => {
+                            self.say_scoped(format!("no session `{target}`"), Scope::Error);
+                            return Ok(());
+                        }
+                    }
+                };
+                let question = format!(
+                    "delete session `{target}` ({messages} messages, {turns} turns)? this cannot be undone"
+                );
+                if !self.confirm_delete(&question).await? {
+                    self.say("cancelled");
+                    return Ok(());
+                }
+                let mut store = self.engine.store.lock().await;
+                let removed = store.delete(&target)?;
+                drop(store);
+                if !removed {
+                    self.say_scoped(format!("no session `{target}`"), Scope::Error);
+                    return Ok(());
+                }
+                self.say(format!("session deleted · {target}"));
+                if target == self.key {
+                    self.switch_session("cli:default".to_string()).await?;
+                }
+                Ok(())
+            }
+            _ => {
+                let key = crate::session::cli_key(arg);
+                self.switch_session(key).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Ask before deleting a session: a TTY picker, or y/N on a pipe.
+    async fn confirm_delete(&mut self, question: &str) -> Result<bool> {
+        if let Some(live) = self.live.as_mut() {
+            let items = vec!["no — keep it".to_string(), "yes — delete it".to_string()];
+            let picked = live.choose(question, &items).await?;
+            return Ok(picked == Some(1));
+        }
+        self.say(question);
+        let Some(answer) = self.prompt("delete? [y/N] › ").await? else { return Ok(false) };
+        let a = answer.trim().to_ascii_lowercase();
+        Ok(a == "y" || a == "yes")
+    }
+
+    /// `/sessions` — list stored sessions and switch to the one picked.
+    async fn pick_session(&mut self) -> Result<()> {
+        let rows = {
+            let store = self.engine.store.lock().await;
+            let rows = store.list()?;
+            let mut with_preview = Vec::with_capacity(rows.len());
+            for row in rows {
+                let p = store.preview(&row.id, 48)?.unwrap_or_default();
+                with_preview.push((row, p));
+            }
+            with_preview
+        };
+        if rows.is_empty() {
+            self.say("no sessions yet — type a message to start one");
+            return Ok(());
+        }
+        self.say("");
+        self.say_scoped(format!("{} sessions (current: {})", rows.len(), self.key), Scope::System);
+        // Pad the key column to the longest key in the list (min 16).
+        let key_w = rows.iter().map(|(r, _)| r.key.chars().count()).max().unwrap_or(16).max(16);
+        let items: Vec<String> = rows
+            .iter()
+            .map(|(r, p)| {
+                let mark = if r.key == self.key { "*" } else { " " };
+                let when = chrono::DateTime::from_timestamp(r.updated, 0)
+                    .map(|d| d.format("%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                let p = if p.is_empty() { "(empty)" } else { p.as_str() };
+                format!("{mark} {:<kw$} {:>4} msgs  {}  {}", r.key, r.messages, when, p, kw = key_w)
+            })
+            .collect();
+
+        let picked = if let Some(live) = self.live.as_mut() {
+            live.choose("Session", &items).await?
+        } else {
+            for (i, it) in items.iter().enumerate() {
+                self.say(format!("  {:>3}) {}", i + 1, it));
+            }
+            let Some(input) = self.prompt("session (number or name) › ").await? else {
+                return Ok(());
+            };
+            self.resolve_session_choice(&rows, input.trim())
+        };
+
+        match picked {
+            Some(idx) => {
+                let key = rows[idx].0.key.clone();
+                self.switch_session(key).await?;
+            }
+            None => self.say_scoped("cancelled", Scope::System),
+        }
+        Ok(())
+    }
+
+    /// Map what the user typed in the piped session prompt to a row index:
+    /// a number, an exact key, a bare name, or a unique substring.
+    fn resolve_session_choice(
+        &self,
+        rows: &[(crate::session::SessionRow, String)],
+        input: &str,
+    ) -> Option<usize> {
+        if input.is_empty() {
+            return None;
+        }
+        if let Ok(n) = input.parse::<usize>() {
+            if n >= 1 && n <= rows.len() {
+                return Some(n - 1);
+            }
+            self.say_scoped(format!("number out of range (1..{})", rows.len()), Scope::Error);
+            return None;
+        }
+        if let Some(i) = rows.iter().position(|(r, _)| r.key == input) {
+            return Some(i);
+        }
+        let prefixed = crate::session::cli_key(input);
+        if let Some(i) = rows.iter().position(|(r, _)| r.key == prefixed) {
+            return Some(i);
+        }
+        let q = input.to_ascii_lowercase();
+        let matches: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (r, _))| r.key.to_ascii_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect();
+        match matches.len() {
+            0 => {
+                self.say_scoped("no such session", Scope::Error);
+                None
+            }
+            1 => Some(matches[0]),
+            _ => {
+                let names: Vec<&str> = matches.iter().map(|&i| rows[i].0.key.as_str()).collect();
+                self.say(format!("matches: {}", names.join(" · ")));
+                None
+            }
+        }
+    }
+
+    /// `/history [n|all]` — print the stored messages of the current session.
+    async fn show_history(&mut self, arg: &str) -> Result<()> {
+        let arg = arg.trim();
+        let limit = match arg {
+            "" => 20usize,
+            "all" | "*" => 0,
+            other => match other.parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    self.say_scoped("usage: /history [n|all]", Scope::Error);
+                    return Ok(());
+                }
+            },
+        };
+        let (key, mut rows) = {
+            let store = self.engine.store.lock().await;
+            let Some(row) = store.find(&self.key)? else {
+                self.say(format!("no history for {} yet", self.key));
+                return Ok(());
+            };
+            (row.key, store.load_with_ts(&row.id)?)
+        };
+        if rows.is_empty() {
+            self.say(format!("no history for {} yet", key));
+            return Ok(());
+        }
+        let total = rows.len();
+        if limit > 0 && total > limit {
+            rows.drain(..total - limit);
+        }
+        self.say("");
+        self.say_scoped(
+            format!(
+                "history · {} · showing {}{} of {} messages",
+                key,
+                rows.len(),
+                if rows.len() < total { " (newest)" } else { "" },
+                total
+            ),
+            Scope::System,
+        );
+        let lines = format_history(&rows);
+        for (scope, text) in lines {
+            self.say_scoped(text, scope);
+        }
         Ok(())
     }
 
@@ -796,6 +1103,59 @@ fn paint(color: bool, code: &str, text: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// Render stored messages as `(scope, line)` pairs for `/history`.
+/// Text is split per line; tool calls and images become one summary line.
+fn format_history(rows: &[(crate::model::Message, i64)]) -> Vec<(Scope, String)> {
+    let mut out: Vec<(Scope, String)> = Vec::new();
+    for (msg, _ts) in rows {
+        let scope = match msg.role {
+            crate::model::Role::User => Scope::User,
+            crate::model::Role::Assistant => Scope::Assistant,
+        };
+        let mut first = true;
+        let mut emit = |line: String, scope: Scope| {
+            out.push((scope, line));
+        };
+        for part in &msg.parts {
+            match part {
+                Part::Text { text } => {
+                    for line in text.lines() {
+                        emit(line.to_string(), scope);
+                        first = false;
+                    }
+                    if text.trim().is_empty() && first {
+                        first = false;
+                    }
+                }
+                Part::ToolUse { name, .. } => {
+                    emit(format!("→ {name}"), Scope::Tool);
+                    first = false;
+                }
+                Part::ToolResult { content, is_error, .. } => {
+                    let mark = if *is_error { "✗" } else { "✓" };
+                    let flat = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                    emit(format!("{mark} {}", clip_line(&flat, 100)), Scope::Tool);
+                    first = false;
+                }
+                Part::Image { .. } => {
+                    emit("[image]".to_string(), Scope::Tool);
+                    first = false;
+                }
+            }
+        }
+        let _ = first;
+    }
+    out
+}
+
+fn clip_line(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
 }
 
 fn fmt_count(n: i64) -> String {

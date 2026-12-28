@@ -114,6 +114,14 @@ enum Cmd {
         #[arg(long)]
         session: String,
     },
+    /// Print the stored messages of a session
+    History {
+        /// Session key or name (e.g. cli:demo, demo, run, tg:42)
+        session: String,
+        /// How many messages to show, newest last (0 = all)
+        #[arg(long, default_value = "20")]
+        limit: usize,
+    },
     /// Check config, provider reachability, and state
     Doctor,
 }
@@ -173,6 +181,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Sessions => cmd_sessions(),
         Cmd::Stats { session } => cmd_stats(session.as_deref()),
         Cmd::Reset { session } => cmd_reset(&session),
+        Cmd::History { session, limit } => cmd_history(&session, limit),
         Cmd::Doctor => cmd_doctor(cfg_arg).await,
         Cmd::Run { prompt, session, model, images } => {
             cmd_run(cfg_arg, prompt.join(" "), session, model, images, mode).await
@@ -270,11 +279,12 @@ fn cmd_sessions() -> Result<()> {
         println!("no sessions yet");
         return Ok(());
     }
-    println!("{:<28} {:<14} {:>6} {:>5} {:>10} {:>8} {:>6}  updated", "key", "model", "msgs", "turns", "in", "out", "cache%");
+    println!("{:<28} {:<14} {:>6} {:>5} {:>10} {:>8} {:>6}  {:<16}  preview", "key", "model", "msgs", "turns", "in", "out", "cache%", "updated");
     for s in rows {
         let when = chrono::DateTime::from_timestamp(s.updated, 0).map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+        let preview = store.preview(&s.id, 48).unwrap_or_default().unwrap_or_default();
         println!(
-            "{:<28} {:<14} {:>6} {:>5} {:>10} {:>8} {:>5.0}%  {}",
+            "{:<28} {:<14} {:>6} {:>5} {:>10} {:>8} {:>5.0}%  {:<16}  {}",
             trunc(&s.key, 28),
             trunc(&s.model, 14),
             s.messages,
@@ -282,7 +292,8 @@ fn cmd_sessions() -> Result<()> {
             fmt_num(s.input),
             fmt_num(s.output),
             s.cache_hit_pct(),
-            when
+            when,
+            preview
         );
     }
     Ok(())
@@ -320,6 +331,73 @@ fn cmd_reset(session: &str) -> Result<()> {
     }
     let n = store.reset(&key)?;
     println!("cleared {} messages for session `{}`", n, key);
+    Ok(())
+}
+
+/// `hx history <session> [--limit N]` — print a session's stored messages as
+/// plain text. The REPL's `/history` shows the same content with colours.
+fn cmd_history(session: &str, limit: usize) -> Result<()> {
+    use crate::model::{Part, Role};
+    let store = Store::open(&state_db_path())?;
+    let key = store.resolve_key(session)?;
+    let Some(row) = store.find(&key)? else {
+        bail!("no session `{session}` (see `hx sessions`)");
+    };
+    let mut rows = store.load_with_ts(&row.id)?;
+    let total = rows.len();
+    if total == 0 {
+        println!("no history for {} yet", row.key);
+        return Ok(());
+    }
+    if limit > 0 && total > limit {
+        rows.drain(..total - limit);
+    }
+    println!(
+        "history · {} · {} of {} messages{}{}",
+        row.key,
+        rows.len(),
+        total,
+        if rows.len() < total { " (newest)" } else { "" },
+        rows.first()
+            .map(|(_, ts)| format!(
+                " · from {}",
+                chrono::DateTime::from_timestamp(*ts, 0)
+                    .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default()
+            ))
+            .unwrap_or_default()
+    );
+    for (msg, ts) in &rows {
+        let when = chrono::DateTime::from_timestamp(*ts, 0)
+            .map(|d| d.format("%H:%M").to_string())
+            .unwrap_or_default();
+        let who = match msg.role {
+            Role::User => "you",
+            Role::Assistant => "hx",
+        };
+        for part in &msg.parts {
+            match part {
+                Part::Text { text } => {
+                    for line in text.lines() {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        println!("{when} {who:>3} │ {line}");
+                    }
+                }
+                Part::ToolUse { name, .. } => println!("{when}   → │ {name}"),
+                Part::ToolResult { content, is_error, .. } => {
+                    let flat = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                    println!(
+                        "{when}  {} │ {}",
+                        if *is_error { '✗' } else { '✓' },
+                        session::clip_chars(&flat, 100)
+                    );
+                }
+                Part::Image { media_type, .. } => println!("{when} {who:>3} │ [image {media_type}]"),
+            }
+        }
+    }
     Ok(())
 }
 

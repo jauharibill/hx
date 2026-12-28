@@ -351,6 +351,38 @@ headers = { Authorization = "Bearer ..." }
 - A failed server logs a warning and does not block the rest of `hx`. In chat, `/mcp` lists connected servers and tools.
 - Transport details: `stdio` speaks newline-delimited JSON-RPC over stdin/stdout; `http` uses Streamable HTTP (JSON or SSE responses, `Mcp-Session-Id`); `sse` uses the legacy SSE endpoint event + POST flow.
 
+## Sessions
+
+Every conversation is stored in `~/.hx/state.db` and can be resumed later.
+
+```sh
+hx chat                      # resumes cli:default
+hx chat --session fix-bug    # cli:fix-bug
+hx sessions                  # list with msgs/turns/tokens/cache% and a preview
+hx history fix-bug           # last 20 stored messages as plain text
+hx history cli:fix-bug --limit 0   # everything
+```
+
+In `hx chat`:
+
+| command | what it does |
+| --- | --- |
+| `/sessions` | list sessions (current marked `*`, with msg count, time, preview) and switch to the one picked — arrow keys in the TUI, a number/name on a pipe |
+| `/session` | show the current session, message/turn counts and model |
+| `/session <name>` | switch to (or create) `cli:<name>` |
+| `/session rename <new>` | rename the current session (refuses to overwrite an existing one) |
+| `/session delete [name]` | delete a session after a yes/no confirmation |
+| `/history [n\|all]` | print the stored history of the current session (default 20 messages) |
+| `/new [name]` | start a fresh session (`cli:chat-N` if no name is given) |
+| `/clear` | clear this session's history but keep the session |
+
+`/menu` exposes the same things as `s` (sessions) and `h` (history).
+
+Session keys: `cli:<name>` for chat and `run --session`, `run:<rand>` for
+throwaway `hx run` calls, `tg:<chat_id>` for Telegram,
+`slack:<channel>[:<thread_ts>]` for Slack. A bare name such as `fix-bug`
+resolves to `cli:fix-bug` when no exact key matches.
+
 ## CLI
 
 ```
@@ -361,19 +393,20 @@ hx setup [telegram|slack|channels] [--force]
 hx [--mode plan|ask|yolo] <command>
 hx run [--session S] [--model M] [--image PATH]... TEXT
                                        one-shot prompt (streams to stdout, tool log to stderr; asks in ask mode)
-hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /image /skills /mcp /models /connect /stats /new /status /update /help /quit
+hx chat [--session S] [--model M]      REPL: /menu /model [name|pick] /models /mode [name] /image /skills /mcp /connect /stats /sessions /session [name|rename|delete] /history [n|all] /new [name] /clear /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
 hx skills                              list discovered skills (~/.hx/skills, project)
 hx mcp                                 connect configured MCP servers and list tools
-hx sessions                            sessions with msgs/turns/tokens/cache%
+hx sessions                            sessions with msgs/turns/tokens/cache% + preview
+hx history KEY [--limit N]             print a session's stored messages (N=0 → all, default 20)
 hx stats [--session KEY]               token totals + cache hit rate
 hx reset --session KEY                 clear a session's history
 hx doctor                              config + reachability probe
 ```
 
-Session keys: `cli:<name>` for chat/run `--session`, `run:<rand>` for throwaway runs, `tg:<chat_id>` for Telegram, `slack:<channel>[:<thread_ts>]` for Slack.
+Session keys: `cli:<name>` for chat/run `--session`, `run:<rand>` for throwaway runs, `tg:<chat_id>` for Telegram, `slack:<channel>[:<thread_ts>]` for Slack — see [Sessions](#sessions).
 
 ## Channels
 

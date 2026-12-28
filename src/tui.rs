@@ -72,13 +72,17 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "connect", args: "", desc: "connect a provider interactively (api key, base url, model)" },
     SlashCommand { name: "permission", args: "[plan|ask|yolo]", desc: "show or switch the permission mode (plan | ask | yolo)" },
     SlashCommand { name: "mode", args: "[plan|ask|yolo]", desc: "alias for /permission" },
+    SlashCommand { name: "sessions", args: "", desc: "list sessions and resume one" },
+    SlashCommand { name: "session", args: "[name|rename <new>|delete [name]]", desc: "show, switch, rename or delete a session" },
+    SlashCommand { name: "history", args: "[n|all]", desc: "show the stored history of this session" },
+    SlashCommand { name: "new", args: "[name]", desc: "start a new session" },
+    SlashCommand { name: "clear", args: "", desc: "clear this session's history" },
     SlashCommand { name: "image", args: "<path>", desc: "attach an image (png/jpeg/gif/webp) to the next message" },
     SlashCommand { name: "skills", args: "", desc: "list discovered skills" },
     SlashCommand { name: "mcp", args: "", desc: "list connected MCP servers and tools" },
     SlashCommand { name: "stats", args: "", desc: "session token usage" },
     SlashCommand { name: "compact", args: "", desc: "summarise older messages now to free up context" },
     SlashCommand { name: "autocompact", args: "[on|off]", desc: "show or toggle automatic context compaction" },
-    SlashCommand { name: "new", args: "", desc: "clear session history" },
     SlashCommand { name: "update", args: "[check]", desc: "check and install the latest hx release" },
     SlashCommand { name: "status", args: "", desc: "show session, provider, base URL, and model" },
     SlashCommand { name: "help", args: "", desc: "show this help" },
@@ -492,7 +496,13 @@ pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String
     rows.push(format!(" {}", status.mode));
     rows.push(String::new());
     rows.push("commands".to_string());
-    for line in [" /help /model /mode", " /menu /image /update", " /compact /autocompact", " /connect /new /quit"] {
+    for line in [
+        " /help /model /mode",
+        " /sessions /session /new",
+        " /history /compact /image",
+        " /menu /update /connect",
+        " /quit",
+    ] {
         rows.push(line.to_string());
     }
     rows.iter()
@@ -1047,6 +1057,11 @@ impl Live {
 
     pub fn shutdown(&mut self) {
         self.screen.leave();
+    }
+
+    /// Replace the header title (used when `/session` or `/new` switches session).
+    pub fn set_title(&mut self, title: String) {
+        self.title = title;
     }
 
     /// Draw one idle frame (used before leaving the alt screen so the last
