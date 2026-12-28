@@ -15,8 +15,33 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 
 type LineReader = Lines<BufReader<Stdin>>;
 
-pub async fn run(engine: Engine, session: Option<String>, model: Option<String>) -> Result<()> {
-    let key = format!("cli:{}", session.as_deref().unwrap_or("default"));
+/// Start the REPL.
+///
+/// `resume` is a session name or key to continue; `None` always opens a brand
+/// new session. A brand-new session that exits without a single prompt sent is
+/// discarded, so an empty key never lingers in the store.
+pub async fn run(engine: Engine, resume: Option<String>, model: Option<String>) -> Result<()> {
+    let (key, fresh) = match resume.as_deref() {
+        Some(name) => {
+            let name = name.trim();
+            if name.is_empty() {
+                anyhow::bail!("--resume needs a session name (see `hx sessions`)");
+            }
+            let store = engine.store.lock().await;
+            let key = store.resolve_key(&crate::session::cli_key(name))?;
+            if !store.exists(&key)? {
+                anyhow::bail!(
+                    "no session `{name}` to resume (see `hx sessions`) — \
+                     start a new one with `hx chat`, or name it inside chat with `/session {name}`"
+                );
+            }
+            (key, false)
+        }
+        None => {
+            let key = engine.store.lock().await.new_chat_key(None)?;
+            (key, true)
+        }
+    };
     let current = engine.cfg.resolve(model.as_deref())?;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     // Full-screen log box when attached to a terminal; plain lines when piped/CI.
@@ -30,7 +55,9 @@ pub async fn run(engine: Engine, session: Option<String>, model: Option<String>)
     let mut repl = Repl {
         engine,
         lines: Arc::new(tokio::sync::Mutex::new(BufReader::new(tokio::io::stdin()).lines())),
-        key,
+        key: key.clone(),
+        key_at_start: key,
+        fresh,
         current,
         color,
         pending_images: Vec::new(),
@@ -40,6 +67,23 @@ pub async fn run(engine: Engine, session: Option<String>, model: Option<String>)
     };
     repl.banner();
     let res = repl.main_loop().await;
+    if repl.fresh {
+        // Exited without ever prompting in the session this chat opened: drop
+        // it so no empty `cli:chat-N` key is left behind in the store.
+        let key = repl.key_at_start.clone();
+        let mut store = repl.engine.store.lock().await;
+        let empty = match store.find(&key) {
+            Ok(Some(row)) => row.messages == 0,
+            _ => false,
+        };
+        if empty {
+            match store.delete(&key) {
+                Ok(true) => tracing::info!("discarded unused session `{key}`"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("could not discard unused session `{key}`: {e:#}"),
+            }
+        }
+    }
     if let Some(live) = repl.live.as_mut() {
         let _ = live.draw_once("");
         live.shutdown();
@@ -51,6 +95,12 @@ struct Repl {
     engine: Engine,
     lines: Arc<tokio::sync::Mutex<LineReader>>,
     key: String,
+    /// Key the chat opened with; when `/new` or `/session` switches away and
+    /// `fresh` is set, the empty original is discarded at exit.
+    key_at_start: String,
+    /// True when this session was opened by a bare `hx chat` (not --resume)
+    /// and has not been written to yet, so it can be discarded on exit.
+    fresh: bool,
     current: ResolvedModel,
     color: bool,
     /// Images attached with `/image`, sent with the next message.
@@ -720,14 +770,7 @@ impl Repl {
     /// deleted session is never handed straight back.
     async fn next_free_chat_key(&self, current: Option<&str>) -> Result<String> {
         let store = self.engine.store.lock().await;
-        let mut n = 1usize;
-        loop {
-            let cand = format!("cli:chat-{n}");
-            if current != Some(cand.as_str()) && !store.exists(&cand)? {
-                return Ok(cand);
-            }
-            n += 1;
-        }
+        store.new_chat_key(current)
     }
 
     /// Repaint the window title after a session or model change.
@@ -1078,11 +1121,14 @@ impl Repl {
         let piped = self.live.is_none();
         let mut emit = move |ev: AgentEvent| match ev {
             AgentEvent::TextDelta(t) => {
-                transcript.push_text(&t);
                 // In piped mode there is no renderer, so mirror the stream to stdout.
                 if piped {
+                    transcript.push_text(&t);
                     print!("{}", crate::tui::strip_markdown(&t));
                     let _ = std::io::stdout().flush();
+                } else {
+                    // The renderer types it out word by word.
+                    transcript.stream_text(&t);
                 }
             }
             AgentEvent::ToolStart { name } => {
@@ -1118,16 +1164,19 @@ impl Repl {
             Ok(o) => {
                 let u = &o.usage;
                 let cache_pct = if u.input == 0 { 0.0 } else { u.cache_read as f64 / u.input as f64 * 100.0 };
+                let secs = o.elapsed.as_secs_f32().max(0.1);
+                let steps = if o.steps == 1 { "1 step".to_string() } else { format!("{} steps", o.steps) };
                 let footer = format!(
-                    "{:.1}s · {} steps · in {} (cache {}) / out {} tokens · cache {:.0}%",
-                    o.elapsed.as_secs_f32().max(0.1),
-                    o.steps,
-                    fmt_count(u.input as i64),
-                    fmt_count(u.cache_read as i64),
-                    fmt_count(u.output as i64),
-                    cache_pct
+                    "{} · {:.1}s · {:.0} tok/s · {steps} · {} in ({:.0}% cached) · {} out",
+                    self.current.name,
+                    secs,
+                    u.output as f32 / secs,
+                    crate::tui::compact_tokens(u.input as usize),
+                    cache_pct,
+                    crate::tui::compact_tokens(u.output as usize),
                 );
-                self.say_scoped(footer, Scope::System);
+                self.say("");
+                self.say_scoped(footer, Scope::Done);
                 if o.truncated {
                     self.say_scoped(
                         "reply cut off at max_tokens — raise [limits] max_tokens if this repeats",

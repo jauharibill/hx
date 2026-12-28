@@ -27,6 +27,8 @@ use unicode_width::UnicodeWidthChar;
 
 const SPINNER: [&str; 6] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴"];
 const TICK: Duration = Duration::from_millis(90);
+/// Frame interval while streamed text is being typed out.
+const TYPE_TICK: Duration = Duration::from_millis(30);
 /// Rows of the slash-command popup that are visible at once.
 const POPUP_ROWS: usize = 6;
 
@@ -132,6 +134,8 @@ pub enum Scope {
     Error,
     /// A tool call that failed.
     ToolFail,
+    /// The end-of-turn marker (model, time, speed).
+    Done,
 }
 
 impl Scope {
@@ -145,6 +149,7 @@ impl Scope {
             Scope::Code => "⎘",
             Scope::Error => "✗",
             Scope::ToolFail => "✗",
+            Scope::Done => "■",
         }
     }
 
@@ -158,6 +163,7 @@ impl Scope {
             Scope::Code => "code",
             Scope::Error => "err",
             Scope::ToolFail => "tool",
+            Scope::Done => "done",
         }
     }
 
@@ -171,6 +177,7 @@ impl Scope {
             Scope::Code => "36",
             Scope::Error => "1;31",
             Scope::ToolFail => "1;31",
+            Scope::Done => "1;32",
         }
     }
 
@@ -184,6 +191,7 @@ impl Scope {
             Scope::Code => "36",
             Scope::Error => "31",
             Scope::ToolFail => "31",
+            Scope::Done => "2",
         }
     }
 }
@@ -212,6 +220,8 @@ pub struct Row {
     pub continuation: bool,
     /// A tool call still in flight: painted yellow instead of green.
     pub running: bool,
+    /// A markdown heading in the reply: painted bold.
+    pub heading: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -284,6 +294,8 @@ struct Inner {
     /// transcript no longer re-wraps every line on every keypress/tick.
     cache: Option<(usize, u64, Vec<Row>)>,
     busy: bool,
+    /// Streamed reply text not yet revealed by the typing animation.
+    pending: String,
     /// Model + mode shown by the side panel.
     status: Status,
 }
@@ -302,6 +314,7 @@ impl Transcript {
     /// Append one logical line (wrapped later at render width) and re-pin to the bottom.
     pub fn push(&self, text: impl Into<String>, scope: Scope) {
         let mut g = self.inner.lock().unwrap();
+        flush_pending(&mut g);
         g.lines.push(LogLine::new(text, scope));
         g.rev += 1;
     }
@@ -311,6 +324,7 @@ impl Transcript {
     /// its result arrives.
     pub fn tool_started(&self, name: &str) {
         let mut g = self.inner.lock().unwrap();
+        flush_pending(&mut g);
         g.lines.push(LogLine {
             text: format!("→ {name}"),
             scope: Scope::Tool,
@@ -328,6 +342,7 @@ impl Transcript {
         let text = format!("{mark} {name}  {preview}");
         let scope = if ok { Scope::Tool } else { Scope::ToolFail };
         let mut g = self.inner.lock().unwrap();
+        flush_pending(&mut g);
         if let Some(line) = g
             .lines
             .iter_mut()
@@ -356,6 +371,60 @@ impl Transcript {
     /// separate block instead of being mixed into the prose.
     pub fn push_text_scoped(&self, chunk: &str, scope: Scope) {
         let mut g = self.inner.lock().unwrap();
+        flush_pending(&mut g);
+        feed(&mut g, chunk, scope);
+    }
+
+    /// Queue streamed reply text for the typing animation; [`Self::advance`]
+    /// reveals it word by word. Any other write flushes the queue first, so
+    /// ordering against tool rows and notes is kept.
+    pub fn stream_text(&self, chunk: &str) {
+        self.inner.lock().unwrap().pending.push_str(chunk);
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.inner.lock().unwrap().pending.is_empty()
+    }
+
+    /// Reveal the next slice of queued text, ending on a word boundary. The
+    /// slice grows with the backlog, so a fast model never leaves the log far
+    /// behind the stream.
+    pub fn advance(&self) {
+        let mut g = self.inner.lock().unwrap();
+        if g.pending.is_empty() {
+            return;
+        }
+        let want = (g.pending.chars().count() / 6).max(4);
+        let mut end = g.pending.len();
+        let mut seen = 0usize;
+        for (i, c) in g.pending.char_indices() {
+            if seen >= want && c.is_whitespace() {
+                end = i + c.len_utf8();
+                break;
+            }
+            seen += 1;
+        }
+        let chunk: String = g.pending.drain(..end).collect();
+        feed(&mut g, &chunk, Scope::Assistant);
+    }
+
+    /// Reveal all queued text at once.
+    pub fn flush_stream(&self) {
+        flush_pending(&mut self.inner.lock().unwrap());
+    }
+}
+
+/// Reveal any queued streamed text before another write lands.
+fn flush_pending(g: &mut Inner) {
+    if !g.pending.is_empty() {
+        let chunk = std::mem::take(&mut g.pending);
+        feed(g, &chunk, Scope::Assistant);
+    }
+}
+
+/// Append streamed text to the transcript (see [`Transcript::push_text_scoped`]).
+fn feed(g: &mut Inner, chunk: &str, scope: Scope) {
+    {
         if g.partial_scope.is_none() {
             g.partial_scope = Some(scope);
         }
@@ -413,10 +482,13 @@ impl Transcript {
         g.in_code = in_code;
         g.rev += 1;
     }
+}
 
+impl Transcript {
     /// Flush a pending partial row into a normal line.
     pub fn finish_partial(&self) {
         let mut g = self.inner.lock().unwrap();
+        flush_pending(&mut g);
         if !g.partial.is_empty() {
             let done = std::mem::take(&mut g.partial);
             let sc = g.partial_scope.take().unwrap_or(Scope::Assistant);
@@ -432,6 +504,7 @@ impl Transcript {
         let mut g = self.inner.lock().unwrap();
         g.lines.clear();
         g.partial.clear();
+        g.pending.clear();
         g.scroll = 0;
         g.rev += 1;
     }
@@ -499,20 +572,23 @@ impl Transcript {
         if stale {
             let mut rows: Vec<Row> = Vec::new();
             for line in &g.lines {
-                for (i, part) in wrap_line(&line.text, width).into_iter().enumerate() {
+                let (text, heading) = pretty_reply_line(&line.text, line.scope, width);
+                for (i, part) in wrap_line(&text, width).into_iter().enumerate() {
                     rows.push(Row {
                         text: part,
                         scope: line.scope,
                         // only the first row of an entry carries the gutter/label
                         continuation: line.continuation || i > 0,
                         running: line.running && i == 0,
+                        heading,
                     });
                 }
             }
             if !g.partial.is_empty() {
                 let sc = g.partial_scope.unwrap_or(Scope::Assistant);
-                for (i, part) in wrap_line(&g.partial, width).into_iter().enumerate() {
-                    rows.push(Row { text: part, scope: sc, continuation: i > 0, running: false });
+                let (text, heading) = pretty_reply_line(&g.partial, sc, width);
+                for (i, part) in wrap_line(&text, width).into_iter().enumerate() {
+                    rows.push(Row { text: part, scope: sc, continuation: i > 0, running: false, heading });
                 }
             }
             g.cache = Some((width, g.rev, rows));
@@ -529,6 +605,30 @@ impl Transcript {
         let visible = g.cache.as_ref().unwrap().2[start..end].to_vec();
         Snapshot { rows: visible, scroll }
     }
+}
+
+/// Tidy one line of the model's markdown reply for the log: `## Title`
+/// becomes a bold `Title`, `-`/`*` bullets become `•`, and a `---` rule spans
+/// the row. Other scopes are returned unchanged.
+fn pretty_reply_line(text: &str, scope: Scope, width: usize) -> (String, bool) {
+    if scope != Scope::Assistant {
+        return (text.to_string(), false);
+    }
+    let trimmed = text.trim_start();
+    let indent = &text[..text.len() - trimmed.len()];
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+        return (trimmed[hashes..].trim().to_string(), true);
+    }
+    if trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-') {
+        return ("─".repeat(width.min(40)), false);
+    }
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(rest) = trimmed.strip_prefix(bullet) {
+            return (format!("{indent}• {rest}"), false);
+        }
+    }
+    (text.to_string(), false)
 }
 
 /// Wrap text at `width` display cells, splitting on `\n` first.
@@ -1617,9 +1717,9 @@ impl Live {
                 let y = 2 + r as u16;
                 queue!(out, MoveTo(0, y), Print(self.dim("│")))?;
                 let row = snap.rows.get(r);
-                let (text, scope, cont, running) = match row {
-                    Some(row) => (row.text.as_str(), row.scope, row.continuation, row.running),
-                    None => ("", Scope::System, true, false),
+                let (text, scope, cont, running, heading) = match row {
+                    Some(row) => (row.text.as_str(), row.scope, row.continuation, row.running, row.heading),
+                    None => ("", Scope::System, true, false, false),
                 };
                 if cont || text.trim().is_empty() {
                     // continuation/blank row: no gutter or label, just the bar
@@ -1655,7 +1755,13 @@ impl Live {
                 let spans = parse_spans(text);
                 let plain = spans_plain(&spans);
                 let clipped = truncate_display(&plain, body_w);
-                let body_code = if running { "33" } else { scope.body_sgr() };
+                let body_code = if running {
+                    "33"
+                } else if heading {
+                    "1"
+                } else {
+                    scope.body_sgr()
+                };
                 let painted = if self.color && !clipped.is_empty() {
                     let styled = spans_ansi(&spans, body_code);
                     // re-apply the clip on the styled string by trimming spans
@@ -2115,14 +2221,19 @@ impl Live {
                     if req.credential {
                         q.push_str("\nWARNING: this looks like credentials/secrets — approve only if you explicitly asked for it.");
                     }
+                    // The question must not hide reply text still being typed out.
+                    self.transcript.flush_stream();
                     let approved = self.read_approval(&q).await?;
                     let _ = rtx.send(approved);
                 }
-                _ = tokio::time::sleep(TICK) => {}
+                _ = tokio::time::sleep(if self.transcript.has_pending() { TYPE_TICK } else { TICK }) => {
+                    self.transcript.advance();
+                }
             }
-            if let Some(out) = result.take() {
+            // Finish typing out the reply before handing back to the caller.
+            if result.is_some() && !self.transcript.has_pending() {
                 self.transcript.set_busy(false);
-                return Ok(out);
+                return Ok(result.take().unwrap());
             }
             if self.transcript.is_busy() {
                 self.spinner += 1;
@@ -2455,6 +2566,38 @@ mod tests {
         assert_eq!(row.scope, Scope::ToolFail);
         assert!(Scope::ToolFail.sgr().contains("31"));
         assert_eq!(row.text, "✗ read_file  denied");
+    }
+
+    #[test]
+    fn streamed_text_is_typed_out_word_by_word_and_keeps_order() {
+        let t = Transcript::new();
+        t.stream_text("alpha beta gamma delta epsilon\n");
+        assert!(t.has_pending());
+        t.advance();
+        let first: Vec<String> = t.snapshot(80, 5).rows.iter().map(|r| r.text.clone()).collect();
+        assert_eq!(first, vec!["alpha ".to_string()], "one word per frame on a short backlog");
+        // A tool row flushes the rest first, so the reply stays above it.
+        t.tool_started("bash");
+        assert!(!t.has_pending());
+        let rows: Vec<String> = t.snapshot(80, 5).rows.iter().map(|r| r.text.clone()).collect();
+        assert_eq!(rows[0], "alpha beta gamma delta epsilon");
+        assert_eq!(rows.last().unwrap(), "→ bash");
+    }
+
+    #[test]
+    fn reply_markdown_headings_and_bullets_are_tidied() {
+        let t = Transcript::new();
+        t.push_text("## Selesai\n- fixed the CSP\n  * nested\n---\n");
+        let snap = t.snapshot(80, 10);
+        let texts: Vec<&str> = snap.rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts[0], "Selesai");
+        assert!(snap.rows[0].heading);
+        assert_eq!(texts[1], "• fixed the CSP");
+        assert_eq!(texts[2], "  • nested");
+        assert!(texts[3].starts_with("───"));
+        // Tool output is left untouched.
+        t.push("- raw", Scope::Tool);
+        assert_eq!(t.snapshot(80, 10).rows.last().unwrap().text, "- raw");
     }
 
     #[test]
