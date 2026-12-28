@@ -200,6 +200,18 @@ impl Scope {
     }
 }
 
+/// Background/foreground SGR codes painting a tool row, `None` for every
+/// other row. Running calls sit on yellow, finished ones on green, failures
+/// on red; the text flips to black (white on red) for contrast.
+fn tool_paint(color: bool, scope: Scope, running: bool) -> Option<(&'static str, &'static str)> {
+    match (color, scope, running) {
+        (true, Scope::Tool, true) => Some(("43", "30")),
+        (true, Scope::Tool, false) => Some(("42", "30")),
+        (true, Scope::ToolFail, _) => Some(("41", "97")),
+        _ => None,
+    }
+}
+
 /// An entry in the transcript: body text plus its scope.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogLine {
@@ -596,7 +608,33 @@ impl Transcript {
                 .iter()
                 .map(|l| (l.text.as_str(), l.scope, l.continuation, l.running))
                 .chain(partial);
+            let mut prev_kind: Option<Scope> = None;
             for (text, scope, continuation, running) in entries {
+                // A blank spacer row between runs of different kinds (hx vs
+                // tool), never between same-kind neighbours. Tool/ToolFail are
+                // one kind, and Code belongs to the reply that produced it.
+                if !continuation {
+                    let kind = match scope {
+                        Scope::ToolFail => Scope::Tool,
+                        Scope::Code => Scope::Assistant,
+                        s => s,
+                    };
+                    let gap = match prev_kind {
+                        Some(prev) => prev != kind && !rows.last().map(|r| r.text.trim().is_empty()).unwrap_or(true),
+                        None => false,
+                    };
+                    if gap {
+                        rows.push(Row {
+                            text: String::new(),
+                            scope: Scope::System,
+                            continuation: true,
+                            running: false,
+                            heading: false,
+                            accent: None,
+                        });
+                    }
+                    prev_kind = Some(kind);
+                }
                 let p = pretty_reply_line(text, scope, width, &mut in_list);
                 for (i, part) in wrap_hanging(&p.text, width, p.hang).into_iter().enumerate() {
                     rows.push(Row {
@@ -604,7 +642,9 @@ impl Transcript {
                         scope,
                         // only the first row of an entry carries the gutter/label
                         continuation: continuation || i > 0,
-                        running: running && i == 0,
+                        // the whole entry keeps the running flag so every
+                        // wrapped row is painted the same
+                        running,
                         heading: p.heading,
                         accent: if i == 0 { p.accent } else { None },
                     });
@@ -1843,13 +1883,31 @@ impl Live {
             // stay in the same column.
             for r in 0..inner_h {
                 let y = 2 + r as u16;
-                queue!(out, MoveTo(0, y), Print(self.dim("│")))?;
                 let row = snap.rows.get(r);
                 let (text, scope, cont, running, heading) = match row {
                     Some(row) => (row.text.as_str(), row.scope, row.continuation, row.running, row.heading),
                     None => ("", Scope::System, true, false, false),
                 };
                 let accent = row.and_then(|r| r.accent);
+                // Tool entries carry a filled background: yellow while running,
+                // green when done, red on failure. The text flips to black
+                // (or white on red) so it stays readable on the fill.
+                let tool_bg = tool_paint(self.color, scope, running);
+                if let Some((bg, fg)) = tool_bg {
+                    let head = if cont {
+                        format!("{}│ ", " ".repeat(head_w))
+                    } else {
+                        let label = scope.label();
+                        let pad = label_w.saturating_sub(display_width(label));
+                        format!("{} {}{}│ ", scope.gutter(), label, " ".repeat(pad))
+                    };
+                    let clipped = truncate_display(&spans_plain(&parse_spans(text)), body_w);
+                    let fill = " ".repeat(body_w.saturating_sub(display_width(&clipped)));
+                    let line = format!("│{head}{clipped}{fill}│");
+                    queue!(out, MoveTo(0, y), Print(format!("\x1b[{bg};{fg}m{line}\x1b[0m")))?;
+                    continue;
+                }
+                queue!(out, MoveTo(0, y), Print(self.dim("│")))?;
                 if cont || text.trim().is_empty() {
                     // continuation/blank row: no gutter or label, just the bar
                     queue!(
@@ -2696,6 +2754,54 @@ mod tests {
         buf.clear();
         assert!(h.prev(&mut buf));
         assert_eq!(buf, "run the migration");
+    }
+
+    #[test]
+    fn spacer_row_appears_only_between_different_kinds() {
+        let t = Transcript::new();
+        t.push("first reply", Scope::Assistant);
+        t.push("second reply", Scope::Assistant);
+        t.tool_started("bash");
+        t.tool_finished("bash", true, "ok");
+        t.push("plain tool row", Scope::Tool);
+        t.push("back to reply", Scope::Assistant);
+        let snap = t.snapshot(40, 30);
+        let texts: Vec<&str> = snap.rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "first reply",
+                "second reply",
+                "",
+                "✓ bash  ok",
+                "plain tool row",
+                "",
+                "back to reply",
+            ],
+            "one blank row only where the kind changes"
+        );
+    }
+
+    #[test]
+    fn no_double_spacer_when_a_blank_row_already_separates() {
+        let t = Transcript::new();
+        t.push("reply", Scope::Assistant);
+        t.push("", Scope::Assistant);
+        t.push("tool output", Scope::Tool);
+        let snap = t.snapshot(40, 30);
+        let texts: Vec<&str> = snap.rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, vec!["reply", "", "tool output"]);
+    }
+
+    #[test]
+    fn tool_rows_get_contrasting_background_paint() {
+        assert_eq!(tool_paint(true, Scope::Tool, true), Some(("43", "30")), "running: yellow bg, black text");
+        assert_eq!(tool_paint(true, Scope::Tool, false), Some(("42", "30")), "done: green bg, black text");
+        assert_eq!(tool_paint(true, Scope::ToolFail, false), Some(("41", "97")), "failed: red bg, white text");
+        assert_eq!(tool_paint(true, Scope::ToolFail, true), Some(("41", "97")));
+        assert_eq!(tool_paint(true, Scope::Assistant, false), None);
+        assert_eq!(tool_paint(true, Scope::System, false), None);
+        assert_eq!(tool_paint(false, Scope::Tool, true), None, "no fill without colour");
     }
 
     #[test]
