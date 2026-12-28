@@ -223,6 +223,8 @@ pub struct Row {
     pub running: bool,
     /// A markdown heading in the reply: painted bold.
     pub heading: bool,
+    /// `(start, len)` in chars of a `Label:` prefix painted in the accent colour.
+    pub accent: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -572,24 +574,26 @@ impl Transcript {
         };
         if stale {
             let mut rows: Vec<Row> = Vec::new();
-            for line in &g.lines {
-                let (text, heading) = pretty_reply_line(&line.text, line.scope, width);
-                for (i, part) in wrap_line(&text, width).into_iter().enumerate() {
+            let mut in_list = false;
+            let partial = (!g.partial.is_empty())
+                .then(|| (g.partial.as_str(), g.partial_scope.unwrap_or(Scope::Assistant), false, false));
+            let entries = g
+                .lines
+                .iter()
+                .map(|l| (l.text.as_str(), l.scope, l.continuation, l.running))
+                .chain(partial);
+            for (text, scope, continuation, running) in entries {
+                let p = pretty_reply_line(text, scope, width, &mut in_list);
+                for (i, part) in wrap_hanging(&p.text, width, p.hang).into_iter().enumerate() {
                     rows.push(Row {
                         text: part,
-                        scope: line.scope,
+                        scope,
                         // only the first row of an entry carries the gutter/label
-                        continuation: line.continuation || i > 0,
-                        running: line.running && i == 0,
-                        heading,
+                        continuation: continuation || i > 0,
+                        running: running && i == 0,
+                        heading: p.heading,
+                        accent: if i == 0 { p.accent } else { None },
                     });
-                }
-            }
-            if !g.partial.is_empty() {
-                let sc = g.partial_scope.unwrap_or(Scope::Assistant);
-                let (text, heading) = pretty_reply_line(&g.partial, sc, width);
-                for (i, part) in wrap_line(&text, width).into_iter().enumerate() {
-                    rows.push(Row { text: part, scope: sc, continuation: i > 0, running: false, heading });
                 }
             }
             g.cache = Some((width, g.rev, rows));
@@ -608,28 +612,127 @@ impl Transcript {
     }
 }
 
-/// Tidy one line of the model's markdown reply for the log: `## Title`
-/// becomes a bold `Title`, `-`/`*` bullets become `•`, and a `---` rule spans
-/// the row. Other scopes are returned unchanged.
-fn pretty_reply_line(text: &str, scope: Scope, width: usize) -> (String, bool) {
+/// One reply line after [`pretty_reply_line`].
+struct Pretty {
+    text: String,
+    heading: bool,
+    /// Indent of wrapped continuation rows (aligns them under the item text).
+    hang: usize,
+    accent: Option<(usize, usize)>,
+}
+
+/// Indent of list items in a reply, so points stand out from the prose.
+const LIST_INDENT: usize = 2;
+
+/// Tidy one line of the model's markdown reply for the log:
+/// - `## Title` becomes a bold `Title`; `---` draws a rule;
+/// - `-`/`*`/`+` bullets become `•` and numbered items keep their number, both
+///   indented with wrapped rows hanging under the item text;
+/// - plain lines right after a `Label:` line are listed as bullets until a
+///   blank line, so "Changes:" followed by points reads as a list;
+/// - a leading `Label:` (also `**Label:**`) is marked for the accent colour.
+///
+/// `in_list` carries the "after a `Label:` line" state across lines. Other
+/// scopes are returned unchanged.
+fn pretty_reply_line(text: &str, scope: Scope, width: usize, in_list: &mut bool) -> Pretty {
+    let plain = |t: String| Pretty { text: t, heading: false, hang: 0, accent: None };
     if scope != Scope::Assistant {
-        return (text.to_string(), false);
+        *in_list = false;
+        return plain(text.to_string());
     }
     let trimmed = text.trim_start();
-    let indent = &text[..text.len() - trimmed.len()];
+    let indent = text.len() - trimmed.len();
+    if trimmed.is_empty() {
+        *in_list = false;
+        return plain(String::new());
+    }
     let hashes = trimmed.chars().take_while(|&c| c == '#').count();
     if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
-        return (trimmed[hashes..].trim().to_string(), true);
+        let title = trimmed[hashes..].trim();
+        *in_list = title.ends_with(':');
+        return Pretty { text: title.to_string(), heading: true, hang: 0, accent: None };
     }
     if trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-') {
-        return ("─".repeat(width.min(40)), false);
+        *in_list = false;
+        return plain("─".repeat(width.min(40)));
     }
-    for bullet in ["- ", "* ", "+ "] {
-        if let Some(rest) = trimmed.strip_prefix(bullet) {
-            return (format!("{indent}• {rest}"), false);
-        }
+
+    // List marker: bullet, number, or implied by a preceding `Label:` line.
+    let pad = " ".repeat(LIST_INDENT + indent);
+    let (marker, body) = if let Some(rest) = ["- ", "* ", "+ "].iter().find_map(|b| trimmed.strip_prefix(b)) {
+        ("• ".to_string(), rest)
+    } else if let Some((num, rest)) = numbered_item(trimmed) {
+        (num, rest)
+    } else if *in_list {
+        ("• ".to_string(), trimmed)
+    } else {
+        // Plain prose: a `Label:` line opens an implied list below it.
+        let (body, accent) = label_prefix(trimmed);
+        *in_list = body.trim_end().ends_with(':');
+        return Pretty { text: body, heading: false, hang: 0, accent };
+    };
+    let (body, accent) = label_prefix(body);
+    let lead = format!("{pad}{marker}");
+    let lead_len = lead.chars().count();
+    Pretty {
+        text: format!("{lead}{body}"),
+        heading: false,
+        hang: display_width(&lead),
+        accent: accent.map(|(s, l)| (s + lead_len, l)),
     }
-    (text.to_string(), false)
+}
+
+/// `1. text` / `12) text` → (`"1. "`, `"text"`).
+fn numbered_item(s: &str) -> Option<(String, &str)> {
+    let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 || digits > 3 {
+        return None;
+    }
+    let rest = &s[digits..];
+    let body = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))?;
+    Some((format!("{} ", &s[..digits + 1]), body))
+}
+
+/// Split a short leading `Label:` off `s` for the accent colour. Bold markers
+/// around it (`**Push:**`, `**Push**:`) are dropped. URLs, times and long
+/// sentences that merely contain a colon are left alone.
+fn label_prefix(s: &str) -> (String, Option<(usize, usize)>) {
+    let (inner, bolded) = match s.strip_prefix("**") {
+        Some(rest) => (rest, true),
+        None => (s, false),
+    };
+    let Some(colon) = inner.find(':') else {
+        return (s.to_string(), None);
+    };
+    let label = inner[..colon].trim_end_matches("**");
+    let after = &inner[colon + 1..];
+    let after = if bolded { after.strip_prefix("**").unwrap_or(after) } else { after };
+    let ok = !label.is_empty()
+        && label.chars().count() <= 32
+        && label.split_whitespace().count() <= 4
+        && label.chars().next().is_some_and(|c| c.is_alphabetic())
+        && !label.contains(['`', '*', '(', '[', '/'])
+        && (after.is_empty() || after.starts_with(' '));
+    if !ok {
+        return (s.to_string(), None);
+    }
+    let text = format!("{label}:{after}");
+    (text, Some((0, label.chars().count() + 1)))
+}
+
+/// Wrap like [`wrap_line`], but indent continuation rows by `hang` cells so a
+/// list item's wrapped text lines up under its first word.
+fn wrap_hanging(text: &str, width: usize, hang: usize) -> Vec<String> {
+    let rows = wrap_line(text, width);
+    if hang == 0 || rows.len() < 2 || width <= hang + 8 {
+        return rows;
+    }
+    let mut out = vec![rows[0].clone()];
+    let rest: String = rows[1..].concat();
+    for part in wrap_line(rest.trim_start(), width - hang) {
+        out.push(format!("{}{part}", " ".repeat(hang)));
+    }
+    out
 }
 
 /// Wrap text at `width` display cells, splitting on `\n` first.
@@ -1722,6 +1825,7 @@ impl Live {
                     Some(row) => (row.text.as_str(), row.scope, row.continuation, row.running, row.heading),
                     None => ("", Scope::System, true, false, false),
                 };
+                let accent = row.and_then(|r| r.accent);
                 if cont || text.trim().is_empty() {
                     // continuation/blank row: no gutter or label, just the bar
                     queue!(
@@ -1753,6 +1857,20 @@ impl Live {
                 // Body: light markdown (bold/italic/code) with the scope colour
                 // as the base style; padding is measured on visible width so the
                 // right border always lines up.
+                // A `Label:` prefix is painted in the accent colour, the rest as usual.
+                let (lead, label, text) = match accent {
+                    Some((start, len)) => {
+                        let a = text.char_indices().nth(start).map_or(text.len(), |(i, _)| i);
+                        let b = text.char_indices().nth(start + len).map_or(text.len(), |(i, _)| i);
+                        (&text[..a], &text[a..b], &text[b..])
+                    }
+                    None => ("", "", text),
+                };
+                let pre_w = display_width(lead) + display_width(label);
+                let body_w = body_w.saturating_sub(pre_w);
+                if accent.is_some() {
+                    queue!(out, Print(lead), Print(self.sgr("1;36", label)))?;
+                }
                 let spans = parse_spans(text);
                 let plain = spans_plain(&spans);
                 let clipped = truncate_display(&plain, body_w);
@@ -2593,12 +2711,33 @@ mod tests {
         let texts: Vec<&str> = snap.rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(texts[0], "Selesai");
         assert!(snap.rows[0].heading);
-        assert_eq!(texts[1], "• fixed the CSP");
-        assert_eq!(texts[2], "  • nested");
+        assert_eq!(texts[1], "  • fixed the CSP");
+        assert_eq!(texts[2], "    • nested");
         assert!(texts[3].starts_with("───"));
         // Tool output is left untouched.
         t.push("- raw", Scope::Tool);
         assert_eq!(t.snapshot(80, 10).rows.last().unwrap().text, "- raw");
+    }
+
+    #[test]
+    fn points_after_a_label_colon_are_listed_indented_and_labels_coloured() {
+        let t = Transcript::new();
+        t.push_text(
+            "Catatan kecil:\nfirst point here\nsecond point that is long enough to wrap\n\n**Push:** done to origin\n1. one\nsee https://x.io/a:b and 10:30\n",
+        );
+        let snap = t.snapshot(30, 20);
+        let texts: Vec<&str> = snap.rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts[0], "Catatan kecil:");
+        assert_eq!(snap.rows[0].accent, Some((0, 14)), "label before the colon is accented");
+        assert_eq!(texts[1], "  • first point here");
+        assert_eq!(texts[2].trim_end(), "  • second point that is long");
+        assert_eq!(texts[3], "    enough to wrap", "wrapped row hangs under the item text");
+        assert_eq!(texts[4], "", "blank line ends the implied list");
+        assert_eq!(texts[5], "Push: done to origin", "bold markers around the label are dropped");
+        assert_eq!(snap.rows[5].accent, Some((0, 5)));
+        assert_eq!(texts[6], "  1. one");
+        assert!(texts[7].starts_with("see https"), "{texts:?}");
+        assert_eq!(snap.rows[7].accent, None, "a colon in a URL/time is not a label");
     }
 
     #[test]
