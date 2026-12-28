@@ -1061,6 +1061,69 @@ impl InputState {
     }
 }
 
+/// Submitted-prompt history for ↑/↓ recall in the chat prompt.
+#[derive(Default, Debug, Clone)]
+pub struct InputHistory {
+    entries: Vec<String>,
+    /// Index into `entries` while browsing; `None` when editing a fresh line.
+    pos: Option<usize>,
+    /// The in-progress line saved when browsing starts, restored on the way back.
+    draft: String,
+}
+
+impl InputHistory {
+    /// Record a submitted line. Empty lines and an immediate repeat are skipped.
+    pub fn push(&mut self, line: &str) {
+        self.pos = None;
+        self.draft.clear();
+        if line.trim().is_empty() {
+            return;
+        }
+        if self.entries.last().map(String::as_str) == Some(line) {
+            return;
+        }
+        self.entries.push(line.to_string());
+    }
+
+    /// Older prompt into `buf`. False when there is nothing older to show.
+    pub fn prev(&mut self, buf: &mut String) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        match self.pos {
+            None => {
+                self.draft = buf.clone();
+                self.pos = Some(self.entries.len() - 1);
+            }
+            Some(0) => return false,
+            Some(i) => self.pos = Some(i - 1),
+        }
+        *buf = self.entries[self.pos.unwrap()].clone();
+        true
+    }
+
+    /// Newer prompt into `buf`, restoring the draft after the newest entry.
+    /// False when not browsing history.
+    pub fn next(&mut self, buf: &mut String) -> bool {
+        let Some(i) = self.pos else {
+            return false;
+        };
+        if i + 1 < self.entries.len() {
+            self.pos = Some(i + 1);
+            *buf = self.entries[i + 1].clone();
+        } else {
+            self.pos = None;
+            *buf = std::mem::take(&mut self.draft);
+        }
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = None;
+        self.draft.clear();
+    }
+}
+
 /// A generic interactive list picker: ↑/↓ to move, Enter to pick, Esc to
 /// cancel, and typing filters the entries.
 #[derive(Debug, Default, Clone)]
@@ -1290,6 +1353,8 @@ pub struct Live {
     title: String,
     events: EventStream,
     input: InputState,
+    /// Previously submitted prompts (↑/↓ recall).
+    history: InputHistory,
     /// Slash-command completion popup state.
     completion: Completion,
     /// When true, typed characters are not echoed (secrets like API keys).
@@ -1309,6 +1374,7 @@ impl Live {
             title,
             events: EventStream::new(),
             input: InputState::default(),
+            history: InputHistory::default(),
             completion: Completion::default(),
             secret_input: false,
             picker_state: None,
@@ -1740,6 +1806,7 @@ impl Live {
 
     async fn read_line_inner(&mut self, prompt: &str, approval: Option<&str>) -> Result<PromptResult> {
         self.input = InputState::default();
+        self.history.reset();
         self.completion = Completion::default();
         self.draw(prompt, approval)?;
         self.last_tick = Instant::now();
@@ -1809,6 +1876,7 @@ impl Live {
                                     if self.completion.is_open() {
                                         if let Some(cmd) = self.completion.current() {
                                             let line = cmd.command();
+                                            self.history.push(&line);
                                             self.input = InputState::default();
                                             self.completion = Completion::default();
                                             self.draw(prompt, approval)?;
@@ -1816,6 +1884,7 @@ impl Live {
                                         }
                                     }
                                     let line = std::mem::take(&mut self.input.buf);
+                                    self.history.push(&line);
                                     self.input = InputState::default();
                                     self.completion = Completion::default();
                                     self.draw(prompt, approval)?;
@@ -1850,9 +1919,29 @@ impl Live {
                                     self.input.line_end()
                                 }
                                 // Plain ↑/↓ move between input lines; at the first/last
-                                // line (or on one-line input) they scroll the log.
-                                (KeyCode::Up, KeyModifiers::NONE) if self.input.up() => {}
-                                (KeyCode::Down, KeyModifiers::NONE) if self.input.down() => {}
+                                // line they recall older/newer prompts, and only on
+                                // one-line input with no history left they scroll the log.
+                                (KeyCode::Up, KeyModifiers::NONE) => {
+                                    if !self.input.up() {
+                                        if self.history.prev(&mut self.input.buf) {
+                                            self.input.cursor = self.input.buf.len();
+                                            // History lines are complete prompts; no completion popup.
+                                            self.completion = Completion::default();
+                                        } else {
+                                            self.handle_scroll_key(code, modifiers);
+                                        }
+                                    }
+                                }
+                                (KeyCode::Down, KeyModifiers::NONE) => {
+                                    if !self.input.down() {
+                                        if self.history.next(&mut self.input.buf) {
+                                            self.input.cursor = self.input.buf.len();
+                                            self.completion = Completion::default();
+                                        } else {
+                                            self.handle_scroll_key(code, modifiers);
+                                        }
+                                    }
+                                }
                                 (KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End, _) => {
                                     self.handle_scroll_key(code, modifiers);
                                 }
@@ -2304,6 +2393,34 @@ mod tests {
         assert_eq!(Scope::Code.label(), "code");
         assert_ne!(Scope::Tool.sgr(), Scope::User.sgr());
         assert!(Scope::Error.sgr().contains("31"));
+    }
+
+    #[test]
+    fn input_history_recalls_older_prompts_and_restores_the_draft() {
+        let mut h = InputHistory::default();
+        let mut buf = String::new();
+        assert!(!h.prev(&mut buf), "nothing to recall yet");
+        h.push("fix the login bug");
+        h.push("fix the login bug");
+        h.push("");
+        h.push("now add tests");
+        assert_eq!(h.entries.len(), 2, "duplicates and blanks are skipped");
+        buf = "draft".into();
+        assert!(h.prev(&mut buf));
+        assert_eq!(buf, "now add tests");
+        assert!(h.prev(&mut buf));
+        assert_eq!(buf, "fix the login bug");
+        assert!(!h.prev(&mut buf), "oldest entry reached");
+        assert!(h.next(&mut buf));
+        assert_eq!(buf, "now add tests");
+        assert!(h.next(&mut buf));
+        assert_eq!(buf, "draft", "draft restored after newest entry");
+        assert!(!h.next(&mut buf));
+        // A denied-tool prompt was pushed on submit, so it can be resent as-is.
+        h.push("run the migration");
+        buf.clear();
+        assert!(h.prev(&mut buf));
+        assert_eq!(buf, "run the migration");
     }
 
     #[test]

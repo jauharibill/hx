@@ -148,9 +148,11 @@ terminal scrollback), a spinner while the agent works, and permission
 prompts answered inline just above the input line. The input box is
 multi-line: Enter sends, Shift+Enter (terminals with the kitty keyboard
 protocol), Alt+Enter or Ctrl-J insert a line break, and pasted text keeps its
-line breaks. ←/→ move the cursor, ↑/↓ move between input lines (and scroll
-the log on the first/last line), Home/End or Ctrl-A/Ctrl-E jump to the line
-start/end, and the box grows up to 8 rows before it scrolls. On a pipe or non-terminal
+line breaks. ←/→ move the cursor, ↑/↓ move between input lines; on the
+first/last line they recall older/newer submitted prompts (including a prompt
+whose tool approval was denied, so it can be resent), and on a one-line input
+with no history left they scroll the log. Home/End or Ctrl-A/Ctrl-E jump to
+the line start/end, and the box grows up to 8 rows before it scrolls. On a pipe or non-terminal
 stdout it degrades to plain lines, so `hx chat | tee log.txt` and CI keep
 working.
 
