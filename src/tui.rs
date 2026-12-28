@@ -130,6 +130,8 @@ pub enum Scope {
     System,
     /// Failures.
     Error,
+    /// A tool call that failed.
+    ToolFail,
 }
 
 impl Scope {
@@ -142,6 +144,7 @@ impl Scope {
             Scope::System => "·",
             Scope::Code => "⎘",
             Scope::Error => "✗",
+            Scope::ToolFail => "✗",
         }
     }
 
@@ -154,6 +157,7 @@ impl Scope {
             Scope::System => "sys",
             Scope::Code => "code",
             Scope::Error => "err",
+            Scope::ToolFail => "tool",
         }
     }
 
@@ -162,10 +166,11 @@ impl Scope {
         match self {
             Scope::User => "1;36",
             Scope::Assistant => "",
-            Scope::Tool => "2;35",
+            Scope::Tool => "32",
             Scope::System => "2",
             Scope::Code => "36",
             Scope::Error => "1;31",
+            Scope::ToolFail => "1;31",
         }
     }
 
@@ -174,10 +179,11 @@ impl Scope {
         match self {
             Scope::User => "1",
             Scope::Assistant => "",
-            Scope::Tool => "2",
+            Scope::Tool => "32",
             Scope::System => "2",
             Scope::Code => "36",
             Scope::Error => "31",
+            Scope::ToolFail => "31",
         }
     }
 }
@@ -189,11 +195,13 @@ pub struct LogLine {
     pub scope: Scope,
     /// True when this row continues the previous one (no gutter/label).
     pub continuation: bool,
+    /// True while a tool call is still running (painted yellow).
+    pub running: bool,
 }
 
 impl LogLine {
     pub fn new(text: impl Into<String>, scope: Scope) -> Self {
-        LogLine { text: text.into(), scope, continuation: false }
+        LogLine { text: text.into(), scope, continuation: false, running: false }
     }
 }
 
@@ -202,6 +210,8 @@ pub struct Row {
     pub text: String,
     pub scope: Scope,
     pub continuation: bool,
+    /// A tool call still in flight: painted yellow instead of green.
+    pub running: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -290,6 +300,40 @@ impl Transcript {
         g.lines.push(LogLine::new(text, scope));
     }
 
+
+    /// Record a tool call that just started: shown yellow ("→ bash") until
+    /// its result arrives.
+    pub fn tool_started(&self, name: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.lines.push(LogLine {
+            text: format!("→ {name}"),
+            scope: Scope::Tool,
+            continuation: false,
+            running: true,
+        });
+    }
+
+    /// Complete the newest running call to `name`, turning the row green (or
+    /// red on failure) with its result preview. Falls back to appending a new
+    /// row when the start was not recorded in this transcript.
+    pub fn tool_finished(&self, name: &str, ok: bool, preview: &str) {
+        let mark = if ok { "✓" } else { "✗" };
+        let text = format!("{mark} {name}  {preview}");
+        let scope = if ok { Scope::Tool } else { Scope::ToolFail };
+        let mut g = self.inner.lock().unwrap();
+        if let Some(line) = g
+            .lines
+            .iter_mut()
+            .rev()
+            .find(|l| l.running && l.scope == Scope::Tool && l.text == format!("→ {name}"))
+        {
+            line.text = text;
+            line.scope = scope;
+            line.running = false;
+            return;
+        }
+        g.lines.push(LogLine::new(text, scope));
+    }
 
     /// Feed streamed text: complete rows become log lines, the tail stays as a
     /// partial row until a newline (or `finish_partial`) arrives.
@@ -444,13 +488,14 @@ impl Transcript {
                     scope: line.scope,
                     // only the first row of an entry carries the gutter/label
                     continuation: line.continuation || i > 0,
+                    running: line.running && i == 0,
                 });
             }
         }
         if !g.partial.is_empty() {
             let sc = g.partial_scope.unwrap_or(Scope::Assistant);
             for (i, part) in wrap_line(&g.partial, width).into_iter().enumerate() {
-                rows.push(Row { text: part, scope: sc, continuation: i > 0 });
+                rows.push(Row { text: part, scope: sc, continuation: i > 0, running: false });
             }
         }
         g.content_rows = rows.len();
@@ -1481,9 +1526,9 @@ impl Live {
                 let y = 2 + r as u16;
                 queue!(out, MoveTo(0, y), Print(self.dim("│")))?;
                 let row = snap.rows.get(r);
-                let (text, scope, cont) = match row {
-                    Some(row) => (row.text.as_str(), row.scope, row.continuation),
-                    None => ("", Scope::System, true),
+                let (text, scope, cont, running) = match row {
+                    Some(row) => (row.text.as_str(), row.scope, row.continuation, row.running),
+                    None => ("", Scope::System, true, false),
                 };
                 if cont || text.trim().is_empty() {
                     // continuation/blank row: no gutter or label, just the bar
@@ -1497,7 +1542,8 @@ impl Live {
                     let gutter = scope.gutter();
                     let label = scope.label();
                     let pad = label_w.saturating_sub(display_width(label));
-                    let code = scope.sgr();
+                    // Running tool calls are yellow, finished ones green (red on failure).
+                    let code = if running { "1;33" } else { scope.sgr() };
                     let head = format!("{gutter} {label}");
                     let painted_head = if self.color && !code.is_empty() {
                         format!("\x1b[{}m{head}\x1b[0m", code)
@@ -1518,7 +1564,7 @@ impl Live {
                 let spans = parse_spans(text);
                 let plain = spans_plain(&spans);
                 let clipped = truncate_display(&plain, body_w);
-                let body_code = scope.body_sgr();
+                let body_code = if running { "33" } else { scope.body_sgr() };
                 let painted = if self.color && !clipped.is_empty() {
                     let styled = spans_ansi(&spans, body_code);
                     // re-apply the clip on the styled string by trimming spans
@@ -2240,6 +2286,32 @@ mod tests {
         assert_eq!(Scope::Code.label(), "code");
         assert_ne!(Scope::Tool.sgr(), Scope::User.sgr());
         assert!(Scope::Error.sgr().contains("31"));
+    }
+
+    #[test]
+    fn tool_call_is_yellow_while_running_then_green_or_red() {
+        let t = Transcript::new();
+        t.tool_started("bash");
+        let snap = t.snapshot(40, 5);
+        let row = snap.rows.last().unwrap();
+        assert!(row.running, "running call paints yellow");
+        assert_eq!(row.text, "→ bash");
+        assert_eq!(row.scope, Scope::Tool);
+        assert!(Scope::Tool.sgr().contains("32"), "done tool is green");
+        t.tool_finished("bash", true, "ok");
+        let snap = t.snapshot(40, 5);
+        assert_eq!(snap.rows.len(), 1, "the running row is updated in place");
+        let row = snap.rows.last().unwrap();
+        assert!(!row.running);
+        assert_eq!(row.text, "✓ bash  ok");
+        assert_eq!(row.scope, Scope::Tool);
+        t.tool_started("read_file");
+        t.tool_finished("read_file", false, "denied");
+        let snap = t.snapshot(40, 5);
+        let row = snap.rows.last().unwrap();
+        assert_eq!(row.scope, Scope::ToolFail);
+        assert!(Scope::ToolFail.sgr().contains("31"));
+        assert_eq!(row.text, "✗ read_file  denied");
     }
 
     #[test]

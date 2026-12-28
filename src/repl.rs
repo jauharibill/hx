@@ -1088,12 +1088,11 @@ impl Repl {
             }
             AgentEvent::ToolStart { name } => {
                 transcript.finish_partial();
-                transcript.push(format!("→ {name}"), Scope::Tool);
+                transcript.tool_started(&name);
             }
             AgentEvent::ToolEnd { name, ok, preview } => {
                 transcript.finish_partial();
-                let mark = if ok { "✓" } else { "✗" };
-                transcript.push(format!("{mark} {name}  {preview}"), Scope::Tool);
+                transcript.tool_finished(&name, ok, &preview);
             }
             AgentEvent::Warning(w) => {
                 transcript.finish_partial();
