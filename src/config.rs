@@ -66,10 +66,11 @@ extra_dirs = []
 # instructions (persona, rules, knowledge base, persistent notes). `~/` expands
 # to the home directory; other entries are relative to the working directory.
 # A missing file is skipped; CLAUDE.md is only used when no AGENTS.md sits next
-# to it. The `remember` tool appends notes to memory_file.
+# to it. The user-wide ~/AGENTS.md loads before the hx-scoped ~/.hx/AGENTS.md so
+# hx rules can refine it. The `remember` tool appends notes to memory_file.
 [agents]
 enabled = true
-files = ["~/.hx/AGENTS.md", "AGENTS.md", "AGENTS.local.md", "CLAUDE.md"]
+files = ["~/AGENTS.md", "~/.hx/AGENTS.md", "AGENTS.md", "AGENTS.local.md", "CLAUDE.md"]
 memory_file = "AGENTS.local.md"
 max_file_bytes = 16384              # per file; longer files are clipped
 

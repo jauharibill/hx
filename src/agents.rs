@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 /// Files injected into the system prompt, in order. `~/` expands to the home
 /// directory, anything else is relative to the working directory. Missing
 /// files are skipped, so a project only pays for what it actually has.
-pub const DEFAULT_FILES: &[&str] = &["~/.hx/AGENTS.md", "AGENTS.md", "AGENTS.local.md", "CLAUDE.md"];
+/// The user-wide `~/AGENTS.md` comes first and the hx-scoped `~/.hx/AGENTS.md`
+/// after it, so hx rules can refine or override the general ones.
+pub const DEFAULT_FILES: &[&str] = &["~/AGENTS.md", "~/.hx/AGENTS.md", "AGENTS.md", "AGENTS.local.md", "CLAUDE.md"];
 /// Where the `remember` tool appends persistent notes.
 pub const DEFAULT_MEMORY_FILE: &str = "AGENTS.local.md";
 /// Per-file ceiling for what goes into the prompt.
@@ -318,7 +320,7 @@ mod tests {
         let dir = tmpdir("global");
         let fake_home = dir.join("home");
         std::fs::create_dir_all(fake_home.join(".hx")).unwrap();
-        std::fs::write(fake_home.join(".hx").join("AGENTS.md"), "global persona").unwrap();
+        std::fs::write(fake_home.join(".hx").join("AGENTS.md"), "hx internal rules").unwrap();
         let work = dir.join("proj");
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(work.join("AGENTS.md"), "project rules").unwrap();
@@ -326,7 +328,36 @@ mod tests {
         let displays: Vec<&str> = files.iter().map(|f| f.display.as_str()).collect();
         assert_eq!(displays, vec!["~/.hx/AGENTS.md", "AGENTS.md"]);
         let section = prompt_section(&files).unwrap();
-        assert!(section.find("global persona").unwrap() < section.find("project rules").unwrap());
+        assert!(section.find("hx internal rules").unwrap() < section.find("project rules").unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn user_global_comes_before_hx_internal() {
+        let dir = tmpdir("two-globals");
+        let fake_home = dir.join("home");
+        std::fs::create_dir_all(fake_home.join(".hx")).unwrap();
+        std::fs::write(fake_home.join("AGENTS.md"), "user-wide rules").unwrap();
+        std::fs::write(fake_home.join(".hx").join("AGENTS.md"), "hx internal rules").unwrap();
+        let work = dir.join("proj");
+        std::fs::create_dir_all(&work).unwrap();
+        let files = discover_with_home(&work, &fake_home, &cfg());
+        let displays: Vec<&str> = files.iter().map(|f| f.display.as_str()).collect();
+        assert_eq!(displays, vec!["~/AGENTS.md", "~/.hx/AGENTS.md"]);
+        let section = prompt_section(&files).unwrap();
+        assert!(section.find("user-wide rules").unwrap() < section.find("hx internal rules").unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn home_workdir_does_not_load_the_global_file_twice() {
+        let dir = tmpdir("home-wd");
+        let fake_home = dir.join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::write(fake_home.join("AGENTS.md"), "user-wide rules").unwrap();
+        let files = discover_with_home(&fake_home, &fake_home, &cfg());
+        assert_eq!(files.len(), 1, "{:?}", files.iter().map(|f| &f.display).collect::<Vec<_>>());
+        assert_eq!(files[0].display, "~/AGENTS.md");
         let _ = std::fs::remove_dir_all(dir);
     }
 

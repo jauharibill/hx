@@ -371,15 +371,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hx-engine-agents-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("AGENTS.md"), "answer in Indonesian").unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "duplicate claude rules").unwrap();
         let cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         let db = dir.join("state.db");
         let store = Store::open(&db).unwrap();
         let engine = Engine::new(cfg, store, Some(dir.clone()), false);
         let files = engine.agents_files.clone();
-        assert_eq!(files.len(), 1, "exactly the project AGENTS.md, not a CLAUDE.md");
-        assert_eq!(files[0].display, "AGENTS.md");
+        // The real home may or may not carry ~/AGENTS.md or ~/.hx/AGENTS.md, so
+        // assert on the project entries instead of an exact count.
+        let displays: Vec<&str> = files.iter().map(|f| f.display.as_str()).collect();
+        assert!(displays.contains(&"AGENTS.md"), "{displays:?}");
+        assert!(!displays.contains(&"CLAUDE.md"), "CLAUDE.md dropped next to an AGENTS.md");
         let section = agents::prompt_section(&files).unwrap();
         assert!(section.contains("answer in Indonesian"), "{section}");
+        assert!(!section.contains("duplicate claude rules"), "{section}");
         assert!(section.contains("--- AGENTS.md ---"));
         assert!(section.contains("guardrails win"));
         let _ = std::fs::remove_dir_all(&dir);
