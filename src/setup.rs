@@ -1,4 +1,5 @@
-use crate::config::Config;
+use crate::config::{self, Config};
+use crate::connect;
 use crate::provider;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -28,63 +29,6 @@ enum Section {
     Slack,
 }
 
-struct ProviderChoice {
-    label: &'static str,
-    provider: &'static str,
-    base_url: &'static str,
-    key_required: bool,
-}
-
-const PROVIDERS: &[ProviderChoice] = &[
-    ProviderChoice {
-        label: "Anthropic (Claude API key)",
-        provider: "anthropic",
-        base_url: "https://api.anthropic.com",
-        key_required: true,
-    },
-    ProviderChoice {
-        label: "OpenAI",
-        provider: "openai_compat",
-        base_url: "https://api.openai.com/v1",
-        key_required: true,
-    },
-    ProviderChoice {
-        label: "OpenRouter",
-        provider: "openai_compat",
-        base_url: "https://openrouter.ai/api/v1",
-        key_required: true,
-    },
-    ProviderChoice {
-        label: "DeepSeek",
-        provider: "openai_compat",
-        base_url: "https://api.deepseek.com/v1",
-        key_required: true,
-    },
-    ProviderChoice {
-        label: "Groq",
-        provider: "openai_compat",
-        base_url: "https://api.groq.com/openai/v1",
-        key_required: true,
-    },
-    ProviderChoice {
-        label: "Ollama (local, no key needed)",
-        provider: "openai_compat",
-        base_url: "http://127.0.0.1:11434/v1",
-        key_required: false,
-    },
-    ProviderChoice {
-        label: "LiteLLM / aswap proxy (local)",
-        provider: "openai_compat",
-        base_url: "http://127.0.0.1:8787/v1",
-        key_required: false,
-    },
-    ProviderChoice {
-        label: "Custom OpenAI-compatible endpoint",
-        provider: "openai_compat",
-        base_url: "",
-        key_required: false,
-    },
-];
 
 /// Interactive provider/model/API-key wizard (`hx connect`).
 pub async fn run_connect(cfg_arg: Option<&Path>, force: bool) -> Result<()> {
@@ -181,75 +125,119 @@ fn choose_setup_target() -> Result<Option<SetupTarget>> {
 
 async fn configure_provider(cfg: &mut Config) -> Result<()> {
     println!("Provider & model (API key auth; no subscription/OAuth login)\n");
-    let choice = choose_provider()?;
+    let items = connect::catalog(cfg);
+    let choice = choose_provider(&items)?;
     println!();
+    let is_custom = choice.custom || choice.creates;
+    // A custom row owns the dialect, url and key; prefill from the entry.
+    let stored = if choice.custom { cfg.custom_provider(&choice.provider).cloned() } else { None };
+    let mut dialect = stored.as_ref().map(|c| c.dialect.clone()).unwrap_or_else(|| choice.provider.clone());
+    if choice.creates {
+        dialect = choose_dialect()?;
+    }
 
-    let base_default = if choice.base_url.is_empty() { None } else { Some(choice.base_url) };
-    let base_url = match base_default {
-        Some(default) => loop {
-            let raw = prompt_with_default("Base URL", default)?;
-            if is_http_url(&raw) {
-                break canonical_base(choice.provider, &raw);
-            }
-            println!("Base URL must start with http:// or https://");
-        },
-        None => loop {
-            let raw = prompt_required("Base URL (e.g. https://api.openai.com/v1): ")?;
-            if is_http_url(&raw) {
-                break canonical_base(choice.provider, &raw);
-            }
-            println!("Base URL must start with http:// or https://");
-        },
+    let default_base = stored.as_ref().map(|c| c.base_url.clone()).unwrap_or_else(|| choice.base_url.clone());
+    let base_url = loop {
+        let raw = if default_base.is_empty() {
+            prompt_required("Base URL (e.g. https://api.openai.com/v1): ")?
+        } else {
+            prompt_with_default("Base URL", &default_base)?
+        };
+        if is_http_url(&raw) {
+            break canonical_base(&dialect, &raw);
+        }
+        println!("Base URL must start with http:// or https://");
     };
 
-    let existing_key = if cfg.model.provider == choice.provider
+    let name = match &stored {
+        Some(c) => c.name.clone(),
+        None if choice.creates => prompt_provider_name(cfg, &base_url)?,
+        None => String::new(),
+    };
+
+    // Offer to keep a literal key already stored for this target.
+    let keep = if is_custom {
+        stored.as_ref().map(|c| c.api_key.clone()).unwrap_or_default()
+    } else if cfg.model.provider == choice.provider
         && !cfg.model.api_key.is_empty()
-        && canonical_base(choice.provider, &cfg.model.base_url) == base_url
+        && canonical_base(&choice.provider, &cfg.model.base_url) == base_url
     {
         cfg.model.api_key.clone()
     } else {
         String::new()
     };
     let key_label = if choice.key_required { "API key" } else { "API key (optional, Enter to skip)" };
-    let mut api_key = if existing_key.is_empty() {
+    let mut api_key = if keep.is_empty() {
         read_secret(&format!("{key_label}: "))?
     } else {
         let input = read_secret(&format!("{key_label} [Enter keeps current key]: "))?;
-        if input.is_empty() { existing_key } else { input }
+        if input.is_empty() { keep } else { input }
     };
     while choice.key_required && api_key.is_empty() {
         println!("API key is required for {}.", choice.label);
         api_key = read_secret("API key: ")?;
     }
+    // A named provider can read its key from an env var instead of the file.
+    let mut api_key_env = String::new();
+    if choice.creates && api_key.is_empty() {
+        api_key_env = prompt_line("API key env var (optional, Enter to skip): ")?.to_ascii_uppercase();
+    }
+    let probe_key = if api_key.is_empty() { stored.as_ref().map(|c| c.key()).unwrap_or_default() } else { api_key.clone() };
 
-    let model = match list_models(choice.provider, &base_url, &api_key).await {
+    let mut available = match list_models(&dialect, &base_url, &probe_key).await {
         Ok(models) if !models.is_empty() => {
             println!("connected: {} model(s) available", models.len());
-            choose_model(&models)?
+            models
         }
         Ok(_) => {
             println!("connected: provider returned no models");
-            prompt_required("Model id: ")?
+            Vec::new()
         }
         Err(e) => {
             println!("warning: could not list models: {e:#}");
-            prompt_required("Model id: ")?
+            Vec::new()
         }
     };
+    if available.is_empty() {
+        let hint = stored.as_ref().map(|c| c.models.clone()).unwrap_or_default();
+        if !hint.is_empty() {
+            println!("using the {} model(s) saved with this provider", hint.len());
+            available = hint;
+        }
+    }
+    let model = if available.is_empty() { prompt_required("Model id: ")? } else { choose_model(&available)? };
 
-    cfg.model.provider = choice.provider.to_string();
-    cfg.model.model = model;
-    cfg.model.base_url = base_url;
-    cfg.model.api_key = api_key;
-    if cfg.model.api_key_env.is_empty() {
-        cfg.model.api_key_env = "HX_API_KEY".to_string();
+    if is_custom {
+        let mut entry = stored.unwrap_or_default();
+        entry.name = name;
+        entry.dialect = dialect.clone();
+        entry.base_url = base_url.clone();
+        if !api_key.is_empty() {
+            entry.api_key = api_key;
+            entry.api_key_env.clear();
+        }
+        if !api_key_env.is_empty() {
+            entry.api_key_env = api_key_env;
+            entry.api_key.clear();
+        }
+        connect::use_custom_provider(cfg, &entry, &model)?;
+    } else {
+        cfg.model.provider = dialect.clone();
+        cfg.model.model = model.clone();
+        cfg.model.base_url = base_url.clone();
+        cfg.model.api_key = api_key.clone();
+        if cfg.model.api_key_env.is_empty() {
+            cfg.model.api_key_env = "HX_API_KEY".to_string();
+        }
     }
 
+    // Show what was resolved: for a named provider the url/key live in the entry.
+    let r = cfg.resolve(None)?;
     println!();
-    println!("provider : {}", cfg.model.provider);
-    println!("base url : {}", cfg.model.base_url);
-    println!("model    : {}", cfg.model.model);
-    println!("api key  : {}", if cfg.model.api_key.is_empty() { "not set" } else { "set (hidden)" });
+    println!("provider : {}", r.provider_name);
+    println!("base url : {}", r.base_url);
+    println!("model    : {}", r.model);
+    println!("api key  : {}", if r.api_key.is_empty() { "not set" } else { "set (hidden)" });
     Ok(())
 }
 
@@ -601,19 +589,48 @@ fn print_summary(cfg: &Config, show_model: bool, show_channels: bool) {
     }
 }
 
-fn choose_provider() -> Result<ProviderChoice> {
+fn choose_provider(items: &[connect::CatalogItem]) -> Result<connect::CatalogItem> {
     println!("Provider (API key auth):");
-    for (i, p) in PROVIDERS.iter().enumerate() {
+    for (i, p) in items.iter().enumerate() {
         println!("  {:>2}) {}", i + 1, p.label);
     }
     loop {
         let input = prompt_with_default("Choose provider", "1")?;
         match input.parse::<usize>() {
-            Ok(n) if n >= 1 && n <= PROVIDERS.len() => {
-                let p = &PROVIDERS[n - 1];
-                return Ok(ProviderChoice { label: p.label, provider: p.provider, base_url: p.base_url, key_required: p.key_required });
-            }
-            _ => println!("choose a number from 1 to {}", PROVIDERS.len()),
+            Ok(n) if n >= 1 && n <= items.len() => return Ok(items[n - 1].clone()),
+            _ => println!("choose a number from 1 to {}", items.len()),
+        }
+    }
+}
+
+/// Wire protocol picker for a new named provider.
+fn choose_dialect() -> Result<String> {
+    println!("Wire protocol for the new provider:");
+    println!("  1) openai_compat — OpenAI Chat Completions");
+    println!("  2) anthropic — Claude Messages API");
+    loop {
+        let input = prompt_with_default("Choose", "1")?;
+        match input.to_lowercase().as_str() {
+            "1" | "openai_compat" => return Ok("openai_compat".into()),
+            "2" | "anthropic" => return Ok("anthropic".into()),
+            _ => println!("choose 1 or 2"),
+        }
+    }
+}
+
+/// Ask for the name of a new `[[custom_providers]]` entry until it is valid.
+fn prompt_provider_name(cfg: &Config, base_url: &str) -> Result<String> {
+    let default = connect::unique_provider_name(cfg, base_url);
+    loop {
+        let v = prompt_with_default("Provider name", &default)?.to_lowercase();
+        if v.is_empty() {
+            println!("a name is required ([a-z0-9_-]+)");
+            continue;
+        }
+        let probe = config::CustomProvider { name: v.clone(), ..Default::default() };
+        match probe.validate(&cfg.custom_providers) {
+            Ok(()) => return Ok(v),
+            Err(e) => println!("{e}"),
         }
     }
 }
@@ -879,8 +896,28 @@ mod tests {
 
     #[test]
     fn provider_catalog_has_expected_defaults() {
-        assert!(PROVIDERS.len() >= 5);
-        assert!(PROVIDERS.iter().any(|p| p.provider == "anthropic" && p.key_required));
-        assert!(PROVIDERS.iter().any(|p| p.provider == "openai_compat" && p.key_required));
+        let builtins = connect::catalog(&Config::default());
+        assert!(builtins.len() >= 5);
+        assert!(builtins.iter().any(|p| p.provider == "anthropic" && p.key_required));
+        assert!(builtins.iter().any(|p| p.provider == "openai_compat" && p.key_required));
+        assert!(builtins.iter().any(|p| p.creates), "the custom-endpoint row exists");
+    }
+
+    #[test]
+    fn custom_providers_appear_in_the_cli_catalog() {
+        let mut cfg = Config::default();
+        cfg.custom_providers.push(config::CustomProvider {
+            name: "myco".into(),
+            dialect: "anthropic".into(),
+            base_url: "https://myco.example/v1".into(),
+            ..Default::default()
+        });
+        let items = connect::catalog(&cfg);
+        let mine = items.iter().find(|i| i.custom).expect("custom row listed");
+        assert_eq!(mine.label, "myco (custom)");
+        assert_eq!(mine.provider, "myco");
+        assert_eq!(mine.base_url, "https://myco.example/v1");
+        // the create row still comes last
+        assert!(items.last().map(|i| i.creates).unwrap_or(false));
     }
 }

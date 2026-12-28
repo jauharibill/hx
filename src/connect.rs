@@ -6,17 +6,60 @@
 //! TUI can read a line with arrow-key support while the plain CLI keeps its
 //! simple stdin reader.
 
-use crate::config::{Config, Preset, ResolvedModel};
-use anyhow::{bail, Result};
+use crate::config::{Config, CustomProvider, Preset, ResolvedModel};
+use anyhow::{anyhow, bail, Result};
 use std::path::Path;
 
-/// One entry of the provider catalog.
+/// One entry of the built-in provider catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderChoice {
     pub label: &'static str,
     pub provider: &'static str,
     pub base_url: &'static str,
     pub key_required: bool,
+}
+
+/// One row of the wizard's provider list: a built-in catalog entry, a
+/// configured `[[custom_providers]]` entry, or the row that creates a new one.
+#[derive(Clone, Debug)]
+pub struct CatalogItem {
+    pub label: String,
+    /// Dialect for built-ins; the custom provider name for custom rows.
+    pub provider: String,
+    pub base_url: String,
+    pub key_required: bool,
+    /// Row is a configured `[[custom_providers]]` entry.
+    pub custom: bool,
+    /// Row creates a new `[[custom_providers]]` entry.
+    pub creates: bool,
+}
+
+/// The wizard's provider list: built-in entries, then the configured custom
+/// providers, then the row that creates a new one.
+pub fn catalog(cfg: &Config) -> Vec<CatalogItem> {
+    let mut items: Vec<CatalogItem> = PROVIDERS
+        .iter()
+        .map(|p| CatalogItem {
+            label: p.label.to_string(),
+            provider: p.provider.to_string(),
+            base_url: p.base_url.to_string(),
+            key_required: p.key_required,
+            custom: false,
+            creates: p.base_url.is_empty(),
+        })
+        .collect();
+    let mut customs: Vec<CatalogItem> = cfg.custom_providers.iter().map(|c| CatalogItem {
+        label: format!("{} (custom)", c.name),
+        provider: c.name.clone(),
+        base_url: c.base_url.clone(),
+        key_required: false,
+        custom: true,
+        creates: false,
+    }).collect();
+    customs.sort_by(|a, b| a.label.cmp(&b.label));
+    let at = items.iter().position(|i| i.creates).unwrap_or(items.len());
+    items.splice(at..at, customs);
+    items
 }
 
 /// The provider catalog offered by `/connect`.
@@ -126,11 +169,21 @@ pub async fn run_connect(
 ) -> Result<ConnectedProvider> {
     p.note("");
     p.note("Connect a provider — values are stored in ~/.hx/config.toml (keep it private).");
-    let items: Vec<String> = PROVIDERS.iter().map(|x| x.label.to_string()).collect();
-    let idx = p.choose("Provider", &items).await?;
-    let choice = &PROVIDERS[idx];
+    let items = catalog(cfg);
+    let labels: Vec<String> = items.iter().map(|x| x.label.clone()).collect();
+    let idx = p.choose("Provider", &labels).await?;
+    let item = items.into_iter().nth(idx).ok_or_else(|| anyhow!("no such provider"))?;
+    let is_custom = item.custom || item.creates;
+    let stored = if item.custom { cfg.custom_provider(&item.provider).cloned() } else { None };
 
-    let mut base_url = choice.base_url.to_string();
+    // A custom provider owns its dialect, url and key; those questions are
+    // prefilled from the entry when one is picked.
+    let mut dialect = stored.as_ref().map(|c| c.dialect.clone()).unwrap_or_else(|| item.provider.clone());
+    if item.creates {
+        dialect = ask_dialect(p).await?;
+    }
+
+    let mut base_url = stored.as_ref().map(|c| c.base_url.clone()).unwrap_or_else(|| item.base_url.clone());
     loop {
         let v = if base_url.is_empty() {
             p.ask("Base URL", None).await?
@@ -152,26 +205,62 @@ pub async fn run_connect(
         base_url = v;
         break;
     }
-
-    let mut api_key = String::new();
-    if choice.key_required {
-        let v = p.ask_hidden("API key").await?;
-        if v.trim().is_empty() {
-            bail!("an api key is required for {}", choice.label);
-        }
-        api_key = v.trim().to_string();
+    let canonical = canonical_base(&dialect, &base_url);
+    let mut name = stored.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+    if item.creates {
+        name = ask_name(p, cfg, &canonical).await?;
     }
 
-    let canonical = canonical_base(choice.provider, &base_url);
-    let mut model = String::new();
-    match crate::setup::list_models(choice.provider, &canonical, &api_key).await {
+    let mut typed_key = None;
+    let mut typed_env = None;
+    let has_stored_key = stored.as_ref().map(|c| !c.key().is_empty()).unwrap_or(false);
+    if item.key_required && !has_stored_key {
+        let v = p.ask_hidden("API key").await?;
+        if v.trim().is_empty() {
+            bail!("an api key is required for {}", item.label);
+        }
+        typed_key = Some(v.trim().to_string());
+    } else {
+        let label = if has_stored_key { "API key [Enter keeps the stored key]" } else { "API key (optional, Enter to skip)" };
+        let v = p.ask_hidden(label).await?.trim().to_string();
+        if v.is_empty() {
+            if item.creates {
+                let e = p.ask("API key env var (optional, Enter to skip)", None).await?.trim().to_string();
+                if !e.is_empty() {
+                    typed_env = Some(e.to_ascii_uppercase());
+                }
+            }
+        } else {
+            typed_key = Some(v);
+        }
+    }
+    let probe_key = typed_key.clone().or_else(|| stored.as_ref().map(|c| c.key())).unwrap_or_default();
+
+    let mut available = match crate::setup::list_models(&dialect, &canonical, &probe_key).await {
         Ok(models) if !models.is_empty() => {
             p.note(&format!("{} model(s) available at this endpoint", models.len()));
-            let pick = p.choose("Model", &models).await?;
-            model = models[pick].clone();
+            models
         }
-        Ok(_) => p.note("the endpoint returned no models"),
-        Err(e) => p.note(&format!("could not list models: {e}")),
+        Ok(_) => {
+            p.note("the endpoint returned no models");
+            Vec::new()
+        }
+        Err(e) => {
+            p.note(&format!("could not list models: {e}"));
+            Vec::new()
+        }
+    };
+    if available.is_empty() {
+        let hint = stored.as_ref().map(|c| c.models.clone()).unwrap_or_default();
+        if !hint.is_empty() {
+            p.note(&format!("using the {} model(s) saved with this provider", hint.len()));
+            available = hint;
+        }
+    }
+    let mut model = String::new();
+    if !available.is_empty() {
+        let pick = p.choose("Model", &available).await?;
+        model = available.get(pick).cloned().unwrap_or_default();
     }
     if model.is_empty() {
         let v = p.ask("Model id", None).await?;
@@ -181,7 +270,7 @@ pub async fn run_connect(
         }
     }
 
-    let default_preset = slug(choice.label);
+    let default_preset = if item.creates { name.clone() } else { slug(&item.label) };
     let save = p.confirm("Save this provider as a preset?", true).await?;
     let preset_name = if save {
         let typed = p.ask("Preset name", Some(&default_preset)).await?;
@@ -196,24 +285,41 @@ pub async fn run_connect(
     };
 
     // Apply to the active model section.
-    cfg.model.provider = choice.provider.to_string();
-    cfg.model.base_url = canonical.clone();
-    cfg.model.api_key = api_key.clone();
-    cfg.model.api_key_env = String::new();
-    cfg.model.model = model.clone();
+    if is_custom {
+        let mut entry = stored.clone().unwrap_or_default();
+        entry.name = name.clone();
+        entry.dialect = dialect.clone();
+        entry.base_url = canonical.clone();
+        if let Some(key) = &typed_key {
+            entry.api_key = key.clone();
+            entry.api_key_env.clear();
+        }
+        if let Some(env) = &typed_env {
+            entry.api_key_env = env.clone();
+            entry.api_key.clear();
+        }
+        use_custom_provider(cfg, &entry, &model)?;
+    } else {
+        cfg.model.provider = dialect.clone();
+        cfg.model.base_url = canonical.clone();
+        cfg.model.api_key = typed_key.clone().unwrap_or_default();
+        cfg.model.api_key_env = String::new();
+        cfg.model.model = model.clone();
+    }
 
-    if let Some(name) = &preset_name {
-        let preset = Preset {
-            name: name.clone(),
-            provider: Some(choice.provider.to_string()),
+    if let Some(preset) = &preset_name {
+        let entry = Preset {
+            name: preset.clone(),
+            provider: Some(if is_custom { name.clone() } else { dialect.clone() }),
             model: Some(model.clone()),
-            base_url: Some(canonical.clone()),
-            api_key: Some(api_key.clone()),
-            api_key_env: Some(String::new()),
+            // A preset on a named provider inherits url/key from that entry.
+            base_url: if is_custom { None } else { Some(canonical.clone()) },
+            api_key: if is_custom { None } else { Some(typed_key.clone().unwrap_or_default()) },
+            api_key_env: if is_custom { None } else { Some(String::new()) },
         };
-        match cfg.preset.iter_mut().find(|x| x.name == *name) {
-            Some(slot) => *slot = preset,
-            None => cfg.preset.push(preset),
+        match cfg.preset.iter_mut().find(|x| x.name == *preset) {
+            Some(slot) => *slot = entry,
+            None => cfg.preset.push(entry),
         }
     }
 
@@ -221,14 +327,90 @@ pub async fn run_connect(
         Config::save(path, cfg)?;
         p.note(&format!("saved to {}", path.display()));
     }
-    p.note(&format!("provider: {} · model: {}", choice.provider, model));
+    p.note(&format!("provider: {} · model: {}", if is_custom { &name } else { &dialect }, model));
 
     Ok(ConnectedProvider {
-        provider: choice.provider.to_string(),
+        provider: if is_custom { name } else { dialect },
         base_url: canonical,
         model,
         preset: preset_name,
     })
+}
+
+/// Ask which wire protocol a new named provider speaks.
+async fn ask_dialect(p: &mut dyn Prompter) -> Result<String> {
+    const DIALECTS: [(&str, &str); 2] = [
+        ("openai_compat — OpenAI Chat Completions", "openai_compat"),
+        ("anthropic — Claude Messages API", "anthropic"),
+    ];
+    let labels: Vec<String> = DIALECTS.iter().map(|(l, _)| l.to_string()).collect();
+    let idx = p.choose("Wire protocol", &labels).await?;
+    Ok(DIALECTS.get(idx).map(|(_, d)| d.to_string()).unwrap_or_else(|| "openai_compat".into()))
+}
+
+/// Ask for the name of a new `[[custom_providers]]` entry until it is valid.
+async fn ask_name(p: &mut dyn Prompter, cfg: &Config, base_url: &str) -> Result<String> {
+    let default = unique_provider_name(cfg, base_url);
+    loop {
+        let v = p.ask("Provider name", Some(&default)).await?.trim().to_lowercase();
+        if v.is_empty() {
+            p.note("a name is required ([a-z0-9_-]+)");
+            continue;
+        }
+        let probe = CustomProvider { name: v.clone(), ..Default::default() };
+        match probe.validate(&cfg.custom_providers) {
+            Ok(()) => return Ok(v),
+            Err(e) => p.note(&e.to_string()),
+        }
+    }
+}
+
+/// A free provider name derived from the url's host, numbered when taken.
+pub fn unique_provider_name(cfg: &Config, base_url: &str) -> String {
+    let base = host_slug(base_url);
+    if cfg.custom_provider(&base).is_none() {
+        return base;
+    }
+    (2..).map(|i| format!("{base}-{i}"))
+        .find(|n| cfg.custom_provider(n).is_none())
+        .unwrap_or_else(|| format!("{base}-2"))
+}
+
+fn host_slug(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or(rest).split(':').next().unwrap_or("");
+    let out: String = host
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() {
+        "provider".to_string()
+    } else {
+        out
+    }
+}
+
+/// Store a `[[custom_providers]]` entry and point `[model]` at it.
+///
+/// The entry owns url and key, so the model section drops its own values:
+/// a non-empty one there would override the entry when the model resolves.
+pub fn use_custom_provider(cfg: &mut Config, entry: &CustomProvider, model: &str) -> Result<()> {
+    let mut entry = entry.clone();
+    if !model.is_empty() && !entry.models.iter().any(|m| m == model) {
+        entry.models.push(model.to_string());
+    }
+    let stream_usage = entry.stream_usage;
+    cfg.set_custom_provider(&entry)?;
+    cfg.model.provider = entry.name.clone();
+    if !model.is_empty() {
+        cfg.model.model = model.to_string();
+    }
+    cfg.model.base_url.clear();
+    cfg.model.api_key.clear();
+    cfg.model.api_key_env.clear();
+    cfg.model.stream_usage = stream_usage;
+    Ok(())
 }
 
 /// Normalise a base url for the provider kind.
@@ -325,6 +507,76 @@ pub fn filter_entries(entries: &[ModelEntry], query: &str) -> Vec<ModelEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_CONFIG;
+    use std::collections::VecDeque;
+
+    /// Answers the wizard's questions from a script (empty = just hit enter).
+    struct Scripted {
+        answers: VecDeque<String>,
+        notes: Vec<String>,
+    }
+
+    impl Scripted {
+        fn new(answers: &[&str]) -> Self {
+            Scripted { answers: answers.iter().map(|s| s.to_string()).collect(), notes: Vec::new() }
+        }
+        fn next(&mut self) -> String {
+            self.answers.pop_front().unwrap_or_default()
+        }
+    }
+
+    impl Prompter for Scripted {
+        fn ask<'a>(
+            &'a mut self,
+            _label: &'a str,
+            default: Option<&'a str>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+            let v = self.next();
+            Box::pin(async move { Ok(if v.is_empty() { default.unwrap_or_default().to_string() } else { v }) })
+        }
+
+        fn ask_hidden<'a>(
+            &'a mut self,
+            _label: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+            let v = self.next();
+            Box::pin(async move { Ok(v) })
+        }
+
+        fn confirm<'a>(
+            &'a mut self,
+            _label: &'a str,
+            default_yes: bool,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
+            let v = self.next();
+            Box::pin(async move {
+                Ok(if v.is_empty() { default_yes } else { matches!(v.to_lowercase().as_str(), "y" | "yes") })
+            })
+        }
+
+        fn choose<'a>(
+            &'a mut self,
+            _label: &'a str,
+            _items: &'a [String],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send + 'a>> {
+            let v = self.next();
+            Box::pin(async move { Ok(v.trim().parse::<usize>().unwrap_or(0)) })
+        }
+
+        fn note(&mut self, text: &str) {
+            self.notes.push(text.to_string());
+        }
+    }
+
+    fn myco() -> CustomProvider {
+        CustomProvider {
+            name: "myco".into(),
+            dialect: "anthropic".into(),
+            base_url: "https://myco.example/v1".into(),
+            api_key: "stored-key".into(),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn slug_makes_safe_names() {
@@ -338,6 +590,108 @@ mod tests {
         assert!(PROVIDERS.iter().any(|p| p.provider == "anthropic" && p.key_required));
         assert!(PROVIDERS.iter().any(|p| p.provider == "openai_compat" && p.key_required));
         assert!(PROVIDERS.iter().any(|p| !p.key_required));
+    }
+
+    #[test]
+    fn catalog_lists_custom_providers_before_the_create_row() {
+        let mut cfg = Config::default();
+        cfg.custom_providers.push(myco());
+        cfg.custom_providers.push(CustomProvider { name: "aaa".into(), ..Default::default() });
+        let items = catalog(&cfg);
+        let customs: Vec<&str> = items.iter().filter(|i| i.custom).map(|i| i.provider.as_str()).collect();
+        assert_eq!(customs, vec!["aaa", "myco"], "custom rows are sorted by name");
+        let last_custom = items.iter().rposition(|i| i.custom).unwrap();
+        let creates = items.iter().position(|i| i.creates).unwrap();
+        assert!(last_custom < creates, "the create row stays last");
+        assert_eq!(items[last_custom].label, "myco (custom)");
+        assert_eq!(items[last_custom].base_url, "https://myco.example/v1");
+        assert_eq!(items[last_custom].provider, "myco", "the name is what [model].provider stores");
+    }
+
+    #[test]
+    fn unique_provider_name_comes_from_the_host() {
+        let cfg = Config::default();
+        assert_eq!(unique_provider_name(&cfg, "https://api.deepseek.com/v1"), "api-deepseek-com");
+        assert_eq!(unique_provider_name(&cfg, "http://127.0.0.1:8787/v1"), "127-0-0-1");
+        let mut cfg = Config::default();
+        cfg.custom_providers.push(CustomProvider { name: "api-deepseek-com".into(), ..Default::default() });
+        assert_eq!(unique_provider_name(&cfg, "https://api.deepseek.com/v1"), "api-deepseek-com-2");
+    }
+
+    #[test]
+    fn use_custom_provider_points_the_model_section_at_the_entry() {
+        let mut cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert!(!cfg.model.base_url.is_empty());
+        let entry = myco();
+        use_custom_provider(&mut cfg, &entry, "claude-sonnet-4-5").unwrap();
+        assert_eq!(cfg.model.provider, "myco");
+        assert_eq!(cfg.model.model, "claude-sonnet-4-5");
+        assert!(cfg.model.base_url.is_empty(), "the entry owns the url once [model] points at it");
+        assert!(cfg.model.api_key.is_empty());
+        let r = cfg.resolve(None).unwrap();
+        assert_eq!(r.provider, "anthropic", "resolved to the entry's dialect");
+        assert_eq!(r.base_url, "https://myco.example/v1");
+        assert_eq!(r.api_key, "stored-key");
+        // the chosen model is kept as a picker hint
+        assert_eq!(cfg.custom_providers[0].models, vec!["claude-sonnet-4-5".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn wizard_saves_a_new_named_provider() {
+        let mut cfg = Config::default();
+        let creates = catalog(&cfg).iter().position(|i| i.creates).unwrap();
+        let mut p = Scripted::new(&[
+            &creates.to_string(),
+            "0",                      // wire protocol: openai_compat
+            "http://127.0.0.1:9/v1",  // base url (nothing listens on port 9)
+            "mybox",                  // provider name
+            "",                       // api key: skip
+            "MYBOX_TOKEN",            // api key env var
+            "box-model",              // model id (listing failed)
+            "n",                      // no preset
+        ]);
+        let done = run_connect(&mut cfg, None, &mut p).await.unwrap();
+        assert_eq!(done.provider, "mybox");
+        assert_eq!(done.model, "box-model");
+        assert_eq!(cfg.model.provider, "mybox");
+        assert!(cfg.model.base_url.is_empty());
+        let e = &cfg.custom_providers[0];
+        assert_eq!(e.name, "mybox");
+        assert_eq!(e.dialect, "openai_compat");
+        assert_eq!(e.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(e.api_key_env, "MYBOX_TOKEN");
+        assert!(e.api_key.is_empty(), "no literal key was typed");
+        let r = cfg.resolve(None).unwrap();
+        assert_eq!((r.provider.as_str(), r.provider_name.as_str()), ("openai_compat", "mybox"));
+    }
+
+    #[tokio::test]
+    async fn wizard_keeps_an_existing_named_provider_values() {
+        let mut cfg = Config::default();
+        cfg.custom_providers.push(CustomProvider {
+            name: "myco".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key: "stored-key".into(),
+            models: vec!["hint-a".into(), "claude-sonnet-4-5".into()],
+            ..Default::default()
+        });
+        let row = catalog(&cfg).iter().position(|i| i.custom).unwrap();
+        let mut p = Scripted::new(&[
+            &row.to_string(),
+            "",  // base url: enter keeps the stored one
+            "",  // api key: enter keeps the stored one
+            "1", // model picked from the entry's hint list
+            "n", // no preset
+        ]);
+        let done = run_connect(&mut cfg, None, &mut p).await.unwrap();
+        assert_eq!(done.provider, "myco");
+        assert_eq!(done.model, "claude-sonnet-4-5");
+        let e = &cfg.custom_providers[0];
+        assert_eq!(e.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(e.api_key, "stored-key", "the stored key is not wiped");
+        assert_eq!(e.models, vec!["hint-a".to_string(), "claude-sonnet-4-5".to_string()]);
+        assert_eq!(cfg.model.provider, "myco");
+        assert_eq!(cfg.resolve(None).unwrap().provider, "openai_compat");
     }
 
     #[test]

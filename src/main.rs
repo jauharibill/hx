@@ -57,6 +57,11 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// List providers, or add/remove a named custom one
+    Providers {
+        #[command(subcommand)]
+        action: Option<ProvidersAction>,
+    },
     /// Set up chat channels: Telegram, Slack, or both
     Setup {
         /// What to set up (omit for a menu): telegram | slack | channels
@@ -137,6 +142,45 @@ enum Cmd {
     Doctor,
 }
 
+/// `hx providers` actions.
+#[derive(Clone, Debug, clap::Subcommand)]
+enum ProvidersAction {
+    /// List built-in and custom providers, and where they are used
+    List,
+    /// Add or replace a `[[custom_providers]]` entry (non-interactive)
+    Add {
+        /// Provider name: [a-z0-9_-]+
+        #[arg(long)]
+        name: String,
+        /// Endpoint, e.g. http://127.0.0.1:8787/v1
+        #[arg(long)]
+        base_url: String,
+        /// Wire protocol: openai_compat | anthropic (default openai_compat)
+        #[arg(long, default_value = "openai_compat")]
+        dialect: String,
+        /// Literal key (kept in the private config file)
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Env var holding the key (used when --api-key is empty)
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Model id to show in the pickers; repeatable
+        #[arg(long = "model")]
+        models: Vec<String>,
+        /// Also point [model] at this provider
+        #[arg(long = "use")]
+        set_model: bool,
+        /// Stop sending stream_options.include_usage
+        #[arg(long)]
+        no_stream_usage: bool,
+    },
+    /// Remove a `[[custom_providers]]` entry
+    Remove {
+        /// Provider name to remove
+        name: String,
+    },
+}
+
 fn main() -> Result<()> {
     exit_quietly_on_closed_stdout();
     let cli = Cli::parse();
@@ -185,6 +229,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Connect { force, .. } => setup::run_connect(cfg_arg, force).await,
+        Cmd::Providers { action } => cmd_providers(cfg_arg, action.unwrap_or(ProvidersAction::List)),
         Cmd::Setup { target, force } => setup::run_setup(cfg_arg, target, force).await,
         Cmd::Models => cmd_models(cfg_arg),
         Cmd::Skills => cmd_skills(cfg_arg),
@@ -220,6 +265,88 @@ fn load_engine(
         engine.set_mode(mode);
     }
     Ok(engine)
+}
+
+/// `hx providers` report: built-ins, custom entries, and what uses them.
+/// API keys are never rendered, only where they come from.
+fn provider_report(cfg: &Config) -> Vec<String> {
+    let known = cfg.provider_names();
+    let active = cfg.model.provider.trim().to_string();
+    let mark = |name: &str| if name == active { "  (active)" } else { "" };
+    let mut out = vec!["built-in:".to_string()];
+    let pad = " ".repeat(18);
+    for p in config::BUILTIN_PROVIDERS {
+        out.push(format!("  {p:<18}{}", mark(p)));
+    }
+    out.push("custom:".to_string());
+    if cfg.custom_providers.is_empty() {
+        out.push("  (none — `hx providers add --name X --base-url Y`, or `hx connect`)".to_string());
+    }
+    for c in &cfg.custom_providers {
+        out.push(format!("  {:<18}{}  {} · {} · key: {}", c.name, mark(&c.name), c.dialect, c.base_url, c.key_state()));
+        if !c.models.is_empty() {
+            out.push(format!("  {pad}  models: {}", c.models.join(", ")));
+        }
+    }
+    out.push("used by:".to_string());
+    let hint = |name: &str| if known.iter().any(|n| n == name) { "" } else { "  (unknown provider)" };
+    out.push(format!("  [model]   provider = \"{active}\"{}", hint(&active)));
+    for p in &cfg.preset {
+        let name = p.provider.as_deref().unwrap_or("").trim();
+        let name = if name.is_empty() { active.as_str() } else { name };
+        out.push(format!("  preset \"{}\" provider = \"{name}\"{}", p.name, hint(name)));
+    }
+    out
+}
+
+/// `hx providers` — list built-in + custom providers, or add/remove a custom one.
+fn cmd_providers(cfg_arg: Option<&std::path::Path>, action: ProvidersAction) -> Result<()> {
+    let path = Config::path(cfg_arg);
+    let mut cfg = Config::load(cfg_arg)?;
+    match action {
+        ProvidersAction::List => {
+            for line in provider_report(&cfg) {
+                println!("{line}");
+            }
+            println!("\nconfig: {}", path.display());
+            Ok(())
+        }
+        ProvidersAction::Add { name, base_url, dialect, api_key, api_key_env, models, set_model, no_stream_usage } => {
+            let url = connect::canonical_base(&dialect, &base_url);
+            let entry = config::CustomProvider {
+                name,
+                dialect,
+                base_url: url,
+                api_key: api_key.unwrap_or_default(),
+                api_key_env: api_key_env.unwrap_or_default(),
+                models,
+                stream_usage: !no_stream_usage,
+            };
+            if set_model {
+                let model = entry.models.first().cloned().unwrap_or_default();
+                connect::use_custom_provider(&mut cfg, &entry, &model)?;
+            } else {
+                cfg.set_custom_provider(&entry)?;
+            }
+            Config::save(&path, &cfg)?;
+            println!("saved provider \"{}\" to {}", entry.name, path.display());
+            if set_model {
+                println!("[model] now uses it: provider = \"{}\"", entry.name);
+            } else {
+                println!("next: set [model].provider = \"{}\" or use it in a [[preset]]", entry.name);
+            }
+            Ok(())
+        }
+        ProvidersAction::Remove { name } => {
+            cfg.remove_custom_provider(&name)?;
+            Config::save(&path, &cfg)?;
+            println!("removed \"{name}\" from {}", path.display());
+            if cfg.model.provider.trim() == name {
+                println!("note: [model].provider still points at \"{name}\" — run `hx connect` or edit it");
+            }
+            Ok(())
+        }
+    }
 }
 
 fn cmd_models(cfg_arg: Option<&std::path::Path>) -> Result<()> {
@@ -654,7 +781,8 @@ fn _hx_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::is_closed_stdout_panic;
+    use super::{is_closed_stdout_panic, provider_report};
+    use crate::config::{Config, CustomProvider, Preset};
 
     #[test]
     fn only_a_closed_stdout_panic_exits_quietly() {
@@ -666,5 +794,32 @@ mod tests {
         let stderr: Box<dyn std::any::Any + Send> =
             Box::new("failed printing to stderr: Broken pipe (os error 32)".to_string());
         assert!(!is_closed_stdout_panic(stderr.as_ref()));
+    }
+
+    #[test]
+    fn provider_report_marks_active_and_never_shows_keys() {
+        let mut cfg = Config::default();
+        cfg.custom_providers.push(CustomProvider {
+            name: "aswap".into(),
+            dialect: "anthropic".into(),
+            base_url: "http://127.0.0.1:8787/v1".into(),
+            api_key: "super-secret-key".into(),
+            ..Default::default()
+        });
+        cfg.model.provider = "aswap".into();
+        cfg.preset.push(Preset {
+            name: "fast".into(),
+            provider: Some("aswap".into()),
+            ..Default::default()
+        });
+        cfg.preset.push(Preset {
+            name: "dangling".into(),
+            provider: Some("ghost".into()),
+            ..Default::default()
+        });
+        let out = provider_report(&cfg).join("\n");
+        assert!(out.contains("(active)"), "{out}");
+        assert!(!out.contains("super-secret-key"), "key values must never appear: {out}");
+        assert!(out.contains("dangling") && out.contains("(unknown provider)"), "{out}");
     }
 }

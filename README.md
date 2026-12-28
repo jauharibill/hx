@@ -55,6 +55,8 @@ that package manager; `hx update` installs the release binary in place.
 ```sh
 hx connect           # connect provider: pick provider, paste API key, choose model
 hx connect provider  # same, with an explicit target
+hx providers         # list built-in + saved custom providers (and who uses them)
+hx providers add     # add a named custom provider without the wizard
 hx setup             # channel menu: Telegram, Slack, or both
 hx setup telegram    # Telegram bot wizard (verifies token)
 hx setup slack       # Slack Socket Mode wizard (verifies tokens)
@@ -65,14 +67,14 @@ hx update          # check GitHub release and install the latest binary
 hx update --check  # only report current vs latest
 ```
 
-`hx connect` (or `hx connect provider`) connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx setup` opens a channel menu: Telegram, Slack, or both; `hx setup telegram`, `hx setup slack`, and `hx setup channels` skip the menu. `hx init` still writes the commented default template if you prefer editing manually.
+`hx connect` (or `hx connect provider`) connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. Saved `[[custom_providers]]` entries appear in the same picker, and the last row creates a new one (name, dialect, url, key, model). It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx setup` opens a channel menu: Telegram, Slack, or both; `hx setup telegram`, `hx setup slack`, and `hx setup channels` skip the menu. `hx init` still writes the commented default template if you prefer editing manually.
 
 ## Config (`~/.hx/config.toml`)
 
 | Section | What it does |
 |---|---|
-| `[model]` | `provider` (`openai_compat` or `anthropic`), `model`, `base_url`, `api_key` / `api_key_env`, `stream_usage` |
-| `[limits]` | `context_budget` (default 80k tokens), `context_window` (default 0 = use `context_budget`), `tool_output_limit` (chars), `max_steps` (default 200 tool-call rounds per turn), `max_tokens`, `bash_timeout_secs`, `image_max_bytes` (default 5 MB), `image_history_keep` (default 2), `auto_compact` (default true), `compact_threshold` (0.8), `compact_keep_recent` (6) |
+| `[model]` | `provider` (`openai_compat`, `anthropic`, or a `[[custom_providers]]` name), `model`, `base_url`, `api_key` / `api_key_env`, `stream_usage` |
+| `[limits]` | `context_budget` (default 80k tokens), `context_window` (default 0 = use `context_budget`), `tool_output_limit` (chars), `max_steps` (default 200 tool-call rounds per turn), `max_tokens`, `bash_timeout_secs` (default 180 = 3 minutes), `image_max_bytes` (default 5 MB), `image_history_keep` (default 2), `auto_compact` (default true), `compact_threshold` (0.8), `compact_keep_recent` (6) |
 | `[tools]` | `enabled` list (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`), `allow_shell`, `allow_shell_in_serve`, `workdir` |
 | `[guardrails]` | `mode`: `plan` \| `ask` (default) \| `yolo` (legacy `permission` / `full-access` still accepted); credential/database guardrails always enforced |
 | `[telegram]` | `enabled`, `bot_token` / `bot_token_env`, `allow_users` (numeric ids, empty = anyone) |
@@ -80,9 +82,29 @@ hx update --check  # only report current vs latest
 | `[skills]` | `enabled`, `extra_dirs`; scans `~/.hx/skills` and `<workdir>/.hx/skills` for `SKILL.md` |
 | `[agents]` | AGENTS.md memory: `enabled`, `files` (injected standing instructions), `memory_file` (where `remember` writes), `max_file_bytes` |
 | `[[mcp.servers]]` | MCP servers: `name`, `transport` (`stdio` / `http` / `sse`), `command`/`args`/`env` or `url`/`headers`, `enabled_tools`, `disabled_tools`, `timeout_secs` |
+| `[[custom_providers]]` | named providers: `name`, `dialect` (`openai_compat` / `anthropic`), `base_url`, `api_key` / `api_key_env`, `models` (picker hints), `stream_usage` — reference the name from `[model].provider` or `[[preset]].provider` |
 | `[[preset]]` | named models: `hx run --model opus "..."` or `/model opus` in chat |
 
 Any OpenAI-compatible endpoint works: LiteLLM / aswap proxy (`http://127.0.0.1:8787/v1`, model `round-robin`), OpenRouter, DeepSeek, Groq, Ollama, etc. `anthropic` provider talks to the native Messages API (with `cache_control`).
+
+A `[[custom_providers]]` entry bundles a dialect + endpoint + key under a name, so switching providers is one line instead of four:
+
+```toml
+[[custom_providers]]
+name = "aswap"
+dialect = "openai_compat"          # or "anthropic"
+base_url = "http://127.0.0.1:8787/v1"
+api_key = ""                        # literal key, or…
+api_key_env = "ASWAP_PROXY_TOKEN"   # …the env var holding it
+models = ["round-robin"]            # shown by /models when listing fails
+stream_usage = true
+
+[model]
+provider = "aswap"                  # [model].provider accepts the name
+model = "round-robin"
+```
+
+The entry owns url/key/dialect; a non-empty `base_url` or `api_key` in `[model]` (or the preset) still overrides it, and `stream_usage` always comes from the entry. `hx providers add/remove` manage these entries from the CLI, and `hx connect` lists and edits them.
 
 `--config <path>` or `$HX_CONFIG` overrides the config path; `$HX_STATE_DB` overrides the SQLite path.
 
@@ -250,7 +272,9 @@ columns:
 ```
 
 - The catalog covers Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a
-  local LiteLLM proxy and any custom OpenAI-compatible endpoint.
+  local LiteLLM proxy and any custom OpenAI-compatible endpoint. Saved
+  `[[custom_providers]]` entries are listed too (pick one to edit its url/key);
+  the last row creates a new named provider.
 - The API key is never echoed (it shows as dots) and the models offered are the
   ones the endpoint actually reports.
 - The result is written to `~/.hx/config.toml` as a new preset, so you can
@@ -462,6 +486,11 @@ resolves to `cli:fix-bug` when no exact key matches.
 ```
 hx init [--force]                      write default config
 hx connect [provider] [--force]        connect a provider: pick provider, API key, model
+hx providers                           list built-in + custom providers, and who uses them
+hx providers add --name N --base-url U [--dialect D] [--api-key K | --api-key-env E]
+                                       [--model M]... [--use] [--no-stream-usage]
+                                       add/replace a [[custom_providers]] entry (--use also points [model] at it)
+hx providers remove N                  remove a [[custom_providers]] entry
 hx setup [telegram|slack|channels] [--force]
                                        set up chat channels; no target = menu
 hx [--mode plan|ask|yolo] <command>
@@ -576,8 +605,9 @@ launchctl load ~/Library/LaunchAgents/com.bill.hx.serve.plist
 src/main.rs        CLI (clap) — init/setup/run/chat/serve/models/sessions/stats/reset/doctor/update
 src/repl.rs        interactive REPL: slash commands, /menu, /model picker, colored prompt
 src/update.rs      GitHub release check + self-update binary installer
-src/config.rs      config.toml load/save/resolve (defaults, presets, env keys)
+src/config.rs      config.toml load/save/resolve (defaults, presets, custom providers, env keys)
 src/setup.rs       interactive wizards: hx connect (provider) and hx setup (Telegram/Slack)
+src/connect.rs     provider catalog + shared connect wizard (built-in and named custom providers)
 src/skills.rs      SKILL.md discovery/frontmatter parser + system prompt index
 src/guard.rs       permission modes, approval prompts, credential/database guardrails
 src/mcp.rs         MCP client: stdio, Streamable HTTP, legacy SSE, tool routing
