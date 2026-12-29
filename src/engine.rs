@@ -1,6 +1,6 @@
 use crate::agent::{default_system, Agent, AgentEvent, TurnOutcome};
 use crate::agents;
-use crate::cancel::Cancel;
+use crate::cancel::{Cancel, Steer};
 use crate::config::{Config, ResolvedModel};
 use crate::guard::{self, Approver, PermissionMode};
 use crate::mcp::McpManager;
@@ -325,7 +325,17 @@ impl Engine {
         approver: Option<Approver>,
     ) -> Result<TurnOutcome> {
         let resolved = self.cfg.resolve(model_name)?;
-        self.turn_resolved_inner(session_key, &resolved, input, images, emit, approver, Cancel::new()).await
+        self.turn_resolved_inner(
+            session_key,
+            &resolved,
+            input,
+            images,
+            emit,
+            approver,
+            Cancel::new(),
+            Steer::default(),
+        )
+        .await
     }
 
     /// Run one turn with an already-resolved model and no approver (asks are denied).
@@ -337,7 +347,17 @@ impl Engine {
         input: &str,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnOutcome> {
-        self.turn_resolved_inner(session_key, resolved, input, Vec::new(), emit, None, Cancel::new()).await
+        self.turn_resolved_inner(
+            session_key,
+            resolved,
+            input,
+            Vec::new(),
+            emit,
+            None,
+            Cancel::new(),
+            Steer::default(),
+        )
+        .await
     }
 
     /// Run one resolved-model turn with an approval callback.
@@ -350,7 +370,17 @@ impl Engine {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Approver,
     ) -> Result<TurnOutcome> {
-        self.turn_resolved_inner(session_key, resolved, input, Vec::new(), emit, Some(approver), Cancel::new()).await
+        self.turn_resolved_inner(
+            session_key,
+            resolved,
+            input,
+            Vec::new(),
+            emit,
+            Some(approver),
+            Cancel::new(),
+            Steer::default(),
+        )
+        .await
     }
 
     /// Run one resolved-model turn with an approval callback and image attachments.
@@ -371,11 +401,13 @@ impl Engine {
             emit,
             Some(approver),
             Cancel::new(),
+            Steer::default(),
         )
         .await
     }
 
-    /// [`Engine::turn_resolved_approved_images`] with Esc cancellation wired in.
+    /// [`Engine::turn_resolved_approved_images`] with Esc cancellation and the
+    /// Ctrl+S steering mailbox wired in (this is the `hx chat` entry point).
     #[allow(clippy::too_many_arguments)]
     pub async fn turn_resolved_approved_images_with_cancel(
         &self,
@@ -386,8 +418,9 @@ impl Engine {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Approver,
         cancel: Cancel,
+        steer: Steer,
     ) -> Result<TurnOutcome> {
-        self.turn_resolved_inner(session_key, resolved, input, images, emit, Some(approver), cancel).await
+        self.turn_resolved_inner(session_key, resolved, input, images, emit, Some(approver), cancel, steer).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -400,6 +433,7 @@ impl Engine {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Option<Approver>,
         cancel: Cancel,
+        steer: Steer,
     ) -> Result<TurnOutcome> {
         let sid = {
             let mut store = self.store.lock().await;
@@ -448,6 +482,7 @@ impl Engine {
         )
         .with_mode(mode)
         .with_cancel(cancel)
+        .with_steer(steer)
         .with_guard_timeout(guard_timeout)
         .with_image_history_keep(self.cfg.limits.image_history_keep)
         .with_auto_compact(

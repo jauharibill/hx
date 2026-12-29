@@ -726,6 +726,8 @@ async fn cmd_run(
             eprintln!("[hx {} {name}] {preview}", if ok { "✓" } else { "✗" })
         }
         AgentEvent::Warning(w) => eprintln!("\n[hx] {w}"),
+        // `hx run` has no steering input; the event cannot fire here.
+        AgentEvent::Steered { .. } => {}
         // Titles are persisted by the engine; plain CLI output stays quiet.
         AgentEvent::Title(_) => {}
         // No renderer in plain CLI mode; the meter has nowhere to display.

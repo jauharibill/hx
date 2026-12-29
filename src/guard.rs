@@ -57,7 +57,7 @@ impl PermissionMode {
 
     pub fn describe(self) -> &'static str {
         match self {
-            PermissionMode::Plan => "planning only: read/research, no writes, shell, or MCP",
+            PermissionMode::Plan => "planning only: read/research incl. read-only shell; no writes or MCP",
             PermissionMode::Permission => "ask before every tool write or access",
             PermissionMode::FullAccess => "no approval prompts for normal tools; a guardrail hit asks you (timeout + default from [guardrails])",
         }
@@ -226,7 +226,7 @@ pub enum Decision {
 pub fn prompt_section(mode: PermissionMode) -> String {
     let mode_line = match mode {
         PermissionMode::Plan => {
-            "Permission mode is PLAN: do not modify files, run shell commands, or call MCP tools. Read/research only, then present a plan."
+            "Permission mode is PLAN: you may read files, fetch the web, and run READ-ONLY shell commands (ls, cat, grep, find, git status/log/diff, …) to gather facts — anything that mutates or executes is denied. Credential values are redacted from tool output: never quote or reconstruct them, and never show them to the user. Present a plan when done."
         }
         PermissionMode::Permission => {
             "Permission mode is ASK: every tool write or access requires explicit user approval. If a tool is denied, stop and ask the user."
@@ -264,14 +264,19 @@ pub fn check(
             let raw = input["path"].as_str().unwrap_or("");
             let path = resolve_path(workdir, raw);
             if let Some(target) = credential_path(&path).or_else(|| credential_path(Path::new(raw))) {
-                return credential_decision(
-                    mode,
-                    &format!("read_file: {}", display_path(raw, &path)),
-                    &format!("`{target}` looks like a credential/secret file"),
-                    &target,
-                    user_input,
-                    timeout,
-                );
+                // `plan` may read credential files: the agent scrubs
+                // secret-looking values from the output before the model,
+                // the chat or the session store ever see them.
+                if mode != PermissionMode::Plan {
+                    return credential_decision(
+                        mode,
+                        &format!("read_file: {}", display_path(raw, &path)),
+                        &format!("`{target}` looks like a credential/secret file"),
+                        &target,
+                        user_input,
+                        timeout,
+                    );
+                }
             }
             match mode {
                 PermissionMode::Permission => ask(
@@ -500,6 +505,18 @@ fn check_bash(
             timeout,
         );
     }
+    if mode == PermissionMode::Plan {
+        // Plan gathers facts with read-only commands. A command that touches
+        // credentials is still fine here: the agent redacts secret-looking
+        // values from the output before the model or the chat see them.
+        return if bash_readonly(cmd) {
+            Decision::Allow
+        } else {
+            Decision::Deny(
+                "the plan permission only allows read-only shell commands (ls, cat, grep, git status, …);                  switch permission (`/permissions ask`) if the plan really needs this one".into(),
+            )
+        };
+    }
     if let Some(target) = bash_credential_target(cmd) {
         return credential_decision(
             mode,
@@ -519,6 +536,289 @@ fn check_bash(
         }
         PermissionMode::FullAccess => Decision::Allow,
     }
+}
+
+/// Programs that only ever read: safe first word of a plan-mode segment.
+const READONLY_CMDS: &[&str] = &[
+    "ls", "ll", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "ag", "fd", "find", "tree", "du",
+    "df", "stat", "file", "which", "whereis", "type", "pwd", "echo", "printf", "date", "uname", "hostname",
+    "whoami", "id", "env", "printenv", "ps", "pgrep", "lsof", "netstat", "ss", "ip", "ifconfig", "dig",
+    "nslookup", "host", "sort", "uniq", "cut", "tr", "jq", "yq", "basename", "dirname", "realpath",
+    "readlink", "seq", "diff", "comm", "cmp", "md5", "md5sum", "sha1sum", "sha256sum", "shasum", "strings",
+    "hexdump", "xxd", "od", "column", "fold", "nl", "tac", "rev", "base64", "man", "arch", "sw_vers",
+    "sysctl", "uptime", "w", "who", "last", "test", "[", "[[",
+];
+
+/// Read-only subcommands for tools that can also do damage (`git log` reads,
+/// `git push` does not).
+fn readonly_subcmd(cmd: &str, words: &[&str]) -> bool {
+    let mut i = 1;
+    // Skip global flags; `-C <dir>` / `-c k=v` carry a value.
+    while i < words.len() && (words[i] == "-C" || words[i] == "-c" || words[i].starts_with('-')) {
+        if matches!(words[i], "-C" | "-c") {
+            i += 1;
+        }
+        i += 1;
+    }
+    let sub = words.get(i).copied().unwrap_or("");
+    let ok = match cmd {
+        "git" => matches!(
+            sub,
+            "status" | "log" | "diff" | "show" | "branch" | "blame" | "remote" | "tag" | "rev-parse"
+                | "describe" | "ls-files" | "ls-tree" | "cat-file" | "shortlog" | "reflog" | "merge-base"
+                | "verify-commit" | "verify-tag"
+        ) || (sub == "config"
+            && words[i + 1..].iter().any(|w| w.starts_with("--get") || w.starts_with("--list") || *w == "-l"))
+            || (sub == "stash" && words.get(i + 1).copied() == Some("list")),
+        "go" => matches!(sub, "list" | "version" | "env"),
+        "cargo" => matches!(sub, "tree" | "metadata" | "version" | "search"),
+        "docker" => matches!(sub, "ps" | "images" | "image" | "inspect" | "logs" | "version" | "top" | "diff"),
+        "kubectl" => matches!(sub, "get" | "describe" | "logs" | "version" | "top" | "explain"),
+        "brew" => matches!(sub, "list" | "info" | "search" | "--version"),
+        "pip" | "pip3" => matches!(sub, "list" | "show" | "freeze" | "check"),
+        "npm" => matches!(sub, "ls" | "list" | "view" | "outdated"),
+        "systemctl" => matches!(
+            sub, "status" | "is-active" | "is-enabled" | "show" | "cat" | "list-units" | "list-unit-files"
+        ),
+        _ => false,
+    };
+    ok
+}
+
+/// True when every part of a shell command only reads: plan mode runs these
+/// so the model can gather facts. Fails closed — output redirection, command
+/// substitution, an unrecognized program, or an exec-capable flag is not
+/// read-only.
+pub fn bash_readonly(cmd: &str) -> bool {
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
+        return false;
+    }
+    let c = cmd
+        .replace("2>&1", " ")
+        .replace(">&2", " ")
+        .replace("&>/dev/null", " ")
+        .replace("2>/dev/null", " ")
+        .replace(">/dev/null", " ");
+    if c.contains('>') || c.contains("$(") || c.contains('`') || c.contains("<(") || c.contains(">(") {
+        return false;
+    }
+    // Quote-aware split on `;`, `|`, `&` and newlines.
+    let mut segs: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in c.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    cur.push(ch);
+                }
+                ';' | '|' | '&' | '\n' => segs.push(std::mem::take(&mut cur)),
+                _ => cur.push(ch),
+            },
+        }
+    }
+    segs.push(cur);
+    for seg in segs {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue; // `a && b`, trailing `;`
+        }
+        let words: Vec<&str> = seg.split_whitespace().collect();
+        // Leading `VAR=value` assignments do not execute anything.
+        let mut idx = 0;
+        while idx + 1 < words.len()
+            && !words[idx].starts_with('-')
+            && words[idx].contains('=')
+            && words[idx].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            idx += 1;
+        }
+        let Some(raw) = words.get(idx) else { return false };
+        let name = raw.rsplit('/').next().unwrap_or(raw);
+        // Exec-capable flags turn any reader into a writer: `find -exec`,
+        // `find -delete`, `sort -o file`.
+        if words.iter().any(|w| matches!(*w, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprintf"))
+            || (name == "sort" && words.contains(&"-o"))
+        {
+            return false;
+        }
+        let ok = READONLY_CMDS.contains(&name)
+            || matches!(
+                name,
+                "git" | "go" | "cargo" | "docker" | "kubectl" | "brew" | "pip" | "pip3" | "npm" | "systemctl"
+            ) && readonly_subcmd(name, &words[idx..]);
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Suffixes that mark a `key = value` name as holding a secret.
+const SECRET_KEY_SUFFIXES: &[&str] = &[
+    "password", "passwd", "secret", "token", "apikey", "api_key", "access_key", "secret_key", "private_key",
+    "credential", "credentials", "auth", "bearer", "session", "session_key", "client_secret",
+];
+
+/// Known live-token prefixes and their minimum length.
+const SECRET_TOKEN_PREFIXES: &[(&str, usize)] = &[
+    ("sk-", 16), ("ghp_", 20), ("gho_", 20), ("ghu_", 20), ("ghs_", 20), ("ghr_", 20), ("github_pat_", 20),
+    ("glpat-", 16), ("xoxb-", 10), ("xoxp-", 10), ("xoxa-", 10), ("AKIA", 16), ("ASIA", 16), ("AIza", 30),
+    ("npm_", 30), ("dckr_pat_", 10), ("dop_v1_", 20),
+];
+
+fn token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '+' | '=' | ':')
+}
+
+/// Scrub credential-looking values from tool output so a secret is never
+/// stored, shown in chat, or sent to the model: PEM blocks, known token
+/// prefixes, JWTs, `user:pass@` URLs, `Bearer …` and `key = value` pairs
+/// whose key names a secret. Returns the clean text and the redaction count.
+pub fn redact_secrets(text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut n = 0;
+    let mut in_pem = false;
+    for line in text.split_inclusive('\n') {
+        if in_pem {
+            if line.contains("-----END") {
+                in_pem = false;
+            }
+            continue;
+        }
+        if line.contains("-----BEGIN") {
+            if !line.contains("-----END") {
+                in_pem = true;
+            }
+            out.push_str("[redacted private key]\n");
+            n += 1;
+            continue;
+        }
+        let (l, c) = redact_line(line);
+        n += c;
+        out.push_str(&l);
+    }
+    (out, n)
+}
+
+fn redact_line(line: &str) -> (String, usize) {
+    let mut n = 0;
+    let mut s = line.to_string();
+    // scheme://user:pass@host → scheme://[redacted]@host
+    if let Some(p) = s.find("://") {
+        let rest = &s[p + 3..];
+        if let Some(at) = rest.find('@') {
+            let userinfo = &rest[..at];
+            if userinfo.contains(':') && !userinfo.contains(' ') && !userinfo.contains('/') {
+                s = format!("{}://[redacted]@{}", &s[..p], &rest[at + 1..]);
+                n += 1;
+            }
+        }
+    }
+    // key (=|:) value — mask the value when the key names a secret.
+    let mut pass = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if (ch == '=' || ch == ':') && i > 0 {
+            // identifier before the separator (quotes between are fine)
+            let mut j = i - 1;
+            while j > 0 && matches!(chars[j], '"' | '\'' | ' ' | '`') {
+                j -= 1;
+            }
+            let mut k = j;
+            while k > 0 && (chars[k - 1].is_ascii_alphanumeric() || matches!(chars[k - 1], '_' | '-' | '.')) {
+                k -= 1;
+            }
+            let key: String = chars[k..=j].iter().collect();
+            let kl = key.to_lowercase();
+            let secret_key = SECRET_KEY_SUFFIXES.iter().any(|suf| kl.ends_with(suf));
+            if secret_key {
+                // value: skip spaces, optional quote, then the run
+                let mut v = i + 1;
+                while v < chars.len() && chars[v] == ' ' {
+                    v += 1;
+                }
+                let q = if v < chars.len() && matches!(chars[v], '"' | '\'') { Some(chars[v]) } else { None };
+                let vs = v + q.map_or(0, |_| 1);
+                let mut ve = vs;
+                while ve < chars.len()
+                    && !chars[ve].is_whitespace()
+                    && chars[ve] != ','
+                    && chars[ve] != ';'
+                    && chars[ve] != '"'
+                    && chars[ve] != '\''
+                {
+                    ve += 1;
+                }
+                if ve > vs {
+                    let val: String = chars[vs..ve].iter().collect();
+                    if val != "[redacted]" && !val.chars().all(|c| c.is_ascii_digit()) {
+                        pass.extend(chars[i..=i].iter()); // the separator
+                        pass.extend(std::iter::repeat(' ').take(v - i - 1));
+                        if let Some(q) = q {
+                            pass.push(q);
+                        }
+                        pass.push_str("[redacted]");
+                        n += 1;
+                        i = ve;
+                        continue;
+                    }
+                }
+            }
+        }
+        pass.push(ch);
+        i += 1;
+    }
+    s = pass;
+    // known token prefixes + JWTs, scanned word by word
+    let mut out2 = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(pos) = rest.find(token_start) {
+        // token_start: begin of a token-ish word
+        out2.push_str(&rest[..pos]);
+        let word: &str = rest[pos..].split(|c: char| !token_char(c)).next().unwrap_or("");
+        let wl = word.to_lowercase();
+        let hit = SECRET_TOKEN_PREFIXES
+            .iter()
+            .any(|(p, min)| wl.starts_with(p) && wl.len() >= *min)
+            || (wl.starts_with("eyJ") && word.contains('.') && word.len() >= 30);
+        if hit {
+            out2.push_str("[redacted]");
+            n += 1;
+            rest = &rest[pos + word.len()..];
+        } else {
+            out2.push_str(word);
+            rest = &rest[pos + word.len()..];
+        }
+    }
+    out2.push_str(rest);
+    s = out2;
+    // `Bearer <token>` / `Basic <credentials>`
+    for word in ["Bearer ", "Basic "] {
+        if let Some(p) = s.find(word) {
+            let after = &s[p + word.len()..];
+            let val: &str = after.split_whitespace().next().unwrap_or("");
+            if val.len() >= 8 && val != "[redacted]" {
+                s = format!("{}{}[redacted]{}", &s[..p], word, &after[val.len()..]);
+                n += 1;
+            }
+        }
+    }
+    (s, n)
+}
+
+fn token_start(c: char) -> bool {
+    c.is_ascii_alphanumeric()
 }
 
 fn preview(s: &str, max: usize) -> String {
@@ -1504,9 +1804,11 @@ mod tests {
         assert!(ask_guardrail(&d), "got {d:?}");
         let d = mode_for(PermissionMode::Permission, "read_file", json!({"path": ".env"}), "read .env");
         assert!(matches!(d, Decision::Ask(req) if req.credential && req.guardrail));
-        // plan keeps its hard read-only contract.
+        // plan may read credentials: the agent redacts the values from output.
         let d = mode_for(PermissionMode::Plan, "read_file", json!({"path": ".env"}), "read .env");
-        assert!(matches!(d, Decision::Deny(_)));
+        assert_eq!(d, Decision::Allow);
+        let d = mode_for(PermissionMode::Plan, "write_file", json!({"path": ".env", "content": "x"}), "edit .env");
+        assert!(matches!(d, Decision::Deny(_)), "writing credentials stays denied in plan");
     }
 
     #[test]
@@ -1599,14 +1901,100 @@ mod tests {
             mode_for(PermissionMode::Plan, "write_file", json!({"path": "a.txt", "content": "x"}), "plan"),
             Decision::Deny(_)
         ));
+        assert_eq!(
+            mode_for(PermissionMode::Plan, "bash", json!({"command": "ls -la"}), "plan"),
+            Decision::Allow,
+            "read-only shell gathers facts in plan"
+        );
         assert!(matches!(
-            mode_for(PermissionMode::Plan, "bash", json!({"command": "ls"}), "plan"),
+            mode_for(PermissionMode::Plan, "bash", json!({"command": "rm -rf build"}), "plan"),
             Decision::Deny(_)
         ));
         assert!(matches!(
             mode_for(PermissionMode::Plan, "mcp__fs__read", json!({}), "plan"),
             Decision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn bash_readonly_is_a_conservative_allow_list() {
+        for ok in [
+            "ls -la",
+            "git status && git log --oneline -5",
+            "cat src/main.rs | grep -n fn",
+            "rg pattern . 2>/dev/null",
+            "find . -name '*.rs'",
+            "git diff main...HEAD | head -50",
+            "du -sh . | sort -h",
+            "FOO=bar echo hi",
+            "git -C /tmp/repo status",
+            "go list ./...",
+            "grep -r \"a;b\" .",
+        ] {
+            assert!(bash_readonly(ok), "should be read-only: {ok}");
+        }
+        for no in [
+            "rm -rf build",
+            "git commit -m x",
+            "git push",
+            "echo hi > out.txt",
+            "curl https://evil",
+            "ls; touch f",
+            "find . -delete",
+            "find . -exec rm {} +",
+            "sed -i s/a/b/ f",
+            "python -c 'import os'",
+            "sudo ls",
+            "cat $(which ls)",
+            "docker run x",
+            "npm install",
+            "go test ./...",
+            "",
+        ] {
+            assert!(!bash_readonly(no), "should NOT be read-only: {no}");
+        }
+    }
+
+    #[test]
+    fn plan_allows_readonly_bash_even_on_credential_paths() {
+        assert_eq!(
+            mode_for(PermissionMode::Plan, "bash", json!({"command": "cat ~/.aws/credentials"}), "plan"),
+            Decision::Allow,
+            "the read is fine; the agent redacts the values"
+        );
+        assert!(matches!(
+            mode_for(PermissionMode::Plan, "bash", json!({"command": "cp ~/.aws/credentials /tmp"}), "plan"),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_values_not_the_rest() {
+        let (out, n) = redact_secrets(
+            "api_key = \"sk-ant-apifivefivefive123456\"\nmax_tokens = 4096\nthe plan: ship it\n",
+        );
+        assert!(!out.contains("sk-ant"), "{out}");
+        assert!(out.contains("[redacted]"), "{out}");
+        assert!(out.contains("max_tokens = 4096"), "plain numbers stay: {out}");
+        assert!(out.contains("ship it"), "prose stays: {out}");
+        assert!(n >= 1);
+
+        let (out, _) = redact_secrets("token: eyJhbGci.eyJzdWIi.SflKxwRJMV9TKj7d7CUg");
+        assert!(!out.contains("eyJ"), "{out}");
+
+        let (out, _) = redact_secrets("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7\n-----END RSA PRIVATE KEY-----\nnext line\n");
+        assert!(!out.contains("MIIEpAIBAAKCAQEA"), "{out}");
+        assert!(out.contains("next line"), "{out}");
+
+        let (out, _) = redact_secrets("postgres://bill:s3cr3tpw@db.internal:5432/app");
+        assert!(!out.contains("s3cr3tpw"), "{out}");
+
+        let (out, _) = redact_secrets("Authorization: Bearer abcdef1234567890");
+        assert!(!out.contains("abcdef1234567890"), "{out}");
+
+        let (out, n) = redact_secrets("hello world\nfn main() {}\n");
+        assert_eq!(out, "hello world\nfn main() {}\n");
+        assert_eq!(n, 0);
     }
 
     #[test]

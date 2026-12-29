@@ -1,4 +1,4 @@
-use crate::cancel::Cancel;
+use crate::cancel::{Cancel, Steer};
 use crate::guard::{self, Approver, Decision, PermissionMode};
 use crate::model::{estimate_tokens, Message, Part, Request, Role, StreamEvent, Usage};
 use crate::provider::Provider;
@@ -33,6 +33,10 @@ pub struct Agent {
     auto_title: bool,
     /// Cooperative cancellation for the interactive Esc shortcut.
     cancel: Cancel,
+    /// Instructions the user typed with Ctrl+S while this turn was running.
+    /// `run_turn` drains the mailbox before every provider round. Default: an
+    /// empty mailbox nobody ever writes to (channels, `hx run`, tests).
+    steer: Steer,
 }
 
 /// One-line summary of what a tool call does, shown next to its name in the
@@ -71,6 +75,10 @@ pub enum AgentEvent {
     ContextUpdate { used: usize },
     /// Non-fatal notice for the user (step limit reached, reply truncated, ...).
     Warning(String),
+    /// A user instruction that was queued with Ctrl+S and has now been added to
+    /// the history of the running turn. Renderers show it as their own row so
+    /// the user can see the steering actually landed in the conversation.
+    Steered { text: String },
     /// A one-line session title derived from the conversation (emitted after a
     /// compaction summarises the earlier turns). The engine persists it; renderers
     /// may repaint the header from it.
@@ -133,6 +141,7 @@ impl Agent {
             compact_keep_recent: 6,
             auto_title: true,
             cancel,
+            steer: Steer::default(),
         }
     }
 
@@ -142,6 +151,63 @@ impl Agent {
         self.cancel = cancel.clone();
         self.tools.set_cancel(cancel);
         self
+    }
+
+    /// Wire the Ctrl+S mailbox into this turn (see [`crate::cancel::Steer`]).
+    /// The chat hands in the same handle the renderer writes to, so a drain
+    /// inside `run_turn` sees exactly what the user queued while streaming.
+    pub fn with_steer(mut self, steer: Steer) -> Self {
+        self.steer = steer;
+        self
+    }
+
+    /// Turn queued steering instructions into one user message. Returns `None`
+    /// when the mailbox is empty. A single message (not several) keeps the
+    /// tool_use / tool_result pairing untouched.
+    fn drain_steer(&self) -> Option<Message> {
+        let batch = self.steer.drain();
+        if batch.is_empty() {
+            return None;
+        }
+        let mut text = String::from("[hx mid-turn instructions from the user]");
+        for s in &batch {
+            text.push_str("\n- ");
+            text.push_str(s.trim());
+        }
+        Some(Message::user_text(text))
+    }
+
+    /// Apply anything the user queued with Ctrl+S: one user message in the
+    /// history, one transcript row, and the same words added to the prompt the
+    /// guardrail check reads.
+    fn apply_steer(
+        &self,
+        history: &mut Vec<Message>,
+        prompt_words: &mut String,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+    ) {
+        let Some(msg) = self.drain_steer() else { return };
+        // The log shows what the user actually typed; the history carries the
+        // wrapped version the model reads.
+        let words = msg
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shown = words
+            .lines()
+            .skip(1)
+            .map(|l| l.trim_start_matches("- ").to_string())
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ");
+        emit(AgentEvent::Steered { text: shown });
+        prompt_words.push('\n');
+        prompt_words.push_str(&words);
+        history.push(msg);
     }
 
     fn check_cancel(&self) -> Result<()> {
@@ -432,6 +498,10 @@ impl Agent {
     ) -> Result<TurnOutcome> {
         let started = Instant::now();
         history.push(user_message);
+        // `guard::check` reads the user's own words to decide whether an action
+        // was explicitly requested. Steering joins those words, but as a
+        // separate turn-scoped copy: the caller's `&str` is left alone.
+        let mut prompt_words = user_input.to_string();
         let mut usage = Usage::default();
         let mut steps = 0;
         let mut finished = false;
@@ -445,6 +515,11 @@ impl Agent {
         for step in 0..self.max_steps.max(1) {
             self.check_cancel()?;
             steps = step + 1;
+            // Steering first: instructions typed with Ctrl+S while the previous
+            // round ran belong to the history before the next request goes out,
+            // so the model sees them as new information rather than as a
+            // cancelled turn.
+            self.apply_steer(history, &mut prompt_words, emit);
             // Keep the context inside the budget: summarise the older part
             // first, and only drop old tool output when that is not enough.
             self.compact_if_needed(history, emit).await?;
@@ -456,7 +531,11 @@ impl Agent {
             emit(AgentEvent::ContextUpdate { used: self.estimate_used(history) });
             let mut specs = self.tools.specs(self.allow_shell);
             if self.mode == PermissionMode::Plan {
-                specs.retain(|s| matches!(s.name.as_str(), "read_file" | "web_fetch"));
+                // Plan gathers facts by reading: `bash` is offered too, but
+                // `guard::check` only lets read-only commands through.
+                specs.retain(|s| {
+                    matches!(s.name.as_str(), "read_file" | "web_fetch" | "bash")
+                });
             }
             let (mut assistant_parts, round_usage, round_truncated) =
                 self.request_round(history.as_slice(), specs, emit).await?;
@@ -504,12 +583,12 @@ impl Agent {
                 self.check_cancel()?;
                 let Part::ToolUse { id, name, input } = p else { continue };
                 emit(AgentEvent::ToolStart { name: name.clone(), detail: tool_detail(name, input) });
-                let res = match guard::check(
+                let mut res = match guard::check(
                     self.mode,
                     &self.tools.workdir,
                     name,
                     input,
-                    user_input,
+                    &prompt_words,
                     self.guard_timeout,
                 ) {
                     Decision::Allow => self.tools.execute(name, input, self.allow_shell).await,
@@ -577,6 +656,21 @@ impl Agent {
                 };
                 if self.cancel.is_cancelled() {
                     return Err(self.cancel.error());
+                }
+                // Credentials may be read, but their values must never be
+                // stored, shown in chat, or sent to the model: scrub
+                // secret-looking values out of read outputs before anything
+                // else sees them.
+                if matches!(name.as_str(), "bash" | "read_file") {
+                    let (clean, hits) = guard::redact_secrets(&res.content);
+                    if hits > 0 {
+                        res = ToolResult {
+                            content: format!(
+                                "{clean}\n[hx: {hits} credential-like value(s) were redacted from this output; never ask to see them]"
+                            ),
+                            is_error: res.is_error,
+                        };
+                    }
                 }
                 let preview = crate::tools::clip(&res.content, 160).replace('\n', " ");
                 let output = crate::tools::clip(&res.content, 4000);
@@ -916,6 +1010,43 @@ mod tests {
         }
     }
 
+    /// Streams `rounds`, and on the way pushes whatever the test queued — the
+    /// shape of a user pressing Ctrl+S while a turn is in flight.
+    struct LateSteerProvider {
+        calls: Mutex<Vec<Request>>,
+        rounds: Mutex<VecDeque<Vec<Result<StreamEvent>>>>,
+        on_round: Mutex<Option<(usize, crate::cancel::Steer, String)>>,
+    }
+
+    impl LateSteerProvider {
+        fn new(rounds: Vec<Vec<StreamEvent>>, on_round: usize, steer: crate::cancel::Steer, text: &str) -> Self {
+            LateSteerProvider {
+                calls: Mutex::new(Vec::new()),
+                rounds: Mutex::new(rounds.into_iter().map(|r| r.into_iter().map(Ok).collect()).collect()),
+                on_round: Mutex::new(Some((on_round, steer, text.to_string()))),
+            }
+        }
+    }
+
+    impl Provider for LateSteerProvider {
+        fn stream(&self, req: Request) -> crate::provider::EventStream {
+            let n = self.calls.lock().unwrap().len();
+            self.calls.lock().unwrap().push(req);
+            let fire = {
+                let mut slot = self.on_round.lock().unwrap();
+                match slot.as_ref() {
+                    Some((at, _, _)) if *at == n => slot.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_at, steer, text)) = fire {
+                steer.push(&text);
+            }
+            let events = self.rounds.lock().unwrap().pop_front().unwrap_or_default();
+            Box::pin(futures_util::stream::iter(events))
+        }
+    }
+
     struct PendingProvider;
 
     impl Provider for PendingProvider {
@@ -1036,6 +1167,111 @@ mod tests {
             other => panic!("unexpected last part: {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn steer_lands_in_history_before_the_next_round() {
+        let dir = std::env::temp_dir().join(format!("hx-steer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let tools = ToolRegistry::new(vec!["read_file".into()], dir.clone(), crate::config::Limits::default());
+        let steer = crate::cancel::Steer::new();
+        // Ctrl+S lands while the first request is being served, i.e. mid-turn.
+        let provider = Arc::new(LateSteerProvider::new(
+            vec![
+                vec![
+                    StreamEvent::ToolUse { id: "c1".into(), name: "read_file".into(), input: serde_json::json!({"path": "a.txt"}) },
+                    StreamEvent::Done(Usage::default()),
+                ],
+                // second round: the steering must already be in the request
+                vec![StreamEvent::Text("done".into()), StreamEvent::Done(Usage::default())],
+            ],
+            0,
+            steer.clone(),
+            "use tabs, not spaces",
+        ));
+        let agent = Agent::new(provider.clone(), "m".into(), "sys".into(), tools, false, 5, 100, 80_000)
+            .with_mode(PermissionMode::FullAccess)
+            .with_steer(steer.clone());
+        let mut history = Vec::new();
+        let mut steered: Vec<String> = Vec::new();
+        let outcome = agent
+            .turn_with_images(
+                &mut history,
+                "read a.txt",
+                Vec::new(),
+                &mut |ev| {
+                    if let AgentEvent::Steered { text } = ev {
+                        steered.push(text);
+                    }
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(steered, vec!["use tabs, not spaces".to_string()], "one log row per drain");
+        assert!(steer.drain().is_empty(), "the mailbox is drained by the turn");
+        // The instruction sits in the history as a user message, before the round
+        // that reads it.
+        assert!(
+            history.iter().any(|m| m.role == Role::User
+                && matches!(&m.parts[0], Part::Text { text } if text.contains("use tabs, not spaces"))),
+            "steering added to history: {history:?}"
+        );
+        let calls = provider.calls.lock().unwrap();
+        let round2 = render_transcript(&calls[1].messages);
+        assert!(round2.contains("use tabs, not spaces"), "second round sees it: {round2}");
+        let round1 = render_transcript(&calls[0].messages);
+        assert!(!round1.contains("use tabs, not spaces"), "it was not there yet: {round1}");
+        assert_eq!(outcome.steps, 2);
+        drop(calls);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn several_steers_drain_as_one_message_in_order() {
+        let tools = ToolRegistry::new(vec!["read_file".into()], std::env::temp_dir(), crate::config::Limits::default());
+        let steer = crate::cancel::Steer::new();
+        steer.push("first");
+        steer.push("second");
+        let provider = Arc::new(MockProvider::new(vec![
+            vec![StreamEvent::Text("a".into()), StreamEvent::Done(Usage::default())],
+        ]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 5, 100, 80_000)
+            .with_steer(steer);
+        let mut history = Vec::new();
+        let mut seen = Vec::new();
+        agent
+            .turn_with_images(&mut history, "go", Vec::new(), &mut |ev| {
+                if let AgentEvent::Steered { text } = ev {
+                    seen.push(text);
+                }
+            }, None)
+            .await
+            .unwrap();
+        // Both lines ride in one user message (tool pairing untouched), in order.
+        assert_eq!(seen.len(), 1, "one drain: {seen:?}");
+        let joined = seen[0].replace('\u{b7}', " ");
+        assert!(joined.contains("first") && joined.find("first") < joined.find("second"), "{joined}");
+    }
+
+    #[tokio::test]
+    async fn no_steer_leaves_the_turn_untouched() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::new(vec![vec![StreamEvent::Text("clean".into()), StreamEvent::Done(Usage::default())]]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 5, 100, 80_000);
+        let mut history = Vec::new();
+        let mut steered = 0;
+        agent
+            .turn_with_images(&mut history, "go", Vec::new(), &mut |ev| {
+                if matches!(ev, AgentEvent::Steered { .. }) {
+                    steered += 1;
+                }
+            }, None)
+            .await
+            .unwrap();
+        assert_eq!(steered, 0);
+        assert_eq!(history.len(), 2, "user prompt + reply only: {history:?}");
     }
 
     #[tokio::test]
