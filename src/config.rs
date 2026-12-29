@@ -365,11 +365,14 @@ impl Default for GuardrailsSection {
 pub struct SkillsSection {
     pub enabled: bool,
     pub extra_dirs: Vec<String>,
+    /// Skill names switched off from `/skills` (kept on disk, hidden from the model).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled: Vec<String>,
 }
 
 impl Default for SkillsSection {
     fn default() -> Self {
-        SkillsSection { enabled: true, extra_dirs: Vec::new() }
+        SkillsSection { enabled: true, extra_dirs: Vec::new(), disabled: Vec::new() }
     }
 }
 
@@ -602,6 +605,58 @@ impl Config {
         write_private(path, &doc.to_string())
     }
 
+    /// Replace `[skills] disabled = [...]` in place (other lines untouched).
+    pub fn set_skills_disabled(path: &Path, names: &[String]) -> Result<()> {
+        let mut doc = read_doc(path)?;
+        let table = doc
+            .entry("skills")
+            .or_insert_with(toml_edit::table)
+            .as_table_like_mut()
+            .ok_or_else(|| anyhow!("`skills` in {} is not a table", path.display()))?;
+        if names.is_empty() {
+            table.remove("disabled");
+        } else {
+            let mut arr = toml_edit::Array::new();
+            for n in names {
+                arr.push(n.as_str());
+            }
+            table.insert("disabled", toml_edit::value(arr));
+        }
+        write_private(path, &doc.to_string())
+    }
+
+    /// Set `enabled` on the `[[mcp.servers]]` entry called `name`.
+    pub fn set_mcp_enabled(path: &Path, name: &str, enabled: bool) -> Result<()> {
+        let mut doc = read_doc(path)?;
+        let server = mcp_servers_mut(&mut doc, path)?
+            .iter_mut()
+            .find(|t| t.get("name").and_then(|v| v.as_str()).map(str::trim) == Some(name))
+            .ok_or_else(|| anyhow!("no MCP server `{name}` in {}", path.display()))?;
+        match server.get_mut("enabled").and_then(|i| i.as_value_mut()) {
+            Some(old) => {
+                let decor = old.decor().clone();
+                *old = toml_edit::Value::from(enabled);
+                *old.decor_mut() = decor;
+            }
+            None => {
+                server.insert("enabled", toml_edit::value(enabled));
+            }
+        }
+        write_private(path, &doc.to_string())
+    }
+
+    /// Drop the `[[mcp.servers]]` entry called `name` (with its leading comment).
+    pub fn remove_mcp_server(path: &Path, name: &str) -> Result<()> {
+        let mut doc = read_doc(path)?;
+        let servers = mcp_servers_mut(&mut doc, path)?;
+        let idx = servers
+            .iter()
+            .position(|t| t.get("name").and_then(|v| v.as_str()).map(str::trim) == Some(name))
+            .ok_or_else(|| anyhow!("no MCP server `{name}` in {}", path.display()))?;
+        servers.remove(idx);
+        write_private(path, &doc.to_string())
+    }
+
     /// Resolve the effective model: `name` may be a preset name or a raw model id.
     pub fn resolve(&self, name: Option<&str>) -> Result<ResolvedModel> {
         let mut base = ResolvedModel {
@@ -805,6 +860,19 @@ impl ResolvedModel {
         next.model = model.to_string();
         next
     }
+}
+
+fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
+    let raw = std::fs::read_to_string(path)?;
+    raw.parse().map_err(|e| anyhow!("invalid config {}: {e}", path.display()))
+}
+
+fn mcp_servers_mut<'a>(doc: &'a mut toml_edit::DocumentMut, path: &Path) -> Result<&'a mut toml_edit::ArrayOfTables> {
+    doc.get_mut("mcp")
+        .and_then(|m| m.as_table_like_mut())
+        .and_then(|m| m.get_mut("servers"))
+        .and_then(|s| s.as_array_of_tables_mut())
+        .ok_or_else(|| anyhow!("no [[mcp.servers]] in {}", path.display()))
 }
 
 fn write_private(path: &Path, contents: &str) -> Result<()> {
@@ -1184,6 +1252,33 @@ enabled = false
         assert!(out.contains("# only a comment\n"), "{out}");
         assert!(toml::from_str::<Config>(&out).unwrap().limits.auto_compact);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn in_chat_editors_toggle_and_remove_without_reformatting() {
+        let raw = "# top comment\n[skills]\nenabled = true # keep me\n\n\
+                   # agentmemory server\n[[mcp.servers]]\nname = \"a\"\ncommand = \"x\"\n\n\
+                   # second\n[[mcp.servers]]\nname = \"b\"\ncommand = \"y\"\nenabled = true # trailing\n";
+        let path = std::env::temp_dir().join(format!("hx-edit-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, raw).unwrap();
+
+        Config::set_skills_disabled(&path, &["pdf".into(), "tdd".into()]).unwrap();
+        Config::set_mcp_enabled(&path, "a", false).unwrap();
+        Config::set_mcp_enabled(&path, "b", false).unwrap();
+        let c: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(c.skills.disabled, vec!["pdf", "tdd"]);
+        assert!(!c.mcp.servers[0].enabled && !c.mcp.servers[1].enabled);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# top comment") && text.contains("# keep me") && text.contains("# trailing"));
+
+        Config::remove_mcp_server(&path, "a").unwrap();
+        Config::set_skills_disabled(&path, &[]).unwrap();
+        let c: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(c.mcp.servers.len(), 1);
+        assert_eq!(c.mcp.servers[0].name, "b");
+        assert!(c.skills.disabled.is_empty());
+        assert!(Config::remove_mcp_server(&path, "nope").is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

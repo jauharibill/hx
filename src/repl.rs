@@ -491,10 +491,10 @@ impl Repl {
             "sessions" => self.pick_session().await?,
             "session" => self.handle_session(arg).await?,
             "history" | "hist" => self.show_history(arg).await?,
-            "skills" => self.print_skills(),
+            "skills" => self.pick_skill().await?,
             "memory" | "memo" => self.handle_memory(arg),
             "image" | "images" | "img" => self.attach_image(arg),
-            "mcp" => self.print_mcp().await?,
+            "mcp" => self.pick_mcp().await?,
             "reload" => self.reload(false).await,
             "new" => self.new_session(arg).await?,
             "clear" | "reset" => self.reset_session().await?,
@@ -780,34 +780,259 @@ impl Repl {
         }
     }
 
-    fn print_skills(&self) {
+    /// Pick one of `items` (searchable popup in live mode, numbered list on a
+    /// plain terminal). Returns `Ok(None)` on a benign cancel (Esc / empty /
+    /// out-of-range input) so the caller can report it without tearing down the
+    /// chat; only real I/O errors are returned as `Err`.
+    async fn choose(&mut self, label: &str, items: &[String]) -> Result<Option<usize>> {
+        if items.is_empty() {
+            anyhow::bail!("nothing to choose from");
+        }
+        let picked = if let Some(live) = self.live.as_mut() {
+            live.choose(label, items).await?
+        } else {
+            for (i, it) in items.iter().enumerate() {
+                println!("  {:>3}) {}", i + 1, it);
+            }
+            print!("{label} › ");
+            let _ = std::io::stdout().flush();
+            let buf = read_line_plain()?;
+            buf.trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| if n >= 1 && n <= items.len() { Some(n - 1) } else { None })
+        };
+        Ok(picked)
+    }
+
+    /// Config file the in-chat toggles write to.
+    fn config_file(&self) -> std::path::PathBuf {
+        self.engine
+            .cfg_path
+            .clone()
+            .unwrap_or_else(|| crate::config::Config::path(None))
+    }
+
+    fn skill_disabled(&self, name: &str) -> bool {
+        self.engine.cfg.skills.disabled.iter().any(|d| d.eq_ignore_ascii_case(name))
+    }
+
+    /// `/skills`: searchable picker of discovered skills, then an action menu:
+    /// use it now, enable/disable it (kept on disk, hidden from the model), or
+    /// delete its folder.
+    async fn pick_skill(&mut self) -> Result<()> {
         self.say("");
         if !self.engine.cfg.skills.enabled {
             self.say("skills disabled in config ([skills] enabled = false)");
-            return;
+            return Ok(());
         }
         if self.engine.skills.is_empty() {
             self.say("no skills found (put SKILL.md in ~/.hx/skills/<name>/ or <workdir>/.hx/skills/<name>/)");
-            return;
+            return Ok(());
         }
-        for line in crate::skills::table_lines_tui(&self.engine.skills) {
-            self.say(line);
+        let items: Vec<String> = self
+            .engine
+            .skills
+            .iter()
+            .map(|s| {
+                let mark = if self.skill_disabled(&s.name) { "○ off" } else { "● on " };
+                format!("{mark}  {}  ·  {}", s.name, one_line(&s.description))
+            })
+            .collect();
+        let Some(i) = self.choose("skill", &items).await? else {
+            self.say_scoped("cancelled", Scope::System);
+            return Ok(());
+        };
+        let sk = self.engine.skills[i].clone();
+        let off = self.skill_disabled(&sk.name);
+        let mut actions = Vec::new();
+        if !off {
+            actions.push(("use", format!("use now  ·  start a turn that follows {}", sk.name)));
         }
-    }
-
-    async fn print_mcp(&self) -> Result<()> {
-        self.say("");
-        let mcp = self.engine.mcp().await;
-        for line in mcp.summary_lines() {
-            self.say(format!("{line}"));
+        if off {
+            actions.push(("toggle", "enable  ·  show it to the model again".to_string()));
+        } else {
+            actions.push(("toggle", "disable  ·  keep the files, hide it from the model".to_string()));
         }
-        if !mcp.tools().is_empty() {
-            self.say("tools:");
-            for t in mcp.tools() {
-                self.say(format!("  {} <- {}/{}", t.name, t.server, t.raw_name));
+        actions.push(("delete", format!("delete  ·  remove {}", skill_dir(&sk).display())));
+        actions.push(("back", "back".to_string()));
+        let labels: Vec<String> = actions.iter().map(|(_, l)| l.clone()).collect();
+        let Some(a) = self.choose(&format!("skill {}", sk.name), &labels).await? else {
+            self.say_scoped("cancelled", Scope::System);
+            return Ok(());
+        };
+        match actions[a].0 {
+            "use" => {
+                let text = format!("Use the \"{}\" skill: read {} and follow it.", sk.name, sk.path.display());
+                self.do_turn(&text).await;
             }
+            "toggle" => {
+                let mut list: Vec<String> = self
+                    .engine
+                    .cfg
+                    .skills
+                    .disabled
+                    .iter()
+                    .filter(|d| !d.eq_ignore_ascii_case(&sk.name))
+                    .cloned()
+                    .collect();
+                if !off {
+                    list.push(sk.name.clone());
+                }
+                match crate::config::Config::set_skills_disabled(&self.config_file(), &list) {
+                    Ok(()) => {
+                        self.reload(false).await;
+                        self.say(format!("skill {} {}", sk.name, if off { "enabled" } else { "disabled" }));
+                    }
+                    Err(e) => self.say_scoped(format!("could not update config: {e:#}"), Scope::Error),
+                }
+            }
+            "delete" => {
+                let dir = skill_dir(&sk);
+                let roots = crate::skills::roots(&self.engine.workdir, &self.engine.cfg.skills);
+                if roots.iter().any(|r| r == &dir) {
+                    self.say_scoped(
+                        format!("{} is a skills root, not one skill — remove it from [skills] extra_dirs instead", dir.display()),
+                        Scope::Error,
+                    );
+                    return Ok(());
+                }
+                if !self.confirm_delete(&format!("delete skill {} ({})?", sk.name, dir.display())).await? {
+                    self.say_scoped("kept", Scope::System);
+                    return Ok(());
+                }
+                let res = if std::fs::symlink_metadata(&dir).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                    std::fs::remove_file(&dir)
+                } else {
+                    std::fs::remove_dir_all(&dir)
+                };
+                match res {
+                    Ok(()) => {
+                        // Forget it in the disabled list too.
+                        if off {
+                            let list: Vec<String> = self
+                                .engine
+                                .cfg
+                                .skills
+                                .disabled
+                                .iter()
+                                .filter(|d| !d.eq_ignore_ascii_case(&sk.name))
+                                .cloned()
+                                .collect();
+                            let _ = crate::config::Config::set_skills_disabled(&self.config_file(), &list);
+                        }
+                        self.reload(false).await;
+                        self.say(format!("deleted skill {}", sk.name));
+                    }
+                    Err(e) => self.say_scoped(format!("could not delete {}: {e}", dir.display()), Scope::Error),
+                }
+            }
+            _ => {}
         }
         Ok(())
+    }
+
+    /// `/mcp`: searchable picker of configured servers with their state and
+    /// tool counts, then an action menu: details (live probe + tools),
+    /// connect / disconnect (`enabled` in config, applied by a reload), or
+    /// delete the server entry from the config.
+    async fn pick_mcp(&mut self) -> Result<()> {
+        self.say("");
+        let configs = self.engine.cfg.mcp.servers.clone();
+        if configs.is_empty() {
+            self.say("no MCP servers configured ([mcp.servers] in ~/.hx/config.toml)");
+            return Ok(());
+        }
+        let manager = self.engine.mcp().await;
+        let status = self.transcript.status();
+        let items: Vec<String> = configs
+            .iter()
+            .map(|c| {
+                let name = mcp_name(c);
+                let state = if !c.enabled {
+                    "disabled"
+                } else {
+                    status.mcp.iter().find(|m| m.name == name).map(|m| m.state.word()).unwrap_or("unchecked")
+                };
+                let n = manager.tools().iter().filter(|t| t.server == name).count();
+                format!("{name}  ·  {state}  ·  {n} tool(s)")
+            })
+            .collect();
+        let Some(i) = self.choose("mcp server", &items).await? else {
+            self.say_scoped("cancelled", Scope::System);
+            return Ok(());
+        };
+        let c = configs[i].clone();
+        let name = mcp_name(&c);
+        let mut actions = vec![("details", "details  ·  probe it now and list its tools".to_string())];
+        if c.enabled {
+            actions.push(("toggle", "disconnect  ·  stop it and set enabled = false".to_string()));
+        } else {
+            actions.push(("toggle", "connect  ·  set enabled = true and start it".to_string()));
+        }
+        actions.push(("delete", "delete  ·  remove this server from config.toml".to_string()));
+        actions.push(("back", "back".to_string()));
+        let labels: Vec<String> = actions.iter().map(|(_, l)| l.clone()).collect();
+        let Some(a) = self.choose(&format!("mcp {name}"), &labels).await? else {
+            self.say_scoped("cancelled", Scope::System);
+            return Ok(());
+        };
+        match actions[a].0 {
+            "details" => self.mcp_details(&manager, &c).await,
+            "toggle" => {
+                let want = !c.enabled;
+                match crate::config::Config::set_mcp_enabled(&self.config_file(), c.name.trim(), want) {
+                    Ok(()) => {
+                        // A changed [mcp] makes the reload drop the old manager
+                        // (killing its children) and reconnect the new list.
+                        self.reload(false).await;
+                        self.say(format!("mcp {name} {}", if want { "connecting" } else { "disconnected" }));
+                    }
+                    Err(e) => self.say_scoped(format!("could not update config: {e:#}"), Scope::Error),
+                }
+            }
+            "delete" => {
+                if !self.confirm_delete(&format!("delete MCP server {name} from config?")).await? {
+                    self.say_scoped("kept", Scope::System);
+                    return Ok(());
+                }
+                match crate::config::Config::remove_mcp_server(&self.config_file(), c.name.trim()) {
+                    Ok(()) => {
+                        self.reload(false).await;
+                        self.say(format!("deleted mcp {name}"));
+                    }
+                    Err(e) => self.say_scoped(format!("could not update config: {e:#}"), Scope::Error),
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Live single-server probe plus its tool list.
+    async fn mcp_details(&self, manager: &crate::mcp::McpManager, c: &crate::config::McpServerConfig) {
+        let name = mcp_name(c);
+        let health = match manager.check(std::slice::from_ref(c)).await.pop() {
+            Some(h) => h.health,
+            None => crate::mcp::Health::Disabled,
+        };
+        match health {
+            crate::mcp::Health::Connected => self.say(format!("{name}: connected")),
+            crate::mcp::Health::Reachable => {
+                self.say(format!("{name}: answers now but was not loaded at startup — /reload or restart to use its tools"))
+            }
+            crate::mcp::Health::Down(e) => self.say(format!("{name}: down — {e}")),
+            crate::mcp::Health::Disabled => self.say(format!("{name}: disabled in config")),
+        }
+        let tools: Vec<_> = manager.tools().iter().filter(|t| t.server == name).collect();
+        if tools.is_empty() {
+            self.say("  no tools registered");
+        } else {
+            self.say("  tools:");
+            for t in tools {
+                self.say(format!("    {}  ·  {}", t.name, one_line(&t.description)));
+            }
+        }
     }
 
     async fn print_status(&self) {
@@ -980,8 +1205,8 @@ impl Repl {
             match choice.trim() {
                 "1" => self.pick_model().await?,
                 "2" => self.print_models(),
-                "3" => self.print_skills(),
-                "4" => self.print_mcp().await?,
+                "3" => self.pick_skill().await?,
+                "4" => self.pick_mcp().await?,
                 "5" => self.show_stats().await?,
                 "6" => self.reset_session().await?,
                 "7" => {
@@ -1882,6 +2107,22 @@ impl Prompter for ReplPrompter<'_> {
     fn note(&mut self, text: &str) {
         self.repl.say_scoped(text.to_string(), Scope::System);
     }
+}
+
+/// One clean line for picker rows. Em/en-dashes become `-`, because the
+/// picker treats ` — ` rows as section headers.
+fn one_line(s: &str) -> String {
+    s.replace(['—', '–'], "-").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn mcp_name(c: &crate::config::McpServerConfig) -> String {
+    let n = c.name.trim();
+    if n.is_empty() { "<unnamed>".into() } else { n.into() }
+}
+
+/// The folder holding a skill's SKILL.md.
+fn skill_dir(s: &crate::skills::Skill) -> std::path::PathBuf {
+    s.path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| s.path.clone())
 }
 
 /// Read one line from stdin without echoing (used when stdout is not a TTY).

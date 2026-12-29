@@ -168,17 +168,6 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Render the skill list for the TUI transcript. The log box wraps rows to
-/// `cols - panel - borders - gutter/label`, so the table has to be narrower
-/// than the plain CLI version or every row would wrap onto a second line.
-pub fn table_lines_tui(skills: &[Skill]) -> Vec<String> {
-    table_lines_for(skills, default_table_width().saturating_sub(LOG_GUTTER))
-}
-
-/// Cells the log box spends before body text starts: the `head_w` gutter
-/// (5-cell label + two spaces) plus the ` │ ` separator, i.e. `· sys  │ `.
-const LOG_GUTTER: usize = 9;
-
 /// Widest a skill name column may get before names are clipped.
 const NAME_COL_MAX: usize = 24;
 

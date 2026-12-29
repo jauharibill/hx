@@ -424,7 +424,13 @@ impl Engine {
             system.push_str("\n\n");
             system.push_str(&section);
         }
-        if let Some(section) = skills::prompt_section(&self.skills) {
+        let active: Vec<Skill> = self
+            .skills
+            .iter()
+            .filter(|s| !self.cfg.skills.disabled.iter().any(|d| d.eq_ignore_ascii_case(&s.name)))
+            .cloned()
+            .collect();
+        if let Some(section) = skills::prompt_section(&active) {
             system.push_str("\n\n");
             system.push_str(&section);
         }
