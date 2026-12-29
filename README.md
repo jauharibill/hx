@@ -108,29 +108,29 @@ The entry owns url/key/dialect; a non-empty `base_url` or `api_key` in `[model]`
 
 `--config <path>` or `$HX_CONFIG` overrides the config path; `$HX_STATE_DB` overrides the SQLite path.
 
-## Guardrails & permission modes
+## Guardrails & permissions
 
-`hx` enforces a permission mode and hard guardrails on every tool call. Default is `plan`. The older names `permission` (= `ask`) and `full-access` (= `yolo`) are still accepted in config and on the command line.
+`hx` enforces a permission level and hard guardrails on every tool call. Default is `plan`. The older names `permission` (= `ask`) and `full-access` (= `yolo`) are still accepted in config and on the command line.
 
-| Mode | Behavior |
+| Permission | Behavior |
 |---|---|
 | `plan` | Planning only: `read_file` and `web_fetch` are allowed; writes, `edit_file`, `bash`, and MCP tools are denied. |
 | `ask` | Ask before every write or access (`read_file`, `write_file`, `edit_file`, `bash`, `web_fetch`, MCP tools). A denied call returns a guardrail error to the model. |
-
-Default mode: `plan` (config `[guardrails] mode`, template default, and the agent default when no config is present).
 | `yolo` | No approval prompts for normal tools. Credential and database guardrails still apply. |
+
+Default permission: `plan` (config `[guardrails] mode`, template default, and the agent default when no config is present). In chat, show or switch it with `/permissions` (or press **Shift+Tab**).
 
 ```toml
 [guardrails]
 mode = "ask"   # plan | ask | yolo
 ```
 
-- Override per command: `hx --mode plan run "..."` or `hx chat --mode yolo` (also works after the subcommand).
+- Override per command: `hx --mode plan run "..."` or `hx chat --mode yolo` (also works after the subcommand). The flag stays `--mode` so existing scripts keep working; everywhere in chat and the UI it is called *permission*.
 
-- Hard guardrails (all modes, including `yolo`):
-  - **Credentials:** never read, print, or exfiltrate credentials/secrets unless the user explicitly requested that credential. This covers `~/.ssh`, `~/.aws`, `.env*`, `~/.hx/config.toml`, `.netrc`, `.npmrc`, `.git-credentials`, cloud config paths, private-key files, secret env vars (`printenv`, `$..._TOKEN`, `$..._API_KEY`, etc.), and MCP inputs touching those paths. In `ask` mode you get an explicit warning prompt; in `yolo` the read is denied unless the user prompt names the credential (or asks with an explicit credential verb).
-  - **Databases:** never write, update, delete, truncate, drop, or migrate a database. Database files (`.db`, `.sqlite`, `.sqlite3`, `.duckdb`, `.mdb`, …) cannot be written/edited; SQL mutations (`DROP`, `DELETE FROM`, `UPDATE ... SET`, `INSERT INTO`, `CREATE/ALTER TABLE`, `TRUNCATE`, `GRANT`, etc.), DB CLI scripts/stdin, Redis/Mongo writes, ORM migrations, and MCP database mutation tools are blocked in every mode.
-- If no interactive approver is available (for example Telegram/Slack `hx serve`), `ask`-mode asks are denied. Set `[guardrails] mode = "yolo"` explicitly if a channel should run tools without approval; `tools.allow_shell_in_serve` still gates `bash`. `plan` mode stays read-only.
+- Hard guardrails (every permission level, including `yolo`):
+  - **Credentials:** never read, print, or exfiltrate credentials/secrets unless the user explicitly requested that credential. This covers `~/.ssh`, `~/.aws`, `.env*`, `~/.hx/config.toml`, `.netrc`, `.npmrc`, `.git-credentials`, cloud config paths, private-key files, secret env vars (`printenv`, `$..._TOKEN`, `$..._API_KEY`, etc.), and MCP inputs touching those paths. In `ask` you get an explicit warning prompt; in `yolo` the read is denied unless the user prompt names the credential (or asks with an explicit credential verb).
+  - **Databases:** never write, update, delete, truncate, drop, or migrate a database. Database files (`.db`, `.sqlite`, `.sqlite3`, `.duckdb`, `.mdb`, …) cannot be written/edited; SQL mutations (`DROP`, `DELETE FROM`, `UPDATE ... SET`, `INSERT INTO`, `CREATE/ALTER TABLE`, `TRUNCATE`, `GRANT`, etc.), DB CLI scripts/stdin, Redis/Mongo writes, ORM migrations, and MCP database mutation tools are blocked at every permission level.
+- If no interactive approver is available (for example Telegram/Slack `hx serve`), `ask` prompts are denied. Set `[guardrails] mode = "yolo"` explicitly if a channel should run tools without approval; `tools.allow_shell_in_serve` still gates `bash`. `plan` stays read-only.
 
 ## Images
 
@@ -188,14 +188,14 @@ working.
 
 When the terminal is wide enough (≥ 60 columns) a status panel is drawn on the
 right: the **session** title, the working **folder**, the MCP
-server list, and the active **permission** mode (`mode` · `shift+tab to
-switch`). The mode is coloured: **plan** yellow, **ask** blue, **yolo**
+server list, and the active **permission** (`permission` · `shift+tab to
+switch`). The permission is coloured: **plan** yellow, **ask** blue, **yolo**
 red. The model updates live — switch with `/model` or `/connect` and the
 panel follows on the next frame. Below ~60 columns the panel is hidden so
 the transcript keeps the full width.
 
-**Shift+Tab** at the chat prompt cycles the permission mode
-(plan → ask → yolo → plan); the panel, footer and engine arm the new mode
+**Shift+Tab** at the chat prompt cycles the permission
+(plan → ask → yolo → plan); the panel, footer and engine arm the new permission
 immediately.
 
 Below the input box, the footer shows the **context** meter, the last
@@ -203,7 +203,10 @@ turn's **prompt-cache share** and **output speed** (`cache 82% · 41 tok/s`
 — both appear after the first turn), the active model with its provider,
 and the key hints.
 
-The context meter is a 10-cell bar plus `used / max`:
+The context meter is a 10-cell bar plus `used / max`. It updates **live while a
+turn streams** (an estimate pushed at most every 250 ms and refined by the
+provider's own token counts as soon as they arrive), so the percentage climbs as
+the answer and tool output grow, not just after the turn settles:
 
 ```
 ████████░░ 38% · 53.8k / 128k · cache 82% · 41 tok/s · gpt-4o (openai_compat)
@@ -346,7 +349,7 @@ command with its arguments and a short description:
 ▸ /menu            interactive menu (switch model, stats, update, ...)
   /model [name]    pick a model interactively, or switch by preset/model id
   /models          list current model and configured presets
-  /mode [name]     show or switch guardrail mode (plan | permission | …)
+  /permissions [p] show or switch the permission (plan | ask | yolo)
   /image <path>    attach an image (png/jpeg/gif/webp) to the next message
   …
 ╰──────────────────────────────────────────────────────────────────╯
@@ -461,7 +464,7 @@ changed skills (`SKILL.md`) and AGENTS.md-style memory files apply **without a
 restart**. `hx chat` checks before every turn and reloads automatically; type
 `/reload` to do it right away. `hx serve` checks before every inbound message.
 MCP servers are reconnected only when `[mcp]` changed. The session's model and
-permission mode are kept; a config that fails to parse is ignored (the running
+permission are kept; a config that fails to parse is ignored (the running
 one stays) and the error is shown.
 - Transport details: `stdio` speaks newline-delimited JSON-RPC over stdin/stdout; `http` uses Streamable HTTP (JSON or SSE responses, `Mcp-Session-Id`); `sse` uses the legacy SSE endpoint event + POST flow.
 
@@ -528,8 +531,8 @@ hx setup [telegram|slack|channels] [--force]
                                        set up chat channels; no target = menu
 hx [--mode plan|ask|yolo] <command>
 hx run [--session S] [--model M] [--image PATH]... TEXT
-                                       one-shot prompt (streams to stdout, tool log to stderr; asks in ask mode)
-hx chat [--resume S] [--model M]       REPL: /menu /model [name|pick] /models /mode [name] /image /skills /mcp /reload /connect /stats /sessions /session [name|rename|delete] /history [n|all] /new [name] /clear /status /update /help /quit
+                                       one-shot prompt (streams to stdout, tool log to stderr; asks when permission is ask)
+hx chat [--resume S] [--model M]       REPL: /menu /model [name|pick] /models /permissions [plan|ask|yolo] /image /skills /mcp /reload /connect /stats /sessions /session [name|rename|delete] /history [n|all] /new [name] /clear /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
@@ -563,7 +566,7 @@ prompt to keep the current token (inline or from `bot_token_env` /
 `app_token_env`). A token that fails verification is only saved after you
 confirm.
 
-`hx serve` has no interactive approver, so the default `ask` mode
+`hx serve` has no interactive approver, so the default `ask` permission
 denies every tool ask. Run serve with `--mode plan` (read-only tools) or
 `--mode yolo` (tools without prompts; credential and database
 guardrails still apply), or set `[guardrails] mode` in the config.
@@ -642,7 +645,7 @@ src/config.rs      config.toml load/save/resolve (defaults, presets, custom prov
 src/setup.rs       interactive wizards: hx connect (provider) and hx setup (Telegram/Slack)
 src/connect.rs     provider catalog + shared connect wizard (built-in and named custom providers)
 src/skills.rs      SKILL.md discovery/frontmatter parser + system prompt index
-src/guard.rs       permission modes, approval prompts, credential/database guardrails
+src/guard.rs       permission levels, approval prompts, credential/database guardrails
 src/mcp.rs         MCP client: stdio, Streamable HTTP, legacy SSE, tool routing
 src/model.rs       normalized Message / Part / ToolSpec / Usage
 src/provider/      Provider trait + anthropic.rs (Messages API SSE) + openai.rs (Chat Completions SSE)
@@ -655,7 +658,7 @@ scripts/           release.sh + deb.py + apt.py (tarball, raw binary, .deb, sign
 LICENSE            MIT
 ```
 
-Tests: `cargo test` (unit tests for pruning, clipping, chunking, message conversion, config parsing, guardrails/permission modes, skills, MCP stdio/HTTP mock servers).
+Tests: `cargo test` (unit tests for pruning, clipping, chunking, message conversion, config parsing, guardrails/permissions, skills, MCP stdio/HTTP mock servers).
 
 ## License
 

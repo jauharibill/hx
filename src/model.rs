@@ -82,6 +82,10 @@ impl Usage {
 pub enum StreamEvent {
     Text(String),
     ToolUse { id: String, name: String, input: Value },
+    /// The provider reported how much this round costs mid-stream.
+    /// `prompt` is the whole window as the provider counts it (cached input
+    /// included); cache detail is only reconciled on `Done`.
+    Usage { prompt: u64, output: u64 },
     /// The provider reports the reply was cut off at `max_tokens`.
     /// May carry partial text or broken tool arguments; treat the round as incomplete.
     Truncated,

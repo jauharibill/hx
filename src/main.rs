@@ -36,7 +36,7 @@ struct Cli {
     /// Path to config.toml (default: ~/.hx/config.toml or $HX_CONFIG)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
-    /// Guardrail permission mode: plan | ask | yolo
+    /// Permission: plan | ask | yolo
     #[arg(long, global = true, value_enum)]
     mode: Option<PermissionMode>,    #[command(subcommand)]
     cmd: Cmd,
@@ -584,7 +584,7 @@ async fn cmd_doctor(cfg_arg: Option<&std::path::Path>) -> Result<()> {
     println!("model    : {}", m.describe());
     println!("api key  : {}", if m.api_key.is_empty() { "missing" } else { "ok" });
     println!("state db : {}", state_db_path().display());
-    println!("mode     : {} ({})", cfg.guardrails.mode, cfg.guardrails.mode.describe());
+    println!("permission: {} ({})", cfg.guardrails.mode, cfg.guardrails.mode.describe());
     println!("guardrail: credentials + database writes/drops blocked unless explicitly requested");
     println!("telegram : {}", if cfg.telegram.enabled { "enabled" } else { "disabled" });
     println!("slack    : {}", if cfg.slack.enabled { "enabled" } else { "disabled" });
@@ -667,6 +667,8 @@ async fn cmd_run(
             eprintln!("[hx {} {name}] {preview}", if ok { "✓" } else { "✗" })
         }
         AgentEvent::Warning(w) => eprintln!("\n[hx] {w}"),
+        // No renderer in plain CLI mode; the meter has nowhere to display.
+        AgentEvent::ContextUpdate { .. } => {}
     };
     let outcome = if images.is_empty() {
         engine.turn_approved(&key, model.as_deref(), &prompt, &mut on_event, approver).await

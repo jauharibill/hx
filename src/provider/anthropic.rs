@@ -76,6 +76,12 @@ impl Provider for Anthropic {
                 match v["type"].as_str().unwrap_or("") {
                     "message_start" => {
                         usage = usage_from_start(&v["message"]["usage"]);
+                        // Anthropic reports the prompt cost before any output,
+                        // so the meter can follow the request as it lands.
+                        yield Ok(StreamEvent::Usage {
+                            prompt: usage.input,
+                            output: usage.output,
+                        });
                     }
                     "content_block_start" => {
                         let idx = v["index"].as_u64().unwrap_or(0) as usize;
@@ -137,6 +143,10 @@ impl Provider for Anthropic {
                         }
                         if let Some(o) = v["usage"]["output_tokens"].as_u64() {
                             usage.output = o;
+                            yield Ok(StreamEvent::Usage {
+                                prompt: usage.input,
+                                output: usage.output,
+                            });
                         }
                     }
                     "error" => {
@@ -193,7 +203,7 @@ fn build_body(req: &Request) -> Value {
         "stream": true,
         "system": system,
         "messages": messages,
-    });
+            });
     if !tools.is_empty() {
         body["tools"] = json!(tools);
     }

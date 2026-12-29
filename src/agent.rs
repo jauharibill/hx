@@ -5,7 +5,7 @@ use crate::tools::{ToolRegistry, ToolResult};
 use anyhow::Result;
 use futures_util::StreamExt;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct Agent {
     provider: Arc<dyn Provider>,
@@ -54,6 +54,10 @@ pub enum AgentEvent {
     /// `preview` is a one-line clip of the result; `output` keeps the
     /// (clipped) multi-line result for the expanded log view.
     ToolEnd { name: String, ok: bool, preview: String, output: String },
+    /// Live context estimate while a turn is running: the token count the
+    /// next provider request would carry. No text — the renderer just
+    /// repaints the meter from it. The REPL maps `used` against the window.
+    ContextUpdate { used: usize },
     /// Non-fatal notice for the user (step limit reached, reply truncated, ...).
     Warning(String),
 }
@@ -235,6 +239,7 @@ impl Agent {
                 });
                 compacted.extend(recent);
                 *history = compacted;
+                emit(AgentEvent::ContextUpdate { used: self.estimate_used(history) });
                 Ok(true)
             }
             _ => {
@@ -249,6 +254,7 @@ impl Agent {
                 });
                 compacted.extend(recent);
                 *history = compacted;
+                emit(AgentEvent::ContextUpdate { used: self.estimate_used(history) });
                 Ok(true)
             }
         }
@@ -288,6 +294,13 @@ impl Agent {
         }
     }
 
+    /// Local estimate of how many tokens the current history + system prompt
+    /// occupy: the context meter reads this before the provider has reported
+    /// its own count.
+    fn estimate_used(&self, history: &[Message]) -> usize {
+        estimate_tokens(history) + estimate_tokens(&[Message::user_text(self.system.as_str())])
+    }
+
     async fn run_turn(
         &self,
         history: &mut Vec<Message>,
@@ -305,6 +318,9 @@ impl Agent {
         let mut truncated = false;
         let mut consecutive_truncations = 0usize;
 
+        // The context meter is fed while the turn runs, not only after it:
+        // a local estimate before each provider round, and the count the
+        // provider actually charged as soon as a round reports it.
         for step in 0..self.max_steps.max(1) {
             steps = step + 1;
             // Keep the context inside the budget: summarise the older part
@@ -312,6 +328,9 @@ impl Agent {
             self.compact_if_needed(history, emit).await?;
             prune_history(history, self.context_budget);
             prune_images(history, self.image_history_keep);
+            // The history may just have shrunk (compaction/pruning); let the
+            // meter follow before the round goes out.
+            emit(AgentEvent::ContextUpdate { used: self.estimate_used(history) });
             let mut specs = self.tools.specs(self.allow_shell);
             if self.mode == PermissionMode::Plan {
                 specs.retain(|s| matches!(s.name.as_str(), "read_file" | "web_fetch"));
@@ -377,7 +396,7 @@ impl Agent {
                             let what = if req.credential { "credential access" } else { "tool access" };
                             ToolResult {
                                 content: format!(
-                                    "guardrail: {what} for `{name}` was not approved (ask mode). Ask the user to approve it, or to switch to yolo mode (`/mode yolo` in chat, `--mode yolo` on the command line)."
+                                    "guardrail: {what} for `{name}` was not approved (ask permission). Ask the user to approve it, or to switch to yolo permission (`/permissions yolo` in chat, `--mode yolo` on the command line)."
                                 ),
                                 is_error: true,
                             }
@@ -435,18 +454,53 @@ impl Agent {
         let mut text_buf = String::new();
         let mut usage = Usage::default();
         let mut truncated = false;
+        // What the request already carries (system + history), estimated locally.
+        // Until the provider reports its own count, the streamed reply grows
+        // that estimate; a push is throttled so a fast stream does not spam
+        // the transcript with a repaint per chunk.
+        let base = self.estimate_used(history);
+        let mut streamed: usize = 0;
+        let mut reported: Option<usize> = None;
+        let mut last_push = Instant::now();
+        let mut push = |emit: &mut (dyn FnMut(AgentEvent) + Send), used: usize, force: bool| {
+            if used == 0 {
+                return;
+            }
+            if !force && last_push.elapsed() < Duration::from_millis(250) {
+                return;
+            }
+            last_push = Instant::now();
+            emit(AgentEvent::ContextUpdate { used });
+        };
         loop {
             match stream.next().await {
                 Some(Ok(StreamEvent::Text(t))) => {
                     text_buf.push_str(&t);
+                    streamed += t.chars().count() / 4;
+                    push(emit, base + streamed, false);
                     emit(AgentEvent::TextDelta(t));
                 }
                 Some(Ok(StreamEvent::ToolUse { id, name, input })) => {
+                    streamed += (name.len() + input.to_string().len()) / 4;
+                    push(emit, base + streamed, false);
                     assistant_parts.push(Part::ToolUse { id, name, input });
+                }
+                // The provider's own count for this round: prompt tokens are the
+                // window as it stands, output is what has been written so far.
+                Some(Ok(StreamEvent::Usage { prompt, output })) => {
+                    reported = Some((prompt + output) as usize);
+                    push(emit, reported.unwrap(), true);
                 }
                 Some(Ok(StreamEvent::Truncated)) => truncated = true,
                 Some(Ok(StreamEvent::Done(u))) => {
                     usage.add(&u);
+                    if let Some(reported) = reported {
+                        push(emit, reported, true);
+                    } else if u.input + u.output > 0 {
+                        push(emit, (u.input + u.output) as usize, true);
+                    } else {
+                        push(emit, base + streamed, true);
+                    }
                     break;
                 }
                 Some(Err(e)) => {
@@ -861,7 +915,7 @@ mod tests {
             .with_mode(PermissionMode::Plan);
         let mut history = Vec::new();
         agent.turn(&mut history, "write out.txt", &mut |_| {}).await.unwrap();
-        assert!(!dir.join("out.txt").exists(), "plan mode must not write");
+        assert!(!dir.join("out.txt").exists(), "the plan permission must not write");
         assert!(history.iter().any(|m| m.parts.iter().any(|p| matches!(
             p,
             Part::ToolResult { content, is_error: true, .. } if content.contains("guardrail")
@@ -877,7 +931,7 @@ mod tests {
             .with_mode(PermissionMode::Permission);
         let approver: Approver = Arc::new(|req| {
             Box::pin(async move {
-                assert!(req.reason.contains("ask mode"));
+                assert!(req.reason.contains("permission: ask"));
                 true
             })
         });
@@ -947,5 +1001,61 @@ mod tests {
         let mut history = vec![Message::user_text("hi")];
         assert!(!agent.compact_now(&mut history, &mut |_| {}).await.unwrap());
         assert_eq!(history.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn context_updates_stream_during_the_turn_and_end_with_provider_usage() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::new(vec![vec![
+            StreamEvent::Text("first".into()),
+            StreamEvent::Text("more output grows the history".into()),
+            StreamEvent::Usage {
+                prompt: 5000,
+                output: 120,
+            },
+            StreamEvent::Done(Usage::default()),
+        ]]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 1, 100, 80_000);
+        let mut history = vec![Message::user_text("hi")];
+        let mut used: Vec<usize> = Vec::new();
+        agent
+            .turn(&mut history, "hi", &mut |ev| {
+                if let AgentEvent::ContextUpdate { used: u } = ev {
+                    used.push(u);
+                }
+            })
+            .await
+            .unwrap();
+        // Mid-turn estimate, then the provider-reported usage (prompt tokens).
+        assert!(used.len() >= 2, "expected throttled + final updates, got {used:?}");
+        assert_eq!(*used.last().unwrap(), 5000 + 120, "final meter must use the provider usage");
+    }
+
+    #[tokio::test]
+    async fn context_update_after_compaction_reflects_shrunk_history() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::new(vec![vec![
+            StreamEvent::Text("summary".into()),
+            StreamEvent::Done(Usage::default()),
+            StreamEvent::Text("final".into()),
+            StreamEvent::Done(Usage::default()),
+        ]]));
+        let mut history: Vec<Message> =
+            (0..6).map(|i| Message::user_text(format!("msg {i} {}", "word ".repeat(60)))).collect();
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 2, 100, 80_000)
+            .with_auto_compact(true, 0.8, 2);
+        let before = estimate_tokens(&history);
+        let mut updates: Vec<usize> = Vec::new();
+        agent
+            .compact_now(&mut history, &mut |ev| {
+                if let AgentEvent::ContextUpdate { used } = ev {
+                    updates.push(used);
+                }
+            })
+            .await
+            .unwrap();
+        let after = agent.estimate_used(&history);
+        assert_eq!(updates, vec![after], "compaction must refresh the meter");
+        assert!(after < before, "compaction must shrink the meter: {before} -> {after}");
     }
 }

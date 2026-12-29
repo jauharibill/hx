@@ -23,7 +23,7 @@ type LineReader = Lines<BufReader<Stdin>>;
 /// discarded, so an empty key never lingers in the store.
 ///
 /// `cli_mode` is the `--mode` flag (if any): it outranks what the session
-/// remembered, and so does the mode already armed on the engine.
+/// remembered, and so does the permission already armed on the engine.
 pub async fn run(
     mut engine: Engine,
     resume: Option<String>,
@@ -156,7 +156,7 @@ fn spawn_mcp_health(engine: &Engine, transcript: crate::tui::Transcript) -> Opti
             state: if c.enabled { McpState::Checking } else { McpState::Disabled },
         })
         .collect();
-    transcript.set_mcp(pending, "");
+    transcript.set_mcp(pending);
     let cell = engine.mcp_cell();
     Some(tokio::spawn(async move {
         let manager = cell
@@ -184,7 +184,7 @@ fn spawn_mcp_health(engine: &Engine, transcript: crate::tui::Transcript) -> Opti
                     },
                 })
                 .collect();
-            transcript.set_mcp(rows, &chrono::Local::now().format("%H:%M").to_string());
+            transcript.set_mcp(rows);
         }
     }))
 }
@@ -250,7 +250,7 @@ impl Repl {
             if let Some(h) = self.health.take() {
                 h.abort();
             }
-            self.transcript.set_mcp(Vec::new(), "");
+            self.transcript.set_mcp(Vec::new());
             self.health = spawn_mcp_health(&self.engine, self.transcript.clone());
         }
         self.stamp = self.engine.fingerprint();
@@ -292,19 +292,19 @@ impl Repl {
         self.say_scoped("hx chat", Scope::System);
         self.say_scoped(format!("session  {}", self.key), Scope::System);
         // The panel shows the session + folder, and the footer under the input
-        // shows model, mode and context; only repeat them when there is no TUI.
+        // shows model, permission and context; only repeat them when there is no TUI.
         if self.live.is_none() {
-            self.say_scoped(format!("model    {}", self.current.describe()), Scope::System);
-            self.say_scoped(format!("mode     {}", self.engine.mode()), Scope::System);
+            self.say_scoped(format!("model     {}", self.current.describe()), Scope::System);
+            self.say_scoped(format!("permission {}", self.engine.mode()), Scope::System);
             self.say_scoped(
-                "commands /help · /menu · /model · /permission · /sessions · /history · /new · /image",
+                "commands /help · /menu · /model · /permissions · /sessions · /history · /new · /image",
                 Scope::System,
             );
         }
         self.say("");
     }
 
-    /// Mirror the live model/provider/mode into the panel + footer, along with
+    /// Mirror the live model/provider/permission into the panel + footer, along with
     /// the working directory and current session key, and keep this session's
     /// remembered settings in sync with what is actually armed. A failed write
     /// is a warning, never a reason to stop a chat.
@@ -417,13 +417,13 @@ impl Repl {
 
     /// Read one line: through the TUI when active, otherwise from piped stdin.
     async fn read_input(&mut self, label: &str) -> Result<crate::tui::PromptResult> {
-        // Pick up model/mode changes made by the previous command (or /menu),
+        // Pick up model/permission changes made by the previous command (or /menu),
         // and refresh the context meter now that the turn/command has settled.
         self.sync_status();
         self.sync_context().await;
         if let Some(live) = self.live.as_mut() {
             let res = live.read_line(label, None).await;
-            // Shift+Tab while typing switched the mode: arm it before the
+            // Shift+Tab while typing switched the permission: arm it before the
             // line (if any) is handled, and keep the panel in sync.
             if let Some(mode) = self.transcript.take_mode_request() {
                 self.engine.set_mode(mode);
@@ -463,7 +463,7 @@ impl Repl {
             }
             "models" | "model-list" => self.pick_model().await?,
             "connect" | "provider" => self.connect_provider().await?,
-            "permission" | "mode" => self.handle_permission(arg).await?,
+            "permissions" | "permission" => self.handle_permission(arg).await?,
             "sessions" => self.pick_session().await?,
             "session" => self.handle_session(arg).await?,
             "history" | "hist" => self.show_history(arg).await?,
@@ -555,7 +555,7 @@ impl Repl {
         }
     }
 
-    /// `/permission` — with no argument, offer the modes in a picker.
+    /// `/permissions` — with no argument, offer the permissions in a picker.
     async fn handle_permission(&mut self, arg: &str) -> Result<()> {
         let arg = arg.trim();
         if arg.is_empty() {
@@ -571,13 +571,13 @@ impl Repl {
         Ok(())
     }
 
-    /// Apply a permission mode and report it.
+    /// Apply a permission and report it.
     fn set_permission(&mut self, mode: PermissionMode) {
         self.engine.set_mode(mode);
-        self.say(format!("mode → {} ({})", mode.label(), mode.describe()));
+        self.say(format!("permission → {} ({})", mode.label(), mode.describe()));
     }
 
-    /// Interactive picker over the three permission modes.
+    /// Interactive picker over the three permissions.
     async fn pick_permission(&mut self) -> Result<()> {
         let current = self.engine.mode();
         self.say("");
@@ -601,7 +601,7 @@ impl Repl {
                 return Ok(());
             };
             let trimmed = input.trim();
-            // Accept a number, a mode name, or a filter.
+            // Accept a number, a permission name, or a filter.
             if let Ok(n) = trimmed.parse::<usize>() {
                 if n >= 1 && n <= PermissionMode::ALL.len() {
                     Some(n - 1)
@@ -623,7 +623,7 @@ impl Repl {
                             .map(|m| m.label())
                             .collect();
                         if matches.is_empty() {
-                            self.say_scoped("no such permission mode", Scope::Error);
+                            self.say_scoped("no such permission", Scope::Error);
                             None
                         } else if matches.len() == 1 {
                             PermissionMode::ALL.iter().position(|m| m.label() == matches[0])
@@ -722,7 +722,7 @@ impl Repl {
         self.say(format!("model    : {}", self.current.model));
         self.say(format!("name     : {}", self.current.name));
         self.say(format!("api key  : {}", if self.current.api_key.is_empty() { "missing" } else { "set" }));
-        self.say(format!("mode     : {}", self.engine.mode()));
+        self.say(format!("permission: {}", self.engine.mode()));
         self.say(format!("context  : {} ({}, limit {} tokens)", summary, fmt_count(used as i64), fmt_count(limit as i64)));
         self.say(format!("presets  : {}", self.engine.cfg.preset.len()));
     }
@@ -872,7 +872,7 @@ impl Repl {
             self.say("  7) Check & install update");
             self.say("  8) Help");
             self.say("  9) Quit");
-            self.say(format!("  m) Permission mode (current: {})", self.engine.mode().label()));
+            self.say(format!("  m) Permissions (current: {})", self.engine.mode().label()));
             self.say("  s) Sessions (list & resume)");
             self.say("  h) History (this session)");
             self.say("  0) Back to chat");
@@ -890,7 +890,7 @@ impl Repl {
                     }
                 }
                 "8" => self.print_help(),
-                "m" | "mode" | "p" | "permission" => {
+                "m" | "p" | "permissions" | "permission" => {
                     self.pick_permission().await?;
                 }
                 "s" | "sessions" => self.pick_session().await?,
@@ -1480,6 +1480,9 @@ impl Repl {
                 transcript.finish_partial();
                 transcript.push(w, Scope::Error);
             }
+            // Realtime context meter: the estimate grows while the answer and
+            // tool output stream, so the percentage moves without a command.
+            AgentEvent::ContextUpdate { used } => transcript.set_context_used(used),
         };
 
         let outcome = if let Some(live) = self.live.as_mut() {

@@ -72,8 +72,18 @@ impl Provider for OpenAiCompat {
                     Err(_) => continue,
                 };
                 if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
-                    usage.input = u["prompt_tokens"].as_u64().unwrap_or(usage.input);
-                    usage.output = u["completion_tokens"].as_u64().unwrap_or(usage.output);
+                    let prompt = u["prompt_tokens"].as_u64().unwrap_or(usage.input);
+                    let output = u["completion_tokens"].as_u64().unwrap_or(usage.output);
+                    if prompt != usage.input || output != usage.output {
+                        // The provider reports usage mid-stream (or in the
+                        // final chunk); follow it so the meter is live.
+                        yield Ok(StreamEvent::Usage {
+                            prompt,
+                            output,
+                        });
+                    }
+                    usage.input = prompt;
+                    usage.output = output;
                     if let Some(c) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
                         usage.cache_read = c;
                     }
@@ -197,7 +207,7 @@ fn build_body(req: &Request, stream_usage: bool) -> Value {
                 let mut msg = json!({
                     "role": "assistant",
                     "content": if text.is_empty() { Value::Null } else { json!(text) }
-                });
+                        });
                 if !calls.is_empty() {
                     msg["tool_calls"] = json!(calls);
                 }
@@ -210,7 +220,7 @@ fn build_body(req: &Request, stream_usage: bool) -> Value {
         "stream": true,
         "messages": messages,
         "max_tokens": req.max_tokens,
-    });
+            });
     if stream_usage {
         body["stream_options"] = json!({"include_usage": true});
     }

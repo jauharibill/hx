@@ -80,8 +80,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "model", args: "[name]", desc: "pick a model interactively, or switch by preset/model id" },
     SlashCommand { name: "models", args: "", desc: "pick a model interactively (presets + provider models)" },
     SlashCommand { name: "connect", args: "", desc: "connect a provider interactively (api key, base url, model)" },
-    SlashCommand { name: "permission", args: "[plan|ask|yolo]", desc: "show or switch the permission mode (plan | ask | yolo)" },
-    SlashCommand { name: "mode", args: "[plan|ask|yolo]", desc: "alias for /permission" },
+    SlashCommand {
+        name: "permissions",
+        args: "[plan|ask|yolo]",
+        desc: "show or switch the permission (plan | ask | yolo)",
+    },
     SlashCommand { name: "sessions", args: "", desc: "list sessions and resume one" },
     SlashCommand { name: "session", args: "[name|rename <new>|delete [name]]", desc: "show, switch, rename or delete a session" },
     SlashCommand { name: "history", args: "[n|all]", desc: "show the stored history of this session" },
@@ -111,8 +114,8 @@ pub fn matching_commands(input: &str) -> Vec<&'static SlashCommand> {
         return Vec::new();
     }
     let needle = rest.to_ascii_lowercase();
-    // A complete command name wins outright: typing `/mode` must not highlight
-    // (and run) `/model` just because it also contains "mode".
+    // A complete command name wins outright: typing `/model` must not highlight
+    // (and run) `/models` just because it also contains "model".
     if let Some(exact) = SLASH_COMMANDS.iter().find(|c| c.name == needle) {
         return vec![exact];
     }
@@ -274,7 +277,7 @@ pub struct Snapshot {
     pub scroll: usize,
 }
 
-/// Live facts shown in the right-hand panel: provider/model and guardrail mode,
+/// Live facts shown in the right-hand panel: provider/model and permission,
 /// plus how full the context window is (tokens used vs the model's limit).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Status {
@@ -291,8 +294,6 @@ pub struct Status {
     pub context_max: usize,
     /// Configured MCP servers and their last health check (panel "mcp").
     pub mcp: Vec<McpLine>,
-    /// Local `HH:MM` of the last finished MCP health check ("" = none yet).
-    pub mcp_checked: String,
     /// Share of the last turn's input served from the prompt cache.
     pub cache_pct: Option<f64>,
     /// Output tokens per second of the last turn.
@@ -395,7 +396,7 @@ struct Inner {
     busy: bool,
     /// Streamed reply text not yet revealed by the typing animation.
     pending: String,
-    /// Model + mode shown by the side panel.
+    /// Model + permission shown by the side panel.
     status: Status,
     /// Bumped when a background writer (the MCP health loop) changes
     /// `status`, so an idle prompt knows to repaint.
@@ -403,7 +404,7 @@ struct Inner {
     /// Tool calls shown with their command and output (Ctrl-O) instead of
     /// folded into one summary row.
     tools_expanded: bool,
-    /// Mode picked with Shift+Tab, waiting for the REPL to arm it.
+    /// Permission picked with Shift+Tab, waiting for the REPL to arm it.
     mode_request: Option<crate::guard::PermissionMode>,
 }
 
@@ -660,7 +661,7 @@ impl Transcript {
         self.inner.lock().unwrap().busy
     }
 
-    /// Update the side-panel facts (model + provider + guardrail mode) without
+    /// Update the side-panel facts (model + provider + permission) without
     /// touching the context meter, which is fed separately by [`Self::set_context`].
     pub fn set_status(&self, model: &str, provider: &str, mode: &str) {
         let mut g = self.inner.lock().unwrap();
@@ -669,7 +670,7 @@ impl Transcript {
         g.status.mode = mode.into();
     }
 
-    /// Shift+Tab: switch the shown mode to the next one (plan → ask → yolo)
+    /// Shift+Tab: switch the shown permission to the next one (plan → ask → yolo)
     /// and leave it for the REPL to arm via [`Self::take_mode_request`].
     pub fn cycle_mode(&self) -> crate::guard::PermissionMode {
         let mut g = self.inner.lock().unwrap();
@@ -680,7 +681,7 @@ impl Transcript {
         next
     }
 
-    /// The mode chosen with Shift+Tab since the last call, if any.
+    /// The permission chosen with Shift+Tab since the last call, if any.
     pub fn take_mode_request(&self) -> Option<crate::guard::PermissionMode> {
         self.inner.lock().unwrap().mode_request.take()
     }
@@ -707,13 +708,23 @@ impl Transcript {
         g.status.context_max = max;
     }
 
-    /// Replace the MCP rows in the side panel (from the health loop).
-    /// `checked` is the local time of the check, "" while still pending.
-    pub fn set_mcp(&self, rows: Vec<McpLine>, checked: &str) {
+    /// Feed the meter from a running turn: only the token count changes, the
+    /// window stays the one the config/model established. Repainted by the
+    /// spinner tick, so the percentage moves while the answer streams.
+    pub fn set_context_used(&self, used: usize) {
         let mut g = self.inner.lock().unwrap();
-        if g.status.mcp != rows || g.status.mcp_checked != checked {
+        if g.status.context_used != used {
+            g.status.context_used = used;
+            g.status_rev += 1;
+        }
+    }
+
+    /// Replace the MCP rows in the side panel (from the health loop). Only the
+    /// server states are shown — no timestamp of the last check.
+    pub fn set_mcp(&self, rows: Vec<McpLine>) {
+        let mut g = self.inner.lock().unwrap();
+        if g.status.mcp != rows {
             g.status.mcp = rows;
-            g.status.mcp_checked = checked.into();
             g.status_rev += 1;
         }
     }
@@ -1219,7 +1230,7 @@ const NO_MCP: &str = "<no mcp connection>";
 
 /// Text rows for the right-hand panel interior, clipped to `width` cells and
 /// `height` rows. "session", "folder" and "commands" are section labels the
-/// renderer paints dim. Live model/mode/context facts live in the footer
+/// renderer paints dim. Live model/permission/context facts live in the footer
 /// below the input instead, so the prompt box sits a little higher.
 pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
@@ -1251,12 +1262,9 @@ pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String
             };
             rows.push(line);
         }
-        if !status.mcp_checked.is_empty() {
-            rows.push(format!(" checked {} · 1m", status.mcp_checked));
-        }
     }
     rows.push(String::new());
-    rows.push("mode".to_string());
+    rows.push("permission".to_string());
     rows.push(format!(" {}", mode_label(status)));
     rows.push(" shift+tab to switch".to_string());
     rows.iter()
@@ -1265,7 +1273,7 @@ pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String
         .collect()
 }
 
-/// The permission mode shown in the panel; `plan` until one is set.
+/// The permission shown in the panel; `plan` until one is set.
 pub fn mode_label(status: &Status) -> &str {
     if status.mode.is_empty() { "plan" } else { &status.mode }
 }
@@ -2052,7 +2060,7 @@ impl Live {
             '○' => "31",
             '–' => "2",
             _ => {
-                if line.starts_with(" checked ") || line.trim_start().starts_with('<') {
+                if line.trim_start().starts_with('<') {
                     return self.dim(line);
                 }
                 return line.to_string();
@@ -2424,7 +2432,7 @@ impl Live {
             String::new()
         } else {
             let tools = if self.transcript.tools_expanded() { "collapse" } else { "expand" };
-            format!("Shift+Tab mode · Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-O {tools} tools · Ctrl-C")
+            format!("Shift+Tab permission · Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-O {tools} tools · Ctrl-C")
         };
         let hint = hint.as_str();
 
@@ -2518,7 +2526,7 @@ impl Live {
         let interior_h = height.saturating_sub(2);
         let status = self.transcript.status();
         let lines = sidebar_lines(&status, interior_w, interior_h);
-        let mode_row = lines.iter().position(|l| l == "mode").map(|i| i + 1);
+        let mode_row = lines.iter().position(|l| l == "permission").map(|i| i + 1);
         let title = truncate_display(" status ", interior_w.saturating_sub(1));
         let top = format!(
             "╭─{}{}╮",
@@ -2533,7 +2541,7 @@ impl Live {
         for i in 0..interior_h {
             let y = 2 + i as u16;
             let line = lines.get(i).map(String::as_str).unwrap_or("");
-            let label = matches!(line, "session" | "folder" | "mcp" | "mode");
+            let label = matches!(line, "session" | "folder" | "mcp" | "permission");
             let painted = if label {
                 self.dim(line)
             } else if Some(i) == mode_row {
@@ -3492,14 +3500,18 @@ mod tests {
     }
 
     #[test]
-    fn permission_command_is_offered_and_mode_is_an_alias() {
-        let p = matching_commands("/permission");
+    fn permissions_command_is_the_primary_and_permission_is_an_alias() {
+        let p = matching_commands("/permissions");
         assert_eq!(p.len(), 1);
-        assert_eq!(p[0].name, "permission");
+        assert_eq!(p[0].name, "permissions");
         assert_eq!(p[0].args, "[plan|ask|yolo]");
-        let m = matching_commands("/mode");
-        assert_eq!(m.len(), 1);
-        assert_eq!(m[0].name, "mode");
+        // `/permission` still completes, but the registry lists one primary entry.
+        // `/permission` is no longer registered, but it still completes to the
+        // plural command because it is a prefix of "permissions".
+        let legacy = matching_commands("/permission");
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].name, "permissions");
+        assert_eq!(SLASH_COMMANDS.iter().filter(|c| c.name == "permissions").count(), 1);
     }
 
     #[test]
@@ -3555,10 +3567,7 @@ mod tests {
 
     #[test]
     fn completion_prefers_an_exact_command_name() {
-        // `/mode` must select mode, not model/models that also contain "mode".
-        let items = matching_commands("/mode");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].name, "mode");
+        // `/model` must select model, not models that also contain "model".
         let items = matching_commands("/model");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "model");
@@ -3729,17 +3738,18 @@ mod tests {
                 McpLine { name: "a-very-long-server-name".into(), state: McpState::Down },
                 McpLine { name: "off".into(), state: McpState::Disabled },
             ],
-            mcp_checked: "07:58".into(),
             ..Status::default()
         };
         let lines = sidebar_lines(&status, 24, 40);
         let at = lines.iter().position(|l| l == "mcp").expect("mcp label");
-        assert!(at < lines.iter().position(|l| l == "mode").unwrap());
+        assert!(at < lines.iter().position(|l| l == "permission").unwrap());
         assert!(lines[at + 1].starts_with(" ● filesystem") && lines[at + 1].ends_with("connected"), "{lines:?}");
         assert!(lines[at + 2].ends_with("disconnected"), "long name clipped, state kept: {lines:?}");
         assert!(lines[at + 2].contains('…'));
         assert!(lines[at + 3].ends_with("disabled"));
-        assert_eq!(lines[at + 4], " checked 07:58 · 1m");
+        // Only the server rows: no timestamp of the last health check.
+        assert_eq!(lines[at + 4], "");
+        assert!(!lines.iter().any(|l| l.contains("checked")), "no check time shown: {lines:?}");
         assert!(lines.iter().all(|l| display_width(l) <= 24));
     }
 
@@ -3755,17 +3765,17 @@ mod tests {
     fn set_mcp_bumps_status_rev_only_on_change() {
         let t = Transcript::new();
         let rows = vec![McpLine { name: "fs".into(), state: McpState::Checking }];
-        t.set_mcp(rows.clone(), "");
+        t.set_mcp(rows.clone());
         let r = t.status_rev();
-        t.set_mcp(rows, "");
+        t.set_mcp(rows);
         assert_eq!(t.status_rev(), r, "same rows: no repaint");
-        t.set_mcp(vec![McpLine { name: "fs".into(), state: McpState::Connected }], "08:00");
+        t.set_mcp(vec![McpLine { name: "fs".into(), state: McpState::Connected }]);
         assert!(t.status_rev() > r);
         assert_eq!(t.status().mcp[0].state, McpState::Connected);
     }
 
     #[test]
-    fn sidebar_lines_show_session_folder_and_the_permission_mode() {
+    fn sidebar_lines_show_session_folder_and_the_permission() {
         let status = Status {
             session: "cli:knowledgebase".into(),
             dir: "/Users/bill/Project".into(),
@@ -3777,12 +3787,12 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("knowledgebase")), "session value: {lines:?}");
         assert!(lines.iter().any(|l| l == "folder"), "folder label: {lines:?}");
         assert!(lines.iter().any(|l| l.contains("/Users/bill")), "folder value: {lines:?}");
-        let at = lines.iter().position(|l| l == "mode").expect("mode label");
-        assert_eq!(lines[at + 1], " yolo", "current mode: {lines:?}");
+        let at = lines.iter().position(|l| l == "permission").expect("permission label");
+        assert_eq!(lines[at + 1], " yolo", "current permission: {lines:?}");
         assert!(lines[at + 2].contains("shift+tab"), "switch hint: {lines:?}");
-        // The command list was replaced by the mode label.
+        // The command list was replaced by the permission label.
         assert!(!lines.iter().any(|l| l.contains("/help")));
-        assert!(!lines.iter().any(|l| l == "context" || l == "permission"));
+        assert!(!lines.iter().any(|l| l == "context" || l == "mode"));
     }
 
     #[test]
@@ -3904,10 +3914,10 @@ mod tests {
             &Status::default(),
             140,
             "",
-            "Shift+Tab mode · Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-O expand tools · Ctrl-C",
+            "Shift+Tab permission · Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-O expand tools · Ctrl-C",
         );
-        assert!(lines[1].contains("Shift+Tab mode"), "shortcut advertised: {lines:?}");
-        // The mode is shown in the panel only, never as text below the input.
+        assert!(lines[1].contains("Shift+Tab permission"), "shortcut advertised: {lines:?}");
+        // The permission is shown in the panel only, never as text below the input.
         for l in &lines {
             assert!(!l.contains(" yolo") && !l.contains(" plan") && !l.contains(" ask"), "{l:?}");
         }
@@ -3984,7 +3994,7 @@ mod tests {
         t.set_context(4_000, 80_000);
         assert_eq!(t.status().context_used, 4_000);
         assert_eq!(t.status().context_max, 80_000);
-        // A later model/mode change must not wipe the meter.
+        // A later model/permission change must not wipe the meter.
         t.set_status("o3", "openai_compat", "yolo");
         assert_eq!(t.status().context_max, 80_000, "set_status leaves the meter alone");
         assert_eq!(t.status().model, "o3");

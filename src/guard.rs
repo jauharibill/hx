@@ -79,7 +79,7 @@ impl std::str::FromStr for PermissionMode {
             "ask" | "permission" => Ok(PermissionMode::Permission),
             "yolo" | "full-access" | "full" | "fullaccess" | "access" => Ok(PermissionMode::FullAccess),
             other => Err(format!(
-                "unknown permission mode `{other}` (use plan, ask, or yolo)"
+                "unknown permission `{other}` (use plan, ask, or yolo)"
             )),
         }
     }
@@ -153,7 +153,7 @@ pub fn prompt_section(mode: PermissionMode) -> String {
         }
     };
     format!(
-        "Guardrails (always enforced, even in yolo mode):\n\
+        "Guardrails (always enforced, even at the yolo permission level):\n\
          - Never read, print, or exfiltrate credentials/secrets (API keys, tokens, passwords, private keys, ~/.ssh, ~/.aws, .env, credential config files) unless the user explicitly asks for that credential.\n\
          - Never write, update, delete, truncate, or drop a database or database file. Refuse SQL writes/DDL/DML and migrations that modify data or schema.\n\
          - If a guardrail blocks an action, explain the block and ask the user how to proceed; do not try to bypass it with shell commands or alternate paths.\n\
@@ -185,7 +185,7 @@ pub fn check(
                 PermissionMode::Permission => ask(
                     tool,
                     format!("read_file: {}", display_path(raw, &path)),
-                    "every read requires approval in ask mode",
+                    "every read requires approval (permission: ask)",
                     false,
                 ),
                 _ => Decision::Allow,
@@ -209,10 +209,10 @@ pub fn check(
             let summary = format!("{tool}: {}", display_path(raw, &path));
             match mode {
                 PermissionMode::Plan => Decision::Deny(
-                    "plan mode is read-only: file writes/edits are disabled".into(),
+                    "the plan permission is read-only: file writes/edits are disabled".into(),
                 ),
                 PermissionMode::Permission => {
-                    ask(tool, summary, "every write requires approval in ask mode", false)
+                    ask(tool, summary, "every write requires approval (permission: ask)", false)
                 }
                 PermissionMode::FullAccess => Decision::Allow,
             }
@@ -223,10 +223,10 @@ pub fn check(
             let summary = format!("remember: {}", preview(note, 200));
             match mode {
                 PermissionMode::Plan => Decision::Deny(
-                    "plan mode is read-only: saving memory notes is disabled".into(),
+                    "the plan permission is read-only: saving memory notes is disabled".into(),
                 ),
                 PermissionMode::Permission => {
-                    ask(tool, summary, "saving a memory note requires approval in ask mode", false)
+                    ask(tool, summary, "saving a memory note requires approval (permission: ask)", false)
                 }
                 PermissionMode::FullAccess => Decision::Allow,
             }
@@ -241,7 +241,7 @@ pub fn check(
             match mode {
                 PermissionMode::Plan | PermissionMode::FullAccess => Decision::Allow,
                 PermissionMode::Permission => {
-                    ask(tool, summary, "network access requires approval in ask mode", false)
+                    ask(tool, summary, "network access requires approval (permission: ask)", false)
                 }
             }
         }
@@ -261,22 +261,22 @@ pub fn check(
             let summary = format!("{}: {}", name, preview(&input.to_string(), 200));
             match mode {
                 PermissionMode::Plan => {
-                    Decision::Deny("plan mode is read-only: MCP tools are disabled".into())
+                    Decision::Deny("the plan permission is read-only: MCP tools are disabled".into())
                 }
                 PermissionMode::Permission => {
-                    ask(name, summary, "MCP tool access requires approval in ask mode", false)
+                    ask(name, summary, "MCP tool access requires approval (permission: ask)", false)
                 }
                 PermissionMode::FullAccess => Decision::Allow,
             }
         }
         other => match mode {
             PermissionMode::Plan => {
-                Decision::Deny(format!("plan mode does not allow tool `{other}`"))
+                Decision::Deny(format!("the plan permission does not allow tool `{other}`"))
             }
             PermissionMode::Permission => ask(
                 other,
                 format!("tool: {other}"),
-                "tool access requires approval in ask mode",
+                "tool access requires approval (permission: ask)",
                 false,
             ),
             PermissionMode::FullAccess => Decision::Allow,
@@ -308,7 +308,7 @@ fn credential_decision(
 ) -> Decision {
     match mode {
         PermissionMode::Plan => Decision::Deny(format!(
-            "credential guardrail: plan mode cannot read credentials ({reason})"
+            "credential guardrail: the plan permission cannot read credentials ({reason})"
         )),
         PermissionMode::Permission => ask(
             summary.split(':').next().unwrap_or("tool"),
@@ -349,10 +349,10 @@ fn check_bash(
     }
     match mode {
         PermissionMode::Plan => {
-            Decision::Deny("plan mode is read-only: shell commands are disabled".into())
+            Decision::Deny("the plan permission is read-only: shell commands are disabled".into())
         }
         PermissionMode::Permission => {
-            ask("bash", summary, "shell access requires approval in ask mode", false)
+            ask("bash", summary, "shell access requires approval (permission: ask)", false)
         }
         PermissionMode::FullAccess => Decision::Allow,
     }

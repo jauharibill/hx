@@ -98,7 +98,7 @@ async fn run_sections(cfg_arg: Option<&Path>, sections: Vec<Section>, force: boo
         };
         println!("next: `hx doctor`, then `hx serve --channel {hint}`");
         if cfg.guardrails.mode == crate::guard::PermissionMode::Permission {
-            println!("note: `hx serve` has no interactive approval prompt; `ask` mode denies tool asks.");
+            println!("note: `hx serve` has no interactive approval prompt; the `ask` permission denies tool asks.");
             println!("      use `hx --mode plan serve ...` (read-only) or `hx --mode yolo serve ...` (tools allowed).");
         }
     }
