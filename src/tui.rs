@@ -986,7 +986,21 @@ impl Transcript {
                     Scope::Tool | Scope::ToolFail if running => width.saturating_sub(LIVE_RESERVE).max(1),
                     _ => width,
                 };
-                for (i, part) in wrap_hanging(&p.text, wrap_w, p.hang).into_iter().enumerate() {
+                // The answer (and the code blocks inside it) sits a couple of
+                // cells right of the prompt, so the two never read as one
+                // block even though the label column is gone.
+                let indent = match scope {
+                    Scope::Assistant | Scope::Code => REPLY_INDENT,
+                    _ => 0,
+                };
+                let indented;
+                let pretty = if indent > 0 && !p.text.trim().is_empty() {
+                    indented = format!("{}{}", " ".repeat(indent), p.text);
+                    indented.as_str()
+                } else {
+                    p.text.as_str()
+                };
+                for (i, part) in wrap_hanging(pretty, wrap_w, p.hang + indent).into_iter().enumerate() {
                     rows.push(Row {
                         text: part,
                         scope,
@@ -996,7 +1010,7 @@ impl Transcript {
                         // wrapped row is painted the same
                         running,
                         heading: p.heading,
-                        accent: if i == 0 { p.accent } else { None },
+                        accent: if i == 0 { p.accent.map(|(s, l)| (s + indent, l)) } else { None },
                         output,
                         // only the labelled row carries the spinner
                         live: (live || running) && !continuation && i == 0,
@@ -1312,6 +1326,28 @@ struct Pretty {
 
 /// Indent of list items in a reply, so points stand out from the prose.
 const LIST_INDENT: usize = 2;
+
+/// Answers (and their code blocks) start this many cells right of the user
+/// prompt, so the two kinds of rows never read as one block.
+const REPLY_INDENT: usize = 2;
+
+/// Section titles in an answer cycle through this palette, so each heading
+/// stands apart from the prose and from its neighbours. The colour is picked
+/// from the title's own text: the same heading keeps the same colour, and it
+/// does not shift while scrolling.
+fn heading_sgr(text: &str) -> &'static str {
+    const PALETTE: [&str; 6] = ["1;35", "1;94", "1;33", "1;96", "1;32", "1;95"];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    // Final mix (splitmix64-style): the raw hash clusters mod a small count.
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 29;
+    PALETTE[(h % PALETTE.len() as u64) as usize]
+}
 
 /// Tidy one line of the model's markdown reply for the log:
 /// - `## Title` becomes a bold `Title`; `---` draws a rule;
@@ -2830,15 +2866,14 @@ impl Live {
         queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
 
         // ---- log box (the session title lives in the terminal tab now)
-        // Gutter + label (head_w) and the separator bar + space take the
-        // left of every log row; wrap the body to what is left so nothing is
-        // clipped and every row is exactly as wide as the box.
-        let label_w = 5usize;
-        let head_w = label_w + 2;
+        // One box, no label column: every scope is already told apart by its
+        // colour, so the body gets the full interior width and each row is
+        // exactly as wide as the box.
         let frame = SPINNER[self.spinner % SPINNER.len()];
         self.sync_tab_title(&mut out);
         self.sync_agent_status(&mut out, approval);
-        let body_w = inner_w.saturating_sub(head_w + 2);
+        // one cell of padding on each side of the body
+        let body_w = inner_w.saturating_sub(2);
         let snap = self.transcript.snapshot(body_w, inner_h);
         self.log_rows = snap.rows.clone();
         self.log_w = main_w;
@@ -2855,13 +2890,10 @@ impl Live {
         };
         if box_h >= 2 {
             queue!(out, MoveTo(0, 0), Print(self.dim(&border(&box_title))))?;
-            // Every row (labelled, continuation or blank) spends exactly
-            // `head_w` cells before the bar, so the bar and the right border
-            // stay in the same column.
             for r in 0..inner_h {
                 let y = 1 + r as u16;
                 let row = snap.rows.get(r);
-                let (text, scope, cont, running, heading, live) = match row {
+                let (text, scope, _cont, running, heading, live) = match row {
                     Some(row) => (row.text.as_str(), row.scope, row.continuation, row.running, row.heading, row.live),
                     None => ("", Scope::System, true, false, false, false),
                 };
@@ -2870,38 +2902,16 @@ impl Live {
                 // `⠋ 12s` drawn beside a live step.
                 let live_tag = elapsed.map(|d| format!("{frame} {}", fmt_elapsed(d)));
                 let output_row = row.map(|r| r.output).unwrap_or(false);
-                queue!(out, MoveTo(0, y), Print(self.dim("│")))?;
-                if cont || text.trim().is_empty() {
-                    // continuation/blank row: no gutter or label, just the bar
-                    queue!(
-                        out,
-                        Print(" ".repeat(head_w)),
-                        Print(self.dim("│")),
-                        Print(" ")
-                    )?;
+                queue!(out, MoveTo(0, y), Print(self.dim("│ ")))?;
+                // A reply being streamed keeps the spinner inline with its
+                // text; without the label column there is nowhere else for it.
+                let text_owned;
+                let text = if live && elapsed.is_none() && !text.trim().is_empty() {
+                    text_owned = format!("{frame} {text}");
+                    text_owned.as_str()
                 } else {
-                    let gutter = scope.gutter();
-                    // A step with its own counter (waiting row, running tool)
-                    // shows the spinner next to its text; a reply being
-                    // streamed keeps it in the label column.
-                    let label = if live && elapsed.is_none() { frame } else { scope.label() };
-                    let pad = label_w.saturating_sub(display_width(label));
-                    // Running tool calls are yellow, finished ones green (red on failure).
-                    let code = if running || live { "1;33" } else { scope.sgr() };
-                    let head = format!("{gutter} {label}");
-                    let painted_head = if self.color && !code.is_empty() {
-                        format!("\x1b[{}m{head}\x1b[0m", code)
-                    } else {
-                        head.clone()
-                    };
-                    queue!(
-                        out,
-                        Print(painted_head),
-                        Print(" ".repeat(pad)),
-                        Print(self.dim("│")),
-                        Print(" ")
-                    )?;
-                }
+                    text
+                };
                 // Tool calls: coloured text only, no background fill. Yellow
                 // while running, green when done, red on failure. A running
                 // call keeps its spinner + elapsed counter at the row's right
@@ -2925,7 +2935,7 @@ impl Live {
                         Print(body),
                         Print(pad),
                         Print(if tag.is_empty() { String::new() } else { self.sgr("2", &tag) }),
-                        Print(self.dim("│"))
+                        Print(self.dim(" │"))
                     )?;
                     continue;
                 }
@@ -2938,7 +2948,7 @@ impl Live {
                         out,
                         Print(self.sgr("33", &shown)),
                         Print(" ".repeat(pad)),
-                        Print(self.dim("│"))
+                        Print(self.dim(" │"))
                     )?;
                     continue;
                 }
@@ -2968,7 +2978,7 @@ impl Live {
                 } else if running {
                     "33"
                 } else if heading {
-                    "1"
+                    heading_sgr(text)
                 } else {
                     scope.body_sgr()
                 };
@@ -2986,7 +2996,7 @@ impl Live {
                     out,
                     Print(painted),
                     Print(" ".repeat(body_w.saturating_sub(w))),
-                    Print(self.dim("│"))
+                    Print(self.dim(" │"))
                 )?;
             }
             let bottom_y = box_h as u16 - 1;
@@ -3005,8 +3015,8 @@ impl Live {
         }
 
         // ---- rows under the log box: the input box (frame + interior) and the
-        // one-row footer below it. The spinner sits in the log's label column
-        // and the key hints at the bottom of the side panel.
+        // one-row footer below it. The spinner rides inline with the live row
+        // and the key hints sit at the bottom of the side panel.
         let spinning = self.transcript.is_busy();
 
         // ---- slash-command popup (above the input box)
@@ -3976,11 +3986,11 @@ mod tests {
         }
         let snap = t.snapshot(40, 5);
         assert_eq!(snap.scroll, 0);
-        assert_eq!(snap.rows.last().unwrap().text, "line 19");
+        assert_eq!(snap.rows.last().unwrap().text, "  line 19");
         t.scroll_up(3);
         let snap = t.snapshot(40, 5);
         assert_eq!(snap.scroll, 3);
-        assert_eq!(snap.rows.last().unwrap().text, "line 16");
+        assert_eq!(snap.rows.last().unwrap().text, "  line 16");
         t.scroll_up(10_000);
         let snap = t.snapshot(40, 5);
         assert_eq!(snap.scroll, 15, "clamped to content height");
@@ -4158,13 +4168,13 @@ mod tests {
         assert_eq!(
             texts,
             vec![
-                "first reply",
-                "second reply",
+                "  first reply",
+                "  second reply",
                 "",
                 format!("✓ 1 command · 0.0s  (click or {} expand)", tools_key_label()).as_str(),
                 "plain tool row",
                 "",
-                "back to reply",
+                "  back to reply",
             ],
             "one blank row only where the kind changes"
         );
@@ -4178,7 +4188,7 @@ mod tests {
         t.push("tool output", Scope::Tool);
         let snap = t.snapshot(40, 30);
         let texts: Vec<&str> = snap.rows.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(texts, vec!["reply", "", "tool output"]);
+        assert_eq!(texts, vec!["  reply", "", "tool output"]);
     }
 
     #[test]
@@ -4260,7 +4270,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                ("reply", false, false),
+                ("  reply", false, false),
                 ("", true, false),
                 ("✓ bash  git status · 0.0s", false, false),
                 ("  M a.rs", true, true),
@@ -4302,13 +4312,26 @@ mod tests {
         assert!(t.has_pending());
         t.advance();
         let first: Vec<String> = t.snapshot(80, 5).rows.iter().map(|r| r.text.clone()).collect();
-        assert_eq!(first, vec!["alpha ".to_string()], "one word per frame on a short backlog");
+        assert_eq!(first, vec!["  alpha ".to_string()], "one word per frame on a short backlog");
         // A tool row flushes the rest first, so the reply stays above it.
         t.tool_started("bash", "ls");
         assert!(!t.has_pending());
         let rows: Vec<String> = t.snapshot(80, 5).rows.iter().map(|r| r.text.clone()).collect();
-        assert_eq!(rows[0], "alpha beta gamma delta epsilon");
+        assert_eq!(rows[0], "  alpha beta gamma delta epsilon");
         assert_eq!(rows.last().unwrap(), "→ bash  ls");
+    }
+
+    #[test]
+    fn headings_cycle_through_the_palette_stably() {
+        assert_eq!(heading_sgr("Selesai"), heading_sgr("Selesai"), "same title, same colour");
+        let colors: std::collections::HashSet<&str> = [
+            "Selesai", "Changes", "Root cause", "Next steps", "Details", "Summary", "Why",
+        ]
+        .iter()
+        .map(|h| heading_sgr(h))
+        .collect();
+        assert!(colors.len() >= 4, "distinct titles get distinct colours: {colors:?}");
+        assert!(colors.iter().all(|c| c.starts_with("1;")), "headings stay bold: {colors:?}");
     }
 
     #[test]
@@ -4317,11 +4340,11 @@ mod tests {
         t.push_text("## Selesai\n- fixed the CSP\n  * nested\n---\n");
         let snap = t.snapshot(80, 10);
         let texts: Vec<&str> = snap.rows.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(texts[0], "Selesai");
+        assert_eq!(texts[0], "  Selesai");
         assert!(snap.rows[0].heading);
-        assert_eq!(texts[1], "  • fixed the CSP");
-        assert_eq!(texts[2], "    • nested");
-        assert!(texts[3].starts_with("───"));
+        assert_eq!(texts[1], "    • fixed the CSP");
+        assert_eq!(texts[2], "      • nested");
+        assert!(texts[3].starts_with("  ───"));
         // Tool output is left untouched.
         t.push("- raw", Scope::Tool);
         assert_eq!(t.snapshot(80, 10).rows.last().unwrap().text, "- raw");
@@ -4333,18 +4356,18 @@ mod tests {
         t.push_text(
             "Catatan kecil:\nfirst point here\nsecond point that is long enough to wrap\n\n**Push:** done to origin\n1. one\nsee https://x.io/a:b and 10:30\n",
         );
-        let snap = t.snapshot(30, 20);
+        let snap = t.snapshot(32, 20);
         let texts: Vec<&str> = snap.rows.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(texts[0], "Catatan kecil:");
-        assert_eq!(snap.rows[0].accent, Some((0, 14)), "label before the colon is accented");
-        assert_eq!(texts[1], "  • first point here");
-        assert_eq!(texts[2].trim_end(), "  • second point that is long");
-        assert_eq!(texts[3], "    enough to wrap", "wrapped row hangs under the item text");
+        assert_eq!(texts[0], "  Catatan kecil:");
+        assert_eq!(snap.rows[0].accent, Some((2, 14)), "label before the colon is accented");
+        assert_eq!(texts[1], "    • first point here");
+        assert_eq!(texts[2].trim_end(), "    • second point that is long");
+        assert_eq!(texts[3], "      enough to wrap", "wrapped row hangs under the item text");
         assert_eq!(texts[4], "", "blank line ends the implied list");
-        assert_eq!(texts[5], "Push: done to origin", "bold markers around the label are dropped");
-        assert_eq!(snap.rows[5].accent, Some((0, 5)));
-        assert_eq!(texts[6], "  1. one");
-        assert!(texts[7].starts_with("see https"), "{texts:?}");
+        assert_eq!(texts[5], "  Push: done to origin", "bold markers around the label are dropped");
+        assert_eq!(snap.rows[5].accent, Some((2, 5)));
+        assert_eq!(texts[6], "    1. one");
+        assert!(texts[7].starts_with("  see https"), "{texts:?}");
         assert_eq!(snap.rows[7].accent, None, "a colon in a URL/time is not a label");
     }
 
@@ -4365,7 +4388,7 @@ mod tests {
         let t = Transcript::new();
         t.push("x".repeat(100), Scope::Assistant);
         let snap = t.snapshot(20, 10);
-        assert_eq!(snap.rows.len(), 5, "100 cells / 20 per row");
+        assert_eq!(snap.rows.len(), 6, "2 indent + 100 cells / 20 per row");
     }
 
     #[test]
@@ -4953,7 +4976,7 @@ mod tests {
         t.stream_text("hello wor");
         t.flush_stream();
         let rows = t.snapshot(60, 10).rows;
-        assert!(rows.iter().any(|r| r.text.starts_with("hello") && !r.live), "{rows:?}");
+        assert!(rows.iter().any(|r| r.text.starts_with("  hello") && !r.live), "{rows:?}");
         let live: Vec<_> = rows.iter().filter(|r| r.live).collect();
         assert_eq!(live.len(), 1, "{rows:?}");
         assert!(live[0].text == "Thinking…" && live[0].elapsed.is_some(), "{rows:?}");

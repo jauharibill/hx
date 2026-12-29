@@ -246,10 +246,10 @@ those). While a prompt runs the old figures are hidden and the slot shows
 `⠋ calculating… · esc 2x to interrupt` with the spinner; the new numbers
 appear when it finishes. Switching session clears them too.
 
-The **spinner** lives in the log's label column: the row of the step in
-progress (a running tool, the reply being streamed, or a `thinking…` row while
-waiting for the model) shows `⠋` instead of `you`/`hx`/`tool`. When that step
-finishes the label comes back and the next step gets the spinner.
+The **spinner** rides inline with the live row: the step in progress (the
+reply being streamed, or a `thinking…` row while waiting for the model) is
+prefixed with `⠋`, and a running tool carries its `⠋ 12s` counter. The log
+box has no label column — each row is told apart by its colour alone.
 
 The context meter is a 10-cell bar plus `used / max`. It updates **live while a
 turn streams** (an estimate pushed at most every 250 ms and refined by the
@@ -282,38 +282,40 @@ submitted as arguments.
 
 ### Log scopes and markup
 
-Every transcript line carries a scope, so the prompt, the answer, tool
-activity and system notes are visually distinct and line up in the same
-columns:
+Every transcript line carries a scope. The log is **one box**: rows span
+the full interior width and the scope shows purely as colour — no gutter,
+no label column. Answers (and their code blocks) sit two cells right of
+the prompt, so the two never read as one block:
 
 ```
-│ ▸ you   │ what does this stack trace mean?
-│   hx    │ It is a **NullPointerException** in `parse()`.
-│   hx    │
-│   hx    │ ```java
-│ ⎘ code  │ at Foo.parse(Foo.java:42)
-│ ⎘ code  │ ```
-│ → bash  │ cat build.log
-│ ✓ bash  │ 120 lines
-│ · sys   │ 1.2s · 2 steps · in 840 (cache 0) / out 96 tokens
+│ what does this stack trace mean?          ← bright cyan (user)
+│ It is a **NullPointerException** in `parse()`.  ← default (hx)
+│ ```java
+│ at Foo.parse(Foo.java:42)                 ← cyan (code)
+│ ✓ 1 command · 0.4s  (click or cmd-o expand)  ← green (tool, done)
+│ 1.2s · 2 steps · in 840 (cache 0) / out 96 tokens  ← dim (system)
 ```
 
-| Scope | Gutter | Label | Colour |
-|---|---|---|---|
-| user prompt | `▸` | `you` | bright cyan, bold |
-| agent answer | | `hx` | default |
-| tool execution | `│` | `tool` | dim magenta |
-| code block | `⎘` | `code` | cyan |
-| system note | `·` | `sys` | dim |
-| error | `✗` | `err` | bold red |
+Section titles (`## …`) in an answer drop their hashes, render bold and
+cycle through a six-colour palette picked from the title's own text — the
+same heading always gets the same colour, even after scrolling.
 
-- The label column has a fixed width, so the vertical rule and the right
-  border always line up, no matter how long a line is.
+| Scope | Colour |
+|---|---|
+| user prompt | bright cyan, bold |
+| agent answer | default |
+| tool execution | yellow while running, green done, red failed |
+| code block | cyan |
+| system note | dim |
+| error | bold red |
+
+- One box, full-width rows: nothing is clipped and every row is exactly as
+  wide as the frame.
 - `**bold**`, `*italic*` and `` `code` `` from the model are rendered as real
   styling; fenced blocks (```` ``` ````) get their own scope. Markers that
   have no partner stay literal, so `2 * 3 = 6` is never mangled.
-- On a pipe (no TTY) the same scopes are printed as `label │ body`, with the
-  markdown markers stripped.
+- On a pipe (no TTY), where colour is unavailable, the same scopes are
+  printed as `label │ body`, with the markdown markers stripped.
 
 ### `/connect` and `/models`
 
