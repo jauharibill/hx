@@ -53,7 +53,9 @@ pub fn tool_detail(name: &str, input: &serde_json::Value) -> String {
         v => v.to_string(),
     });
     let flat = d.split_whitespace().collect::<Vec<_>>().join(" ");
-    crate::session::clip_chars(&flat, 200)
+    // The log shows a running call's command in full (it wraps), so this
+    // cap only guards against pathological tool input.
+    crate::session::clip_chars(&flat, 2000)
 }
 
 #[derive(Clone, Debug, PartialEq)]

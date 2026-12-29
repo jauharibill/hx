@@ -172,10 +172,12 @@ credential guardrail.
 `hx chat` runs in a full-screen transcript box: a bordered log with its own
 scroll (mouse wheel, PgUp/PgDn, arrows, End — long output does not rely on
 terminal scrollback), a spinner while the agent works, and permission
-prompts answered inline just above the input line. Tool calls are folded
-into one summary row per batch (`✓ 3 commands, 1 read, 1 edit`); Ctrl-O
-expands them to show each call's command or path and its output (up to 40
-lines per call), and Ctrl-O again folds them back. Every step counts its
+prompts answered inline just above the input line. While a tool runs, its
+row shows the full command (wrapped, with a live timer); when the batch
+finishes it folds back to a summary (`✓ 3 commands, 1 read, 1 edit`).
+Clicking a tool row — or pressing Cmd-O on macOS (Ctrl-O elsewhere) —
+expands calls to show each command or path and its output (up to 40 lines
+per call); click or press again to fold. Every step counts its
 time: the waiting row cycles verbs (`Thinking…`, `Pondering…`, …, one every
 3 s) beside a live `⠋ 12s` timer, and finished calls keep how long they took
 (`✓ 1 command · 6s`). The input box is
@@ -199,7 +201,7 @@ right: the **session** title, the working **folder**, the MCP
 server list, and the active **permission**. The permission is coloured:
 **plan** yellow, **ask** blue, **yolo** red. The **keys** block is pinned to
 the bottom of the panel (`shift+tab` permission, `shift/alt+enter` newline,
-`pgup/pgdn` scroll, `ctrl-o` expand/collapse tools, `ctrl-c` interrupt); it is
+`pgup/pgdn` scroll, `cmd-o` (macOS) / `ctrl-o` or clicking a tool row expand/collapse tools, `ctrl-c` interrupt); it is
 dropped when the panel is too short. The model updates live — switch with `/model` or `/connect` and the
 panel follows on the next frame. Below ~60 columns the panel is hidden so
 the transcript keeps the full width.
