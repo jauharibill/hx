@@ -15,7 +15,8 @@ use base64::Engine as _;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+    PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use crossterm::style::Print;
@@ -293,6 +294,12 @@ pub struct Snapshot {
     pub rows: Vec<Row>,
     /// Rows scrolled up from the bottom (0 = pinned to newest output).
     pub scroll: usize,
+}
+
+/// True if the visible log row `idx` belongs to a tool block (summary header,
+/// wrapped command or output line): clicking it folds/unfolds the batch.
+pub fn tool_row_toggle(rows: &[Row], idx: usize) -> bool {
+    rows.get(idx).is_some_and(|r| matches!(r.scope, Scope::Tool | Scope::ToolFail))
 }
 
 /// Live facts shown in the right-hand panel: provider/model and permission,
@@ -893,25 +900,12 @@ impl Transcript {
             }
             g.cache = Some((width, g.rev, rows));
         }
-        // While a prompt runs with no step visibly in flight (waiting for the
-        // model, or between steps), a placeholder row carries the spinner.
-        // A reply still being typed out between two lines (partial empty,
-        // text pending) keeps the spinner on its last labelled row instead.
+        // While a prompt runs and no tool call is in flight, a status row at
+        // the bottom carries the spinner and the elapsed counter: waiting for
+        // the model, between steps, and also while a reply streams in (the
+        // counter used to vanish as soon as the first text arrived).
         let cached = g.cache.as_ref().unwrap().2.len();
-        let (placeholder, carry) = {
-            let rows = &g.cache.as_ref().unwrap().2;
-            if !g.busy || rows.iter().any(|r| r.live) {
-                (false, None)
-            } else {
-                let last = rows.iter().rposition(|r| !r.continuation && !r.text.trim().is_empty());
-                match last {
-                    Some(i) if !g.pending.is_empty() && matches!(rows[i].scope, Scope::Assistant | Scope::Code) => {
-                        (false, Some(i))
-                    }
-                    _ => (true, None),
-                }
-            }
-        };
+        let placeholder = g.busy && !g.cache.as_ref().unwrap().2.iter().any(|r| r.running);
         let total = cached + placeholder as usize;
         g.content_rows = total;
         let max_scroll = total.saturating_sub(height);
@@ -923,9 +917,10 @@ impl Transcript {
         let start = end.saturating_sub(height);
         let rows = &g.cache.as_ref().unwrap().2;
         let mut visible = rows[start.min(cached)..end.min(cached)].to_vec();
-        if let Some(i) = carry {
-            if (start..end).contains(&i) {
-                visible[i - start].live = true;
+        if placeholder {
+            // One spinner only: the status row owns it, not the streamed reply.
+            for r in visible.iter_mut() {
+                r.live = false;
             }
         }
         if placeholder && end > cached {
@@ -1123,6 +1118,19 @@ fn expanded_call(c: &ToolCall) -> Vec<Entry> {
     v
 }
 
+/// The key that folds/unfolds tool calls. macOS terminals hand Ctrl-O to the
+/// shell, so there it is Cmd-O (the kitty protocol reports it as SUPER);
+/// elsewhere Ctrl-O. Both are accepted wherever a binding is checked.
+pub fn tools_key_label() -> &'static str {
+    if cfg!(target_os = "macos") { "cmd-o" } else { "ctrl-o" }
+}
+
+/// True for the expand/collapse key press (Ctrl-O or Cmd/Meta-O).
+fn tools_key_hit(code: KeyCode, m: KeyModifiers) -> bool {
+    code == KeyCode::Char('o')
+        && m.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META)
+}
+
 /// `bash` → ("command", "commands"), ... for the folded summary.
 fn tool_noun(name: &str) -> (&'static str, &'static str) {
     match name {
@@ -1153,9 +1161,11 @@ fn folded_calls(calls: &[&ToolCall]) -> Entry {
     let failed = calls.iter().filter(|c| c.ok == Some(false)).count();
     let running = calls.iter().rev().find(|c| c.ok.is_none());
     let mut text = match running {
+        // While a call runs, the row shows its full command (wrapped, not
+        // clipped) so what is happening is readable at a glance.
         Some(c) => {
             let what = if c.detail.is_empty() { c.name.clone() } else { format!("{}  {}", c.name, c.detail) };
-            format!("→ {summary} · {what}")
+            format!("→ {what}")
         }
         None if failed > 0 => format!("✗ {summary} · {failed} failed"),
         None => format!("✓ {summary}"),
@@ -1168,7 +1178,7 @@ fn folded_calls(calls: &[&ToolCall]) -> Entry {
         text.push_str(&format!(" · {}", fmt_elapsed(end - start)));
     }
     if running.is_none() {
-        text.push_str("  (ctrl-o expand)");
+        text.push_str(&format!("  (click or {} expand)", tools_key_label()));
     }
     Entry {
         text,
@@ -1489,13 +1499,14 @@ pub fn sidebar_keys(width: usize, tools_expanded: bool) -> Vec<String> {
     let tools = if tools_expanded { "collapse tools" } else { "expand tools" };
     let mut rows = vec!["keys".to_string()];
     for (key, what) in [
-        (" shift+tab", "permission"),
-        (" shift/alt+enter", "newline"),
-        (" pgup/pgdn", "scroll"),
-        (" ctrl-o", tools),
-        (" ctrl-c", "interrupt"),
+        (" shift+tab".to_string(), "permission"),
+        (" shift/alt+enter".to_string(), "newline"),
+        (" pgup/pgdn".to_string(), "scroll"),
+        (format!(" {}", tools_key_label()), tools),
+        (" click tool".to_string(), tools),
+        (" ctrl-c".to_string(), "interrupt"),
     ] {
-        rows.push(justify_row(key, what, width));
+        rows.push(justify_row(&key, what, width));
     }
     rows
 }
@@ -2310,6 +2321,11 @@ pub struct Live {
     /// Keys/mouse events seen while a turn ran that were not interrupts, kept
     /// for the next prompt instead of being swallowed.
     pending_events: VecDeque<Event>,
+    /// The rows the last frame painted inside the log box (top to bottom), so
+    /// a click can be mapped back to the transcript row under it.
+    log_rows: Vec<Row>,
+    /// Width of the log box (the area left of the status panel).
+    log_w: usize,
 }
 
 impl Live {
@@ -2331,6 +2347,8 @@ impl Live {
             last_tab: None,
             last_report: None,
             pending_events: VecDeque::new(),
+            log_rows: Vec::new(),
+            log_w: 0,
         })
     }
 
@@ -2654,6 +2672,8 @@ impl Live {
         self.sync_agent_status(&mut out, approval);
         let body_w = inner_w.saturating_sub(head_w + 2);
         let snap = self.transcript.snapshot(body_w, inner_h);
+        self.log_rows = snap.rows.clone();
+        self.log_w = main_w;
         let box_title = if snap.scroll > 0 {
             format!(" log · {}↑ scrolled · End to bottom ", snap.scroll)
         } else {
@@ -2962,12 +2982,21 @@ impl Live {
         }
     }
 
-    fn handle_mouse(&mut self, kind: MouseEventKind) {
-        match kind {
+    fn handle_mouse(&mut self, m: MouseEvent) {
+        match m.kind {
             MouseEventKind::ScrollUp => self.transcript.scroll_up(3),
             MouseEventKind::ScrollDown => self.transcript.scroll_down(3),
+            // A left click on a tool row folds/unfolds that batch.
+            MouseEventKind::Down(MouseButton::Left) if self.tool_hit(m.column, m.row) => {
+                self.transcript.toggle_tools_expanded();
+            }
             _ => {}
         }
+    }
+
+    /// True when a click at (col, row) lands on a tool row inside the log box.
+    fn tool_hit(&self, col: u16, row: u16) -> bool {
+        row >= 1 && (col as usize) < self.log_w && tool_row_toggle(&self.log_rows, (row - 1) as usize)
     }
 
     /// Next terminal event, replaying keys and mouse events that arrived while
@@ -3045,8 +3074,8 @@ impl Live {
                                 (KeyCode::BackTab, _) => {
                                     self.transcript.cycle_mode();
                                 }
-                                // Ctrl-O folds/unfolds tool calls in the log.
-                                (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
+                                // Cmd-O (macOS) / Ctrl-O folds tool calls in the log.
+                                (code, m) if tools_key_hit(code, m) => {
                                     self.transcript.toggle_tools_expanded();
                                 }
                                 // Shift+Enter (terminals with the kitty keyboard
@@ -3146,7 +3175,7 @@ impl Live {
                             self.draw(prompt, approval)?;
                         }
                         Event::Mouse(m) => {
-                            self.handle_mouse(m.kind);
+                            self.handle_mouse(m);
                             self.draw(prompt, approval)?;
                         }
                         Event::Resize(_, _) => self.draw(prompt, approval)?,
@@ -3310,6 +3339,26 @@ impl Live {
                             return Err(e.into());
                         }
                     };
+                    // The expand/collapse toggle works while the turn runs:
+                    // both the key and a click on a tool row repaint at once.
+                    match &ev {
+                        Event::Key(KeyEvent { code, modifiers, kind, .. })
+                            if *kind != KeyEventKind::Release && tools_key_hit(*code, *modifiers) =>
+                        {
+                            self.transcript.toggle_tools_expanded();
+                            self.draw("›", None)?;
+                            continue;
+                        }
+                        Event::Mouse(m)
+                            if m.kind == MouseEventKind::Down(MouseButton::Left)
+                                && self.tool_hit(m.column, m.row) =>
+                        {
+                            self.transcript.toggle_tools_expanded();
+                            self.draw("›", None)?;
+                            continue;
+                        }
+                        _ => {}
+                    }
                     let is_interrupt = match &ev {
                         Event::Key(KeyEvent { code, modifiers, kind, .. })
                             if *kind != KeyEventKind::Release =>
@@ -3761,7 +3810,7 @@ mod tests {
                 "first reply",
                 "second reply",
                 "",
-                "✓ 1 command · 0s  (ctrl-o expand)",
+                format!("✓ 1 command · 0s  (click or {} expand)", tools_key_label()).as_str(),
                 "plain tool row",
                 "",
                 "back to reply",
@@ -3788,7 +3837,7 @@ mod tests {
         let snap = t.snapshot(60, 5);
         let row = snap.rows.last().unwrap();
         assert!(row.running, "running call paints yellow");
-        assert_eq!(row.text, "→ 1 command · bash  cargo test");
+        assert_eq!(row.text, "→ bash  cargo test", "a running call shows its full command");
         assert_eq!(row.scope, Scope::Tool);
         assert!(Scope::Tool.sgr().contains("32"), "done tool is green");
         t.tool_finished("bash", true, "ok", "ok");
@@ -3796,7 +3845,7 @@ mod tests {
         assert_eq!(snap.rows.len(), 1, "the running row is updated in place");
         let row = snap.rows.last().unwrap();
         assert!(!row.running);
-        assert_eq!(row.text, "✓ 1 command · 0s  (ctrl-o expand)");
+        assert_eq!(row.text, format!("✓ 1 command · 0s  (click or {} expand)", tools_key_label()));
         assert_eq!(row.scope, Scope::Tool);
         t.tool_started("read_file", "a.png");
         t.tool_finished("read_file", false, "denied", "denied");
@@ -3805,7 +3854,44 @@ mod tests {
         let row = snap.rows.last().unwrap();
         assert_eq!(row.scope, Scope::ToolFail);
         assert!(Scope::ToolFail.sgr().contains("31"));
-        assert_eq!(row.text, "✗ 1 command, 1 read · 1 failed · 0s  (ctrl-o expand)");
+        assert_eq!(row.text, format!("✗ 1 command, 1 read · 1 failed · 0s  (click or {} expand)", tools_key_label()));
+    }
+
+    #[test]
+    fn clicking_a_tool_row_is_the_toggle_target() {
+        let t = Transcript::new();
+        t.push("reply", Scope::Assistant);
+        t.tool_started("bash", "ls");
+        t.tool_finished("bash", true, "ok", "ok");
+        let rows = t.snapshot(60, 10).rows;
+        let tool_at = rows.iter().position(|r| r.scope == Scope::Tool).unwrap();
+        assert!(tool_row_toggle(&rows, tool_at), "the summary row toggles");
+        assert!(!tool_row_toggle(&rows, 0), "reply rows are not a toggle target");
+        assert!(!tool_row_toggle(&rows, rows.len() + 5), "below the content: nothing");
+        // Expanded: the call header and its output lines all toggle back.
+        t.toggle_tools_expanded();
+        let rows = t.snapshot(60, 10).rows;
+        let out_at = rows.iter().position(|r| r.output).unwrap();
+        assert!(tool_row_toggle(&rows, out_at));
+    }
+
+    #[test]
+    fn a_running_command_shows_in_full_then_folds_back_when_done() {
+        let t = Transcript::new();
+        let long = "cd ~/Project/aswap && go test ./... 2>&1 | tail -20";
+        t.tool_started("bash", long);
+        let rows = t.snapshot(60, 10).rows;
+        let head = rows.iter().rev().find(|r| !r.continuation).unwrap();
+        assert!(head.text.starts_with("→ bash  cd ~/Project/aswap"), "{head:?}");
+        let joined: String = rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>().concat();
+        assert!(joined.contains("| tail -20"), "the whole command wraps, never clips: {rows:?}");
+        t.tool_finished("bash", true, "ok", "ok");
+        let rows = t.snapshot(60, 10).rows;
+        assert_eq!(
+            rows.last().unwrap().text,
+            format!("✓ 1 command · 0s  (click or {} expand)", tools_key_label()),
+            "done: folded back to the green summary"
+        );
     }
 
     #[test]
@@ -3871,7 +3957,7 @@ mod tests {
         assert!(!t.has_pending());
         let rows: Vec<String> = t.snapshot(80, 5).rows.iter().map(|r| r.text.clone()).collect();
         assert_eq!(rows[0], "alpha beta gamma delta epsilon");
-        assert_eq!(rows.last().unwrap(), "→ 1 command · bash  ls");
+        assert_eq!(rows.last().unwrap(), "→ bash  ls");
     }
 
     #[test]
@@ -4267,7 +4353,7 @@ mod tests {
         // Key hints are pinned to the bottom of the panel.
         assert_eq!(lines.len(), 30, "padded to the panel height: {lines:?}");
         let keys = lines.iter().position(|l| l == "keys").expect("keys label");
-        assert_eq!(keys, 30 - 6, "keys block ends on the last row: {lines:?}");
+        assert_eq!(keys, 30 - 7, "keys block ends on the last row: {lines:?}");
         assert!(lines[keys + 1].starts_with(" shift+tab") && lines[keys + 1].ends_with("permission"), "{lines:?}");
         assert!(lines[29].ends_with("interrupt"), "{lines:?}");
         assert!(lines.iter().any(|l| l.ends_with("expand tools")));
@@ -4510,12 +4596,14 @@ mod tests {
         let rows = t.snapshot(60, 10).rows;
         assert!(!rows.iter().any(|r| r.live && r.scope == Scope::Tool), "{rows:?}");
         assert_eq!(rows.iter().find(|r| r.live).unwrap().text, "Thinking…");
-        // Streaming a reply: the partial row spins.
+        // Streaming a reply: the status row and its counter stay below it.
         t.stream_text("hello wor");
         t.flush_stream();
         let rows = t.snapshot(60, 10).rows;
-        assert!(rows.last().unwrap().live && rows.last().unwrap().text.starts_with("hello"), "{rows:?}");
-        assert_eq!(rows.iter().filter(|r| r.live).count(), 1);
+        assert!(rows.iter().any(|r| r.text.starts_with("hello") && !r.live), "{rows:?}");
+        let live: Vec<_> = rows.iter().filter(|r| r.live).collect();
+        assert_eq!(live.len(), 1, "{rows:?}");
+        assert!(live[0].text == "Thinking…" && live[0].elapsed.is_some(), "{rows:?}");
         // Idle: nothing spins.
         t.finish_partial();
         t.set_busy(false);
