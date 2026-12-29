@@ -656,8 +656,14 @@ async fn cmd_run(
             let _ = out.write_all(t.as_bytes());
             let _ = out.flush();
         }
-        AgentEvent::ToolStart { name } => eprintln!("\n[hx → {name}]"),
-        AgentEvent::ToolEnd { name, ok, preview } => {
+        AgentEvent::ToolStart { name, detail } => {
+            if detail.is_empty() {
+                eprintln!("\n[hx → {name}]")
+            } else {
+                eprintln!("\n[hx → {name}] {detail}")
+            }
+        }
+        AgentEvent::ToolEnd { name, ok, preview, .. } => {
             eprintln!("[hx {} {name}] {preview}", if ok { "✓" } else { "✗" })
         }
         AgentEvent::Warning(w) => eprintln!("\n[hx] {w}"),
@@ -719,8 +725,7 @@ async fn cmd_serve(
     if let Some(mode) = mode {
         engine.set_mode(mode);
     }
-    let engine = Arc::new(engine);
-    let kit = Arc::new(channel::ChannelKit { engine, locks: Arc::new(channel::KeyLocks::new()) });
+    let kit = Arc::new(channel::ChannelKit::new(engine));
     let mut started = 0;
 
     let want_tg = channel == "all" || channel == "telegram";
@@ -732,7 +737,7 @@ async fn cmd_serve(
         let kit = kit.clone();
         let model = model.clone();
         tokio::spawn(async move {
-            let max_image_bytes = kit.engine.cfg.limits.image_max_bytes;
+            let max_image_bytes = kit.engine.read().await.cfg.limits.image_max_bytes;
             if let Err(e) = channel::telegram::run(kit, token, allow, model, max_image_bytes).await {
                 eprintln!("telegram channel stopped: {e:#}");
             }
@@ -747,7 +752,7 @@ async fn cmd_serve(
         let kit = kit.clone();
         let model = model.clone();
         tokio::spawn(async move {
-            let max_image_bytes = kit.engine.cfg.limits.image_max_bytes;
+            let max_image_bytes = kit.engine.read().await.cfg.limits.image_max_bytes;
             if let Err(e) = channel::slack::run(kit, app, bot, allow, require_mention, model, max_image_bytes).await {
                 eprintln!("slack channel stopped: {e:#}");
             }

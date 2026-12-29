@@ -25,6 +25,20 @@ pub struct CompactReport {
     pub compacted: bool,
 }
 
+/// What `Engine::reload` changed: (before, after) counts.
+#[derive(Clone, Debug)]
+pub struct ReloadReport {
+    pub skills: (usize, usize),
+    pub agents_files: (usize, usize),
+    pub presets: usize,
+    pub mcp_servers: usize,
+    pub mcp_reconnected: bool,
+}
+
+fn mcp_fingerprint(cfg: &Config) -> String {
+    toml::to_string(&cfg.mcp).unwrap_or_default()
+}
+
 pub struct Engine {
     pub cfg: Config,
     pub store: Arc<AsyncMutex<Store>>,
@@ -37,7 +51,7 @@ pub struct Engine {
     pub cfg_path: Option<PathBuf>,
     mode: PermissionMode,
     providers: Mutex<HashMap<String, Arc<dyn Provider>>>,
-    mcp: OnceCell<Arc<McpManager>>,
+    mcp: Arc<OnceCell<Arc<McpManager>>>,
 }
 
 impl Engine {
@@ -56,7 +70,7 @@ impl Engine {
             cfg_path: None,
             mode,
             providers: Mutex::new(HashMap::new()),
-            mcp: OnceCell::new(),
+            mcp: Arc::new(OnceCell::new()),
         }
     }
 
@@ -128,6 +142,81 @@ impl Engine {
         )
         .with_mode(self.mode())
         .with_auto_compact(false, self.cfg.limits.compact_threshold, self.cfg.limits.compact_keep_recent))
+    }
+
+    /// Swap in a freshly loaded config without restarting: skills and
+    /// AGENTS.md files are rediscovered, cached provider clients are dropped
+    /// (new keys/base URLs apply on the next turn), and MCP servers are
+    /// reconnected only when `[mcp]` actually changed. The permission mode the
+    /// session armed is kept. Returns what changed, for the chat log.
+    pub fn reload(&mut self, cfg: Config) -> ReloadReport {
+        let before_skills = self.skills.len();
+        let before_agents = self.agents_files.len();
+        let mcp_changed = mcp_fingerprint(&self.cfg) != mcp_fingerprint(&cfg);
+        self.skills = skills::discover(&self.workdir, &cfg.skills);
+        self.agents_files = agents::discover(&self.workdir, &cfg.agents);
+        self.providers.lock().unwrap().clear();
+        if mcp_changed {
+            // Dropping the old manager kills its stdio children (kill_on_drop);
+            // the next turn connects the new list lazily.
+            self.mcp = Arc::new(OnceCell::new());
+        }
+        let report = ReloadReport {
+            skills: (before_skills, self.skills.len()),
+            agents_files: (before_agents, self.agents_files.len()),
+            presets: cfg.preset.len(),
+            mcp_servers: cfg.mcp.servers.len(),
+            mcp_reconnected: mcp_changed,
+        };
+        self.cfg = cfg;
+        report
+    }
+
+    /// Cheap signature of everything `reload` would pick up: the config file,
+    /// every skill root and SKILL.md, and the AGENTS.md-style files (path +
+    /// mtime + size). Compared before each turn to auto-reload.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let stamp = |p: &std::path::Path, h: &mut std::collections::hash_map::DefaultHasher| {
+            p.hash(h);
+            if let Ok(m) = std::fs::metadata(p) {
+                m.len().hash(h);
+                if let Ok(t) = m.modified() {
+                    t.hash(h);
+                }
+            }
+        };
+        if let Some(path) = &self.cfg_path {
+            stamp(path, &mut h);
+        }
+        for root in skills::roots(&self.workdir, &self.cfg.skills) {
+            stamp(&root, &mut h);
+            stamp(&root.join("SKILL.md"), &mut h);
+            if let Ok(rd) = std::fs::read_dir(&root) {
+                let mut dirs: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+                dirs.sort();
+                for d in dirs {
+                    stamp(&d.join("SKILL.md"), &mut h);
+                }
+            }
+        }
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let specs: Vec<String> = if self.cfg.agents.files.is_empty() {
+            agents::DEFAULT_FILES.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.cfg.agents.files.clone()
+        };
+        for spec in specs {
+            stamp(&agents::resolve(&self.workdir, &home, &spec), &mut h);
+        }
+        h.finish()
+    }
+
+    /// The shared slot holding the MCP manager, for background work (the chat
+    /// sidebar's health loop) that must connect through the same handles.
+    pub fn mcp_cell(&self) -> Arc<OnceCell<Arc<McpManager>>> {
+        self.mcp.clone()
     }
 
     /// Connect configured MCP servers once (lazy), sharing handles across turns.
@@ -387,6 +476,53 @@ mod tests {
         assert!(!section.contains("duplicate claude rules"), "{section}");
         assert!(section.contains("--- AGENTS.md ---"));
         assert!(section.contains("guardrails win"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_picks_up_new_skill_config_and_mcp_changes() {
+        let dir = std::env::temp_dir().join(format!("hx-engine-reload-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".hx").join("skills")).unwrap();
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(&cfg_path, DEFAULT_CONFIG).unwrap();
+        let mut cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        cfg.mcp.servers.clear();
+        let store = Store::open(&dir.join("state.db")).unwrap();
+        let mut engine = Engine::new(cfg.clone(), store, Some(dir.clone()), false).with_config_path(Some(cfg_path.clone()));
+        let before = engine.fingerprint();
+        let n0 = engine.skills.len();
+
+        // A new project skill changes the fingerprint and shows up on reload.
+        let sd = dir.join(".hx").join("skills").join("fresh");
+        std::fs::create_dir_all(&sd).unwrap();
+        std::fs::write(sd.join("SKILL.md"), "---\nname: fresh\ndescription: new one\n---\nbody\n").unwrap();
+        assert_ne!(engine.fingerprint(), before, "new SKILL.md must change the fingerprint");
+
+        // Same [mcp] → MCP slot kept; new preset and skill picked up.
+        let mut next = cfg.clone();
+        next.preset.push(crate::config::Preset { name: "fresh-preset".into(), ..Default::default() });
+        let cell = engine.mcp_cell();
+        let r = engine.reload(next.clone());
+        assert_eq!(r.skills, (n0, n0 + 1));
+        assert!(!r.mcp_reconnected);
+        assert!(Arc::ptr_eq(&cell, &engine.mcp_cell()), "unchanged [mcp] keeps connections");
+        assert!(engine.cfg.preset.iter().any(|p| p.name == "fresh-preset"));
+        assert!(engine.skills.iter().any(|s| s.name == "fresh"));
+
+        // Changed [mcp] → new slot (reconnect lazily).
+        let mut with_mcp = next;
+        let mut srv = crate::config::McpServerConfig::default();
+        srv.name = "added".into();
+        with_mcp.mcp.servers.push(srv);
+        let r = engine.reload(with_mcp);
+        assert!(r.mcp_reconnected);
+        assert_eq!(r.mcp_servers, 1);
+        assert!(!Arc::ptr_eq(&cell, &engine.mcp_cell()));
+
+        // Editing the config file itself changes the fingerprint.
+        let f1 = engine.fingerprint();
+        std::fs::write(&cfg_path, format!("{DEFAULT_CONFIG}\n# edited\n")).unwrap();
+        assert_ne!(engine.fingerprint(), f1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

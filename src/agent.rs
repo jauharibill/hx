@@ -26,11 +26,34 @@ pub struct Agent {
     compact_keep_recent: usize,
 }
 
+/// One-line summary of what a tool call does, shown next to its name in the
+/// log: the shell command, the file path, the URL, ... Falls back to the
+/// compact JSON input for tools without a known key (MCP tools).
+pub fn tool_detail(name: &str, input: &serde_json::Value) -> String {
+    let s = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    let d = match name {
+        "bash" => s("command"),
+        "read_file" | "write_file" | "edit_file" => s("path"),
+        "web_fetch" => s("url"),
+        "remember" => s("note"),
+        _ => None,
+    };
+    let d = d.unwrap_or_else(|| match input {
+        serde_json::Value::Object(m) if m.is_empty() => String::new(),
+        serde_json::Value::Null => String::new(),
+        v => v.to_string(),
+    });
+    let flat = d.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::session::clip_chars(&flat, 200)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
     TextDelta(String),
-    ToolStart { name: String },
-    ToolEnd { name: String, ok: bool, preview: String },
+    ToolStart { name: String, detail: String },
+    /// `preview` is a one-line clip of the result; `output` keeps the
+    /// (clipped) multi-line result for the expanded log view.
+    ToolEnd { name: String, ok: bool, preview: String, output: String },
     /// Non-fatal notice for the user (step limit reached, reply truncated, ...).
     Warning(String),
 }
@@ -77,7 +100,7 @@ impl Agent {
             system,
             tools,
             allow_shell,
-            mode: PermissionMode::Permission,
+            mode: PermissionMode::Plan,
             max_steps,
             max_tokens,
             context_budget,
@@ -336,7 +359,7 @@ impl Agent {
             let mut results: Vec<Part> = Vec::new();
             for p in &assistant_parts {
                 let Part::ToolUse { id, name, input } = p else { continue };
-                emit(AgentEvent::ToolStart { name: name.clone() });
+                emit(AgentEvent::ToolStart { name: name.clone(), detail: tool_detail(name, input) });
                 let res = match guard::check(self.mode, &self.tools.workdir, name, input, user_input) {
                     Decision::Allow => self.tools.execute(name, input, self.allow_shell).await,
                     Decision::Deny(reason) => ToolResult {
@@ -362,7 +385,8 @@ impl Agent {
                     }
                 };
                 let preview = crate::tools::clip(&res.content, 160).replace('\n', " ");
-                emit(AgentEvent::ToolEnd { name: name.clone(), ok: !res.is_error, preview });
+                let output = crate::tools::clip(&res.content, 4000);
+                emit(AgentEvent::ToolEnd { name: name.clone(), ok: !res.is_error, preview, output });
                 results.push(Part::ToolResult { id: id.clone(), content: res.content, is_error: res.is_error });
             }
             history.push(Message { role: Role::User, parts: results });

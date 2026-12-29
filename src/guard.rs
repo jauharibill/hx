@@ -9,9 +9,9 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
+    #[default]
     #[value(name = "plan", alias = "planning")]
     Plan,
-    #[default]
     #[value(name = "ask", alias = "permission")]
     Permission,
     #[value(name = "yolo", alias = "full-access", alias = "full")]
@@ -43,6 +43,15 @@ impl PermissionMode {
             PermissionMode::Plan => "plan",
             PermissionMode::Permission => "ask",
             PermissionMode::FullAccess => "yolo",
+        }
+    }
+
+    /// The mode Shift+Tab switches to: plan → ask → yolo → plan.
+    pub fn next(self) -> PermissionMode {
+        match self {
+            PermissionMode::Plan => PermissionMode::Permission,
+            PermissionMode::Permission => PermissionMode::FullAccess,
+            PermissionMode::FullAccess => PermissionMode::Plan,
         }
     }
 

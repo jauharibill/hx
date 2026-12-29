@@ -35,10 +35,10 @@ allow_shell_in_serve = false        # shell when driven from Telegram/Slack
 workdir = ""                        # empty = current dir at start
 
 [guardrails]
-# plan = planning only (read/research; no writes, shell, or MCP)
-# ask  = ask before every write/access (default, safest)
+# plan = planning only (default): read/research, no writes, shell, or MCP
+# ask  = ask before every write/access
 # yolo = no approval prompts; credential + database guardrails still enforced
-mode = "ask"
+mode = "plan"
 
 [telegram]
 enabled = false
@@ -310,7 +310,7 @@ pub struct GuardrailsSection {
 
 impl Default for GuardrailsSection {
     fn default() -> Self {
-        GuardrailsSection { mode: PermissionMode::Permission }
+        GuardrailsSection { mode: PermissionMode::Plan }
     }
 }
 
@@ -975,7 +975,7 @@ mod tests {
         assert!(c.skills.enabled);
         assert!(c.skills.extra_dirs.is_empty());
         assert!(c.mcp.servers.is_empty());
-        assert_eq!(c.guardrails.mode, PermissionMode::Permission);
+        assert_eq!(c.guardrails.mode, PermissionMode::Plan);
         assert_eq!(c.limits.bash_timeout_secs, 180);
         let template: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         assert_eq!(template.limits.bash_timeout_secs, 180);
@@ -988,7 +988,7 @@ mod tests {
         let c: Config = toml::from_str("[guardrails]\nmode = \"full-access\"\n").unwrap();
         assert_eq!(c.guardrails.mode, PermissionMode::FullAccess);
         let c: Config = toml::from_str("").unwrap();
-        assert_eq!(c.guardrails.mode, PermissionMode::Permission);
+        assert_eq!(c.guardrails.mode, PermissionMode::Plan);
         assert!(toml::from_str::<Config>("[guardrails]\nmode = \"bogus\"\n").is_err());
     }
 

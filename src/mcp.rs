@@ -25,6 +25,33 @@ pub struct McpTool {
     pub schema: Value,
 }
 
+/// Upper bound for one health check, so a hung server never stalls the loop.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Result of [`McpManager::check`] for one configured server.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Health {
+    /// Loaded at startup and answering pings.
+    Connected,
+    /// Failed to load earlier but answers now (restart the chat to use it).
+    Reachable,
+    /// Not answering; carries the error.
+    Down(String),
+    /// `enabled = false` in config.
+    Disabled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerHealth {
+    pub name: String,
+    pub health: Health,
+}
+
+fn server_label(cfg: &McpServerConfig) -> String {
+    let n = cfg.name.trim();
+    if n.is_empty() { "<unnamed>".into() } else { n.into() }
+}
+
 struct ServerHandle {
     name: String,
     transport: Transport,
@@ -52,7 +79,9 @@ impl McpManager {
                 Err(e) => {
                     let label = if cfg.name.trim().is_empty() { "<unnamed>" } else { cfg.name.trim() };
                     let msg = format!("{label}: {e:#}");
-                    eprintln!("warning: mcp server {msg}");
+                    // No eprintln: chat connects in the background, and a
+                    // stray stderr line would tear the full-screen UI.
+                    tracing::debug!(target: "hx::mcp", "mcp server {msg}");
                     errors.push(msg);
                 }
             }
@@ -103,6 +132,37 @@ impl McpManager {
         } else {
             Ok(text)
         }
+    }
+
+    /// Health of every configured server, in config order. Loaded servers get
+    /// a JSON-RPC `ping` (a "method not found" reply still proves the server
+    /// is alive); servers that failed to load are probed with a fresh
+    /// connect that is dropped right after, so a server that came back shows
+    /// up as reachable. Disabled entries are reported as such.
+    pub async fn check(&self, configs: &[McpServerConfig]) -> Vec<ServerHealth> {
+        let probes = configs.iter().map(|cfg| async move {
+            let name = server_label(cfg);
+            let health = if !cfg.enabled {
+                Health::Disabled
+            } else if let Some(s) = self.servers.iter().find(|s| s.name == cfg.name.trim()) {
+                let timeout = s.timeout.min(PING_TIMEOUT);
+                match s.transport.request("ping", json!({}), timeout).await {
+                    Ok(_) => Health::Connected,
+                    Err(e) if format!("{e:#}").contains("JSON-RPC error") => Health::Connected,
+                    Err(e) => Health::Down(format!("{e:#}")),
+                }
+            } else {
+                let mut used = HashMap::new();
+                let mut probe = cfg.clone();
+                probe.timeout_secs = probe.timeout_secs.min(PING_TIMEOUT.as_secs()).max(1);
+                match connect_server(&probe, &mut used).await {
+                    Ok(_) => Health::Reachable,
+                    Err(e) => Health::Down(format!("{e:#}")),
+                }
+            };
+            ServerHealth { name, health }
+        });
+        futures_util::future::join_all(probes).await
     }
 
     pub fn summary_lines(&self) -> Vec<String> {
@@ -1019,6 +1079,19 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(out, "echo:hi");
         assert!(manager.call("mcp__mock__missing", &json!({})).await.is_err());
+        // `ping` is not implemented by the mock: an RPC error still means alive.
+        let mut broken = McpServerConfig::default();
+        broken.name = "broken".into();
+        broken.command = "/nonexistent/hx-mcp".into();
+        let mut off = McpServerConfig::default();
+        off.name = "off".into();
+        off.enabled = false;
+        let mut live = McpServerConfig::default();
+        live.name = "mock".into();
+        let health = manager.check(&[live, broken, off]).await;
+        assert_eq!(health[0].health, Health::Connected, "{health:?}");
+        assert!(matches!(health[1].health, Health::Down(_)), "{health:?}");
+        assert_eq!(health[2].health, Health::Disabled);
         drop(manager);
         let _ = std::fs::remove_file(script_path);
     }
