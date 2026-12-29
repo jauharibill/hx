@@ -447,8 +447,18 @@ In `hx chat`:
 | `/session rename <new>` | rename the current session (refuses to overwrite an existing one) |
 | `/session delete [name]` | delete a session after a yes/no confirmation |
 | `/history [n\|all]` | print the stored history of the current session (default 20 messages) |
-| `/new [name]` | start a fresh session (`cli:chat-N` if no name is given) |
-| `/clear` | clear this session's history but keep the session |
+| `/new [name]` | start a fresh session (`cli:chat-N` if no name is given) and clear the log — the chat starts on a clean screen |
+| `/clear` | clear this session's history (keeping the session) and wipe the log — starts fresh on a clean screen |
+
+`/new` and `/clear` both wipe the on-screen log (`/clear` also deletes the
+current session's stored history). For `/new`: the previous
+session's lines disappear from the transcript box, the banner is re-printed with
+the new session key, and the panel/footer (session, model, mode, context meter)
+re-point to it. Nothing is deleted — the old history stays in `~/.hx/state.db`
+and comes back with `/sessions` or `/session <old-name>`. Scrolling up after
+`/new` shows only the new session's lines. Typing `/new <name>` for a session
+that already exists resumes that history (context included) but still starts the
+screen clean, and says how many stored messages were carried over.
 
 `/menu` exposes the same things as `s` (sessions) and `h` (history).
 

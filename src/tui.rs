@@ -85,8 +85,8 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "sessions", args: "", desc: "list sessions and resume one" },
     SlashCommand { name: "session", args: "[name|rename <new>|delete [name]]", desc: "show, switch, rename or delete a session" },
     SlashCommand { name: "history", args: "[n|all]", desc: "show the stored history of this session" },
-    SlashCommand { name: "new", args: "[name]", desc: "start a new session" },
-    SlashCommand { name: "clear", args: "", desc: "clear this session's history" },
+    SlashCommand { name: "new", args: "[name]", desc: "start a new session and clear the log" },
+    SlashCommand { name: "clear", args: "", desc: "clear this session's history and the log" },
     SlashCommand { name: "image", args: "<path>", desc: "attach an image (png/jpeg/gif/webp) to the next message" },
     SlashCommand { name: "skills", args: "", desc: "list discovered skills" },
     SlashCommand { name: "memory", args: "[note]", desc: "show loaded memory files, or append a note with `hx memory <note>`" },
@@ -523,7 +523,10 @@ impl Transcript {
         g.rev += 1;
     }
 
-    #[allow(dead_code)]
+    /// Drop every log line: used when the chat moves to a brand-new session
+    /// (`/new`, `/clear`) so the screen starts clean. Streamed partials and the scroll
+    /// offset go with them; the side-panel status is kept, since the model,
+    /// mode and location are re-pushed by the caller.
     pub fn clear(&self) {
         let mut g = self.inner.lock().unwrap();
         g.lines.clear();
@@ -2806,6 +2809,27 @@ mod tests {
         buf.clear();
         assert!(h.prev(&mut buf));
         assert_eq!(buf, "run the migration");
+    }
+
+    #[test]
+    fn clear_wipes_lines_partials_and_scroll() {
+        let t = Transcript::new();
+        t.push("old question", Scope::User);
+        t.stream_text("streamed");
+        t.push_text_scoped(" tail", Scope::Assistant);
+        t.scroll_up(1);
+        t.clear();
+        assert!(t.snapshot(40, 10).rows.is_empty(), "log is empty after clear");
+        assert_eq!(t.scroll(), 0, "scroll offset resets");
+        // A new session can write again after the wipe.
+        t.push("fresh start", Scope::System);
+        let texts: Vec<String> = t
+            .snapshot(40, 10)
+            .rows
+            .iter()
+            .map(|r| r.text.clone())
+            .collect();
+        assert_eq!(texts, vec!["fresh start".to_string()]);
     }
 
     #[test]

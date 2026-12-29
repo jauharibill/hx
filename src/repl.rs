@@ -81,8 +81,9 @@ pub async fn run(
         engine,
         lines: Arc::new(tokio::sync::Mutex::new(BufReader::new(tokio::io::stdin()).lines())),
         key: key.clone(),
-        key_at_start: key,
-        fresh,
+        // A chat opened by a bare `hx chat` may be discarded on exit when it is
+        // still empty; `/new` adds the fresh keys it hands out to the same list.
+        disposable: if fresh { vec![key] } else { Vec::new() },
         current,
         color,
         pending_images: Vec::new(),
@@ -97,24 +98,26 @@ pub async fn run(
     if let Err(e) = repl.remember() {
         tracing::warn!("could not remember the session settings: {e:#}");
     }
-    if repl.fresh {
-        // Exited without ever prompting in the session this chat opened: drop
-        // it so no empty `cli:chat-N` key is left behind in the store.
-        let key = repl.key_at_start.clone();
+    // Empty sessions this chat opened (and never used) are dropped, so neither
+    // an unused `cli:chat-N` key nor its sidecar entry lingers.
+    if !repl.disposable.is_empty() {
+        let keys = std::mem::take(&mut repl.disposable);
         let mut store = repl.engine.store.lock().await;
-        let empty = match store.find(&key) {
-            Ok(Some(row)) => row.messages == 0,
-            _ => false,
-        };
-        if empty {
-            match store.delete(&key) {
-                Ok(true) => {
-                    tracing::info!("discarded unused session");
-                    // The sidecar entry goes with the key it was written for.
-                    let _ = crate::config::forget_session_settings(&key);
+        for key in keys {
+            let empty = match store.find(&key) {
+                Ok(Some(row)) => row.messages == 0,
+                _ => false,
+            };
+            if empty {
+                match store.delete(&key) {
+                    Ok(true) => {
+                        tracing::info!("discarded unused session");
+                        // The sidecar entry goes with the key it was written for.
+                        let _ = crate::config::forget_session_settings(&key);
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("could not discard unused session `{key}`: {e:#}"),
                 }
-                Ok(false) => {}
-                Err(e) => tracing::warn!("could not discard unused session `{key}`: {e:#}"),
             }
         }
     }
@@ -129,12 +132,10 @@ struct Repl {
     engine: Engine,
     lines: Arc<tokio::sync::Mutex<LineReader>>,
     key: String,
-    /// Key the chat opened with; when `/new` or `/session` switches away and
-    /// `fresh` is set, the empty original is discarded at exit.
-    key_at_start: String,
-    /// True when this session was opened by a bare `hx chat` (not --resume)
-    /// and has not been written to yet, so it can be discarded on exit.
-    fresh: bool,
+    /// Keys this chat opened that were never used: the one a bare `hx chat`
+    /// started on, plus every key `/new` handed out. At exit those that are
+    /// still empty are deleted along with their sidecar entries.
+    disposable: Vec<String>,
     current: ResolvedModel,
     color: bool,
     /// Images attached with `/image`, sent with the next message.
@@ -851,21 +852,55 @@ impl Repl {
         let n = store.reset(&self.key)?;
         drop(store);
         self.sync_context().await;
-        self.say(format!("session cleared ({n} messages removed)"));
+        // Start over on a clean screen too: the old transcript, streamed
+        // partials and scroll offset go, then the chat opens like a fresh one.
+        self.pending_images.clear();
+        self.pending_names.clear();
+        self.transcript.clear();
+        self.banner();
+        self.say_scoped(format!("session cleared ({n} messages removed)"), Scope::System);
         Ok(())
     }
 
     /// `/new [name]` — start a fresh session; the old one stays in the store.
     /// Without a name, pick the lowest unused `chat-N`.
+    ///
+    /// A new session also means a clean screen: the log is wiped and the banner
+    /// re-printed, so nothing from the previous chat is left on screen. History is
+    /// not deleted — `/sessions` or `/session <old-name>` brings it back.
     async fn new_session(&mut self, arg: &str) -> Result<()> {
         let name = arg.trim();
-        if !name.is_empty() {
-            let key = crate::session::cli_key(name);
-            self.switch_session(key).await?;
-            return Ok(());
+        let key = if name.is_empty() {
+            // Never hand back the key we are sitting on: a session that was
+            // never written to does not exist in the store yet, so a plain
+            // "lowest free" scan would return the current key again.
+            let current = self.key.clone();
+            self.next_free_chat_key(Some(&current)).await?
+        } else {
+            crate::session::cli_key(name)
+        };
+        let previous = self.key.clone();
+        let carried: i64 = self.switch_session_quiet(key).await?;
+        // An empty session handed out by `/new` is disposable: leaving the chat
+        // without ever prompting deletes it again.
+        if self.key != previous {
+            self.disposable.push(self.key.clone());
         }
-        let key = self.next_free_chat_key(None).await?;
-        self.switch_session(key).await?;
+        // Clear after the switch so the old transcript and any status lines are
+        // gone, then open exactly like a freshly started chat.
+        self.transcript.clear();
+        self.banner();
+        if previous != self.key {
+            self.say_scoped(format!("was {previous} — /sessions to resume it"), Scope::System);
+        }
+        if carried > 0 {
+            // A name that already existed resumes its history (context included)
+            // but still starts on a clean screen, so say how much was carried.
+            self.say_scoped(
+                format!("resumed with {carried} stored messages — /history to see them"),
+                Scope::System,
+            );
+        }
         Ok(())
     }
 
@@ -897,10 +932,26 @@ impl Repl {
     /// that session was last left in; `stash` is false only when the session
     /// being left no longer exists (its settings were just deleted).
     async fn switch_session(&mut self, key: String) -> Result<()> {
-        self.switch_session_from(key, true).await
+        self.switch_session_with(key, true, true).await.map(|_| ())
+    }
+
+    /// Switch without the "session → …" announcement — `/new` prints its own
+    /// banner after wiping the log, and on a pipe the announcement would already
+    /// have been written out before the clear could take it back.
+    async fn switch_session_quiet(&mut self, key: String) -> Result<i64> {
+        self.switch_session_with(key, true, false).await
     }
 
     async fn switch_session_from(&mut self, key: String, stash: bool) -> Result<()> {
+        self.switch_session_with(key, stash, true).await.map(|_| ())
+    }
+
+    async fn switch_session_with(
+        &mut self,
+        key: String,
+        stash: bool,
+        announce: bool,
+    ) -> Result<i64> {
         if stash {
             // Persist the session being left under its own key.
             self.remember()?;
@@ -919,6 +970,9 @@ impl Repl {
                 None => (0, 0),
             }
         };
+        if !announce {
+            return Ok(messages);
+        }
         if messages == 0 && previous == self.key {
             self.say(format!("session → {} (empty — send a message to start it)", self.key));
         } else if messages == 0 {
@@ -930,7 +984,7 @@ impl Repl {
             ));
             self.say("type /history to review it, or just continue chatting");
         }
-        Ok(())
+        Ok(messages)
     }
 
     /// Re-arm the model/permission remembered for the current session. A
