@@ -713,8 +713,9 @@ impl Agent {
     ) -> Result<(Vec<Part>, Usage, bool)> {
         let allow_tools = !tool_specs.is_empty();
         // Tool definitions ride along in the request but not in the local
-        // estimate; count them so a plausible provider number is not
-        // mistaken for an inflated one.
+        // estimate; pass their size to the meter so the provider's prompt
+        // count can be converted back to conversation tokens before it is
+        // trusted.
         let specs_tokens = tool_specs
             .iter()
             .map(|s| (s.name.len() + s.description.len() + s.schema.to_string().len()) / 4)
@@ -814,9 +815,15 @@ impl Agent {
 /// following those makes the meter jump to 100% while a tool runs and drop
 /// back when the turn resyncs. A real window is within ~2x of the local
 /// estimate plus a fixed slack; anything past that is inflated.
+///
+/// Tool definitions ride along in the provider's prompt count but not in the
+/// meter (which tracks the conversation, the same quantity compaction
+/// watches). They are subtracted from the reported side before comparing, so
+/// a fat MCP schema set cannot smuggle an inflated number past the guard.
 fn window_or_local(base: usize, streamed: usize, specs_tokens: usize, prompt: u64, output: u64) -> usize {
+    let local = base + streamed;
     let reported = (prompt + output) as usize;
-    let local = base + streamed + specs_tokens;
+    let reported = reported.saturating_sub(specs_tokens);
     if reported > local.saturating_mul(2).saturating_add(16_384) {
         local
     } else {
@@ -1656,11 +1663,22 @@ mod tests {
     #[test]
     fn window_or_local_trusts_reports_in_range_and_drops_inflated_ones() {
         // A provider count near the local estimate wins (it is the real one).
-        assert_eq!(window_or_local(10_000, 500, 2_000, 12_000, 800), 12_800);
+        assert_eq!(window_or_local(10_000, 500, 2_000, 12_000, 800), 10_800);
         // A cumulative session total (millions against a 17k window) is dropped.
         assert_eq!(window_or_local(17_000, 0, 0, 9_200_000, 10_000), 17_000);
         // Cached tokens folded into the prompt (335k against a 45k window) too.
         assert_eq!(window_or_local(45_000, 0, 0, 335_000, 0), 45_000);
+    }
+
+    #[test]
+    fn window_or_local_subtracts_tool_defs_so_fat_schemas_cannot_pass_the_guard() {
+        // The meter tracks the conversation; tool definitions are stripped
+        // from the reported side. An 8.7k chat behind a 175k MCP schema set
+        // must not read the proxy's 243k prompt as the window.
+        assert_eq!(window_or_local(8_695, 0, 175_412, 242_725, 283), 8_695);
+        // A plausible report (conversation + schemas, nothing extra) maps
+        // back to the conversation size.
+        assert_eq!(window_or_local(8_695, 300, 175_412, 184_000, 400), 8_988);
     }
 
     #[tokio::test]
