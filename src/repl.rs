@@ -96,6 +96,7 @@ pub async fn run(
         remembered: stored,
         health: None,
         stamp: 0,
+        skip_prompt_echo: false,
         title: None,
     };
     let title = {
@@ -236,6 +237,9 @@ struct Repl {
     /// `Engine::fingerprint` at the last (re)load; a change before a turn
     /// triggers an automatic reload.
     stamp: u64,
+    /// True for one turn taken from the queue: the message already got its
+    /// `queue` row when it was typed, so the log must not echo it twice.
+    skip_prompt_echo: bool,
     /// The session's own title, set by `/title`, by `hx title`, or auto-derived
     /// from the conversation summary on compaction. Shown in the header/panel.
     title: Option<String>,
@@ -392,7 +396,14 @@ impl Repl {
 
     async fn main_loop(&mut self) -> Result<()> {
         loop {
-            let next = self.read_input("›").await?;
+            // Enter while the previous turn was running put a line in the
+            // queue; a queued prompt always runs before the box is read again
+            // (strictly one at a time, oldest first).
+            self.apply_mode_request();
+            let next = match self.transcript.take_next_queued() {
+                Some(text) => crate::tui::PromptResult::Line(text),
+                None => self.read_input("›").await?,
+            };
             let line = match next {
                 crate::tui::PromptResult::Line(l) => l,
                 // Ctrl-C at an idle prompt leaves the chat.
@@ -439,6 +450,15 @@ impl Repl {
         }
     }
 
+    /// Apply a permission the UI armed with Shift+Tab — idle or mid-turn — so
+    /// it takes effect even when no idle prompt is waiting to pick it up.
+    fn apply_mode_request(&mut self) {
+        if let Some(mode) = self.transcript.take_mode_request() {
+            self.engine.set_mode(mode);
+            self.sync_status();
+        }
+    }
+
     /// Read one line: through the TUI when active, otherwise from piped stdin.
     async fn read_input(&mut self, label: &str) -> Result<crate::tui::PromptResult> {
         // Pick up model/permission changes made by the previous command (or /menu),
@@ -467,6 +487,10 @@ impl Repl {
     async fn handle_slash(&mut self, cmd: &str, arg: &str) -> Result<bool> {
         match cmd {
             "quit" | "exit" | "q" => {
+                let n = self.transcript.clear_queue();
+                if n > 0 {
+                    self.say(format!("dropped {n} queued message(s)"));
+                }
                 self.say("bye");
                 return Ok(false);
             }
@@ -494,6 +518,8 @@ impl Repl {
             "skills" => self.pick_skill().await?,
             "memory" | "memo" => self.handle_memory(arg),
             "image" | "images" | "img" => self.attach_image(arg),
+            "queue" => self.handle_queue(arg),
+            "steer" => self.handle_steer(arg).await,
             "mcp" => self.pick_mcp().await?,
             "reload" => self.reload(false).await,
             "new" => self.new_session(arg).await?,
@@ -512,6 +538,55 @@ impl Repl {
             other => self.say(format!("unknown command /{other} (try /help or /menu)")),
         }
         Ok(true)
+    }
+
+    /// `/queue [show|clear|drop]` — the prompts typed with Enter while a turn
+    /// was running. They run one at a time, oldest first, before the input box
+    /// is read again.
+    fn handle_queue(&mut self, arg: &str) {
+        let arg = arg.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" | "show" => {
+                let items = self.transcript.queued_list();
+                if items.is_empty() {
+                    self.say("nothing queued");
+                    return;
+                }
+                self.say(format!("{} queued:", items.len()));
+                for (i, t) in items.iter().enumerate() {
+                    self.say(format!("  {}). {}", i + 1, truncate_display(t, 100)));
+                }
+                self.say("next runs after this turn · /queue drop removes it · /queue clear empties the list");
+            }
+            "clear" => {
+                let n = self.transcript.clear_queue();
+                self.say(if n == 0 { "nothing queued".to_string() } else { format!("cleared {n} queued message(s)") });
+            }
+            "drop" => match self.transcript.drop_last_queued() {
+                Some(t) => self.say(format!("dropped: {}", truncate_display(&t, 80))),
+                None => self.say("nothing queued"),
+            },
+            other => self.say_scoped(format!("unknown /queue {other} (show | clear | drop)"), Scope::Error),
+        }
+    }
+
+    /// `/steer <text>` — the typed form of Ctrl+S: add an instruction to the
+    /// turn in flight at its next round instead of waiting for it to finish.
+    /// With nothing running it is simply sent as a prompt.
+    async fn handle_steer(&mut self, arg: &str) {
+        let text = arg.trim().to_string();
+        if text.is_empty() {
+            self.say("usage: /steer <instruction>  (or press Ctrl+S while a turn runs)");
+            return;
+        }
+        if !self.transcript.is_busy() {
+            self.do_turn(&text).await;
+            return;
+        }
+        if let Some(live) = self.live.as_mut() {
+            live.push_steer(&text);
+        }
+        self.say_scoped(format!("queued to steer: {}", truncate_display(&text, 80)), Scope::System);
     }
 
     fn attach_image(&mut self, arg: &str) {
@@ -612,7 +687,7 @@ impl Repl {
             "auto" => {
                 self.say_scoped("deriving a title from the conversation…", Scope::System);
                 let res = if let Some(live) = self.live.as_mut() {
-                    live.run_turn(|_a, cancel| async {
+                    live.run_turn(|_a, cancel, _steer| async {
                         self.engine
                             .auto_title_session_with_cancel(&key, &current, cancel)
                             .await
@@ -1237,7 +1312,7 @@ impl Repl {
         let key = self.key.clone();
         let result = if let Some(live) = self.live.as_mut() {
             // Keep the spinner running while the model writes the summary.
-            live.run_turn(|_approver, cancel| async {
+            live.run_turn(|_approver, cancel, _steer| async {
                 self.engine
                     .compact_session_resolved_with_cancel(&key, &current, cancel)
                     .await
@@ -1822,7 +1897,11 @@ impl Repl {
             self.say_scoped(format!("image  {}", names.join(", ")), Scope::Tool);
         }
         let shown = input.trim_start_matches('\u{203a}').trim_start();
-        if self.live.is_none() {
+        // A prompt that came out of the queue was already printed as a `queue`
+        // row while it waited; printing it again would duplicate the user line.
+        if std::mem::take(&mut self.skip_prompt_echo) {
+            self.transcript.flush_stream();
+        } else if self.live.is_none() {
             // piped: the prompt line already shows the text
             self.transcript.push(shown.to_string(), Scope::User);
         } else {
@@ -1859,6 +1938,13 @@ impl Repl {
             // Realtime context meter: the estimate grows while the answer and
             // tool output stream, so the percentage moves without a command.
             AgentEvent::ContextUpdate { used } => transcript.set_context_used(used),
+            // A Ctrl+S instruction just became part of this turn's history: show
+            // it as the user message it is and retire the "to steer" counter.
+            AgentEvent::Steered { text } => {
+                transcript.finish_partial();
+                transcript.clear_steer_pending();
+                transcript.push(text, Scope::User);
+            }
             // Captured above; the header repaint happens after the turn.
             AgentEvent::Title(_) => {}
             }
@@ -1868,7 +1954,7 @@ impl Repl {
         // footer shows "calculating…" until this one reports its own usage.
         self.transcript.clear_turn_stats();
         let outcome = if let Some(live) = self.live.as_mut() {
-            live.run_turn(|approver, cancel| async {
+            live.run_turn(|approver, cancel, steer| async {
                 self.engine
                     .turn_resolved_approved_images_with_cancel(
                         &self.key,
@@ -1878,6 +1964,7 @@ impl Repl {
                         &mut emit,
                         approver,
                         cancel,
+                        steer,
                     )
                     .await
             })

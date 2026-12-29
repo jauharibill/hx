@@ -157,6 +157,44 @@ impl Drop for ProcessGuard {
     }
 }
 
+/// A mailbox of mid-turn user instructions ("steering").
+///
+/// The chat renderer pushes a line here when the user presses Ctrl+S while a
+/// turn is running; [`crate::agent::Agent`] drains it before each provider
+/// round and appends the instructions to the history as user messages. That
+/// keeps the running work (and the reply streamed so far) intact instead of
+/// cancelling it, so a late correction reads as new information rather than a
+/// discarded turn.
+///
+/// A drain nobody performed — because the turn finished first — is not lost:
+/// the transcript collects the leftovers and the REPL runs them as the next
+/// prompt.
+#[derive(Clone, Default)]
+pub struct Steer {
+    inner: Arc<Mutex<Vec<String>>>,
+}
+
+impl Steer {
+    pub fn new() -> Self {
+        Steer::default()
+    }
+
+    /// Queue one instruction for the running turn.
+    pub fn push(&self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.inner.lock() {
+            q.push(text.to_string());
+        }
+    }
+
+    /// Take every instruction waiting, in the order it was typed.
+    pub fn drain(&self) -> Vec<String> {
+        self.inner.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+}
+
 /// Map a cancellation error back to its user-facing message.
 pub fn message(err: &Error) -> Option<&'static str> {
     match err.to_string().as_str() {

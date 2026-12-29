@@ -117,6 +117,8 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "title", args: "[auto|clear|<text>]", desc: "show, set or auto-derive the session title from the conversation" },
     SlashCommand { name: "new", args: "[name]", desc: "start a new session and clear the log" },
     SlashCommand { name: "clear", args: "", desc: "clear this session's history and the log" },
+    SlashCommand { name: "queue", args: "[show|clear|drop]", desc: "messages typed while the agent works (Enter queues them)" },
+    SlashCommand { name: "steer", args: "<text>", desc: "add an instruction to the turn in flight at its next round" },
     SlashCommand { name: "image", args: "<path>", desc: "attach an image (png/jpeg/gif/webp) to the next message" },
     SlashCommand { name: "skills", args: "", desc: "pick a skill from a searchable list (starts a turn with it)" },
     SlashCommand { name: "memory", args: "[note]", desc: "show loaded memory files, or append a note with `hx memory <note>`" },
@@ -173,6 +175,8 @@ pub enum Scope {
     ToolFail,
     /// The end-of-turn marker (model, time, speed).
     Done,
+    /// A message the user queued while a turn was running.
+    Queued,
 }
 
 impl Scope {
@@ -187,6 +191,7 @@ impl Scope {
             Scope::Error => "✗",
             Scope::ToolFail => "✗",
             Scope::Done => "■",
+            Scope::Queued => "⌛",
         }
     }
 
@@ -201,6 +206,7 @@ impl Scope {
             Scope::Error => "err",
             Scope::ToolFail => "tool",
             Scope::Done => "done",
+            Scope::Queued => "queue",
         }
     }
 
@@ -215,6 +221,7 @@ impl Scope {
             Scope::Error => "1;31",
             Scope::ToolFail => "1;31",
             Scope::Done => "1;32",
+            Scope::Queued => "1;35",
         }
     }
 
@@ -229,6 +236,7 @@ impl Scope {
             Scope::Error => "31",
             Scope::ToolFail => "31",
             Scope::Done => "2",
+            Scope::Queued => "35",
         }
     }
 }
@@ -323,6 +331,8 @@ pub struct Status {
     pub cache_pct: Option<f64>,
     /// Output tokens per second of the last turn.
     pub tok_per_sec: Option<f64>,
+    /// One-line preview of the newest Ctrl+S instruction ("" while none waits).
+    pub steer_preview: String,
 }
 
 /// One MCP server row in the side panel.
@@ -434,6 +444,12 @@ struct Inner {
     step_since: Option<Instant>,
     /// Permission picked with Shift+Tab, waiting for the REPL to arm it.
     mode_request: Option<crate::guard::PermissionMode>,
+    /// Prompts typed with Enter while a turn runs. The REPL pops them FIFO
+    /// after each turn; Ctrl+S lines go to the turn's `Steer` mailbox instead.
+    queued: VecDeque<String>,
+    /// How many Ctrl+S lines are sitting in the running turn's mailbox, waiting
+    /// to be read at its next round. Display only — the mailbox is authoritative.
+    steer_pending: usize,
 }
 
 /// Shared transcript between the agent turn (writer) and the renderer (reader).
@@ -688,6 +704,11 @@ impl Transcript {
         g.lines.clear();
         g.partial.clear();
         g.pending.clear();
+        // A clean screen means a clean queue: prompts typed for the session
+        // being left behind must not run in the new one.
+        g.queued.clear();
+        g.steer_pending = 0;
+        g.status.steer_preview.clear();
         g.scroll = 0;
         g.rev += 1;
     }
@@ -696,6 +717,11 @@ impl Transcript {
         let mut g = self.inner.lock().unwrap();
         g.busy = busy;
         g.step_since = busy.then(Instant::now);
+        if busy {
+            // Whatever the previous turn's mailbox showed is history now.
+            g.steer_pending = 0;
+            g.status.steer_preview.clear();
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -737,6 +763,86 @@ impl Transcript {
     /// The permission chosen with Shift+Tab since the last call, if any.
     pub fn take_mode_request(&self) -> Option<crate::guard::PermissionMode> {
         self.inner.lock().unwrap().mode_request.take()
+    }
+
+    /// Queue a prompt typed with Enter while a turn runs.
+    pub fn push_queued(&self, text: String) {
+        let mut g = self.inner.lock().unwrap();
+        g.queued.push_back(text);
+        g.rev += 1;
+        g.status_rev += 1;
+    }
+
+    /// Prompts waiting behind the current turn.
+    pub fn queued_count(&self) -> usize {
+        self.inner.lock().unwrap().queued.len()
+    }
+
+    /// Note a Ctrl+S line handed to the turn's mailbox, so the input strip can
+    /// show it before the agent actually reads it.
+    pub fn note_steer(&self, text: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.steer_pending += 1;
+        g.status.steer_preview = truncate_display(text, 40);
+        g.rev += 1;
+        g.status_rev += 1;
+    }
+
+    /// The mailbox was drained: the instruction is in the conversation now.
+    pub fn clear_steer_pending(&self) {
+        let mut g = self.inner.lock().unwrap();
+        if g.steer_pending != 0 {
+            g.steer_pending = 0;
+            g.status.steer_preview.clear();
+            g.rev += 1;
+            g.status_rev += 1;
+        }
+    }
+
+    pub fn steer_pending(&self) -> usize {
+        self.inner.lock().unwrap().steer_pending
+    }
+
+    /// Pop the oldest queued prompt; the REPL runs queued prompts strictly
+    /// one at a time.
+    pub fn take_next_queued(&self) -> Option<String> {
+        let mut g = self.inner.lock().unwrap();
+        let item = g.queued.pop_front();
+        if item.is_some() {
+            g.rev += 1;
+            g.status_rev += 1;
+        }
+        item
+    }
+
+    /// The prompts waiting behind the turn, oldest first (`/queue show`).
+    pub fn queued_list(&self) -> Vec<String> {
+        self.inner.lock().unwrap().queued.iter().cloned().collect()
+    }
+
+    /// Drop the queued prompt that will run next (`/queue drop`). False when empty.
+    pub fn drop_last_queued(&self) -> Option<String> {
+        let mut g = self.inner.lock().unwrap();
+        let item = g.queued.pop_back();
+        if item.is_some() {
+            g.rev += 1;
+            g.status_rev += 1;
+        }
+        item
+    }
+
+    /// Drop every queued prompt (`/queue clear`, session switches, exit).
+    /// Returns how many were waiting so the caller can say so.
+    pub fn clear_queue(&self) -> usize {
+        let mut g = self.inner.lock().unwrap();
+        let n = g.queued.len();
+        g.queued.clear();
+        g.steer_pending = 0;
+        if n > 0 {
+            g.rev += 1;
+            g.status_rev += 1;
+        }
+        n
     }
 
     /// Last turn's prompt-cache hit share and output speed (sidebar).
@@ -1011,7 +1117,12 @@ fn thinking_word(elapsed: Duration) -> &'static str {
 /// `7s`, `1m 05s`, `1h 02m`: the live step counter.
 fn fmt_elapsed(d: Duration) -> String {
     let s = d.as_secs();
-    if s < 60 {
+    if s == 0 {
+        // Sub-second work still has to look real: a green row that reads
+        // "0s" right after a 25s "Thinking…" count looks like a broken
+        // timer, even when the commands themselves were instant.
+        format!("{:.1}s", d.as_secs_f64())
+    } else if s < 60 {
         format!("{s}s")
     } else if s < 3600 {
         format!("{}m {:02}s", s / 60, s % 60)
@@ -1504,11 +1615,54 @@ pub fn sidebar_keys(width: usize, tools_expanded: bool) -> Vec<String> {
         (" pgup/pgdn".to_string(), "scroll"),
         (format!(" {}", tools_key_label()), tools),
         (" click tool".to_string(), tools),
+        (" enter".to_string(), "queue"),
+        (" ctrl+s".to_string(), "steer now"),
         (" ctrl-c".to_string(), "interrupt"),
     ] {
         rows.push(justify_row(&key, what, width));
     }
     rows
+}
+
+/// What the busy input box does with a submitted line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BusyAction {
+    /// Plain Enter: run as its own turn after the current one.
+    Queue(String),
+    /// Ctrl+S: add to the running turn's history at its next round.
+    Steer(String),
+}
+
+/// The busy box's submit decision: trim, ignore an empty line, and route to the
+/// queue or the steering mailbox.
+pub fn busy_submission(line: &str, steer: bool) -> Option<BusyAction> {
+    let text = line.trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    Some(if steer { BusyAction::Steer(text) } else { BusyAction::Queue(text) })
+}
+
+/// The line drawn above the input box while a turn runs and something is
+/// waiting: `⌛ 2 queued · 1 to steer (next: "add tests")`. Empty when the
+/// queue is idle, so a plain running turn keeps the frame it always had.
+pub fn pending_strip(queued: usize, steer_pending: usize, steer_preview: &str, width: usize) -> String {
+    if queued == 0 && steer_pending == 0 {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    if queued > 0 {
+        parts.push(format!("{queued} queued"));
+    }
+    if steer_pending > 0 {
+        let word = if steer_pending == 1 { "to steer".to_string() } else { format!("{steer_pending} to steer") };
+        parts.push(word);
+    }
+    let mut line = format!("⌛ {}", parts.join(" · "));
+    if !steer_preview.is_empty() {
+        line.push_str(&format!(" (next: \u{201c}{steer_preview}\u{201d})"));
+    }
+    truncate_display(&line, width)
 }
 
 /// The permission shown in the panel; `plan` until one is set.
@@ -2318,9 +2472,12 @@ pub struct Live {
     /// Last Herdr agent-status report written (OSC 7501), so it is only sent
     /// when the state/word changes.
     last_report: Option<(String, String, String, String)>,
-    /// Keys/mouse events seen while a turn ran that were not interrupts, kept
-    /// for the next prompt instead of being swallowed.
+    /// Keys/mouse events seen while a turn ran that were not handled there,
+    /// kept for the next prompt instead of being swallowed.
     pending_events: VecDeque<Event>,
+    /// Mailbox of the turn currently running (`run_turn` arms it, the busy
+    /// input writes Ctrl+S lines into it). Idle: an unused empty mailbox.
+    turn_steer: crate::cancel::Steer,
     /// The rows the last frame painted inside the log box (top to bottom), so
     /// a click can be mapped back to the transcript row under it.
     log_rows: Vec<Row>,
@@ -2347,6 +2504,7 @@ impl Live {
             last_tab: None,
             last_report: None,
             pending_events: VecDeque::new(),
+            turn_steer: crate::cancel::Steer::default(),
             log_rows: Vec::new(),
             log_w: 0,
         })
@@ -2645,12 +2803,22 @@ impl Live {
         let input_h = input_lines.len().min(INPUT_MAX_ROWS).min(input_max_rows(rows));
         let input_top = input_window_start(input_lines.len(), cur_row, input_h);
 
+        // While a turn runs and messages are waiting, one strip row above the
+        // box says so (`⌛ 2 queued · 1 to steer`).
+        let strip = pending_strip(
+            self.transcript.queued_count(),
+            self.transcript.steer_pending(),
+            &self.transcript.status().steer_preview,
+            main_w.saturating_sub(2),
+        );
+        let strip_h = if strip.is_empty() { 0 } else { 1 };
         let (box_h, approval_lines) = frame_layout_with_popup(
             main_w,
             rows,
             approval,
             self.completion_popup_h()
                 + self.picker_popup_h(rows)
+                + strip_h
                 + (input_h - 1)
                 + INPUT_FRAME_ROWS
                 + FOOTER_ROWS,
@@ -2860,6 +3028,13 @@ impl Live {
             self.draw_panel(&mut out, main_w as u16, panel_w, rows)?;
         }
 
+        // ---- waiting strip: what Enter / Ctrl+S typed during this turn will do.
+        if !strip.is_empty() {
+            queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
+            queue!(out, MoveTo(1, y), Print(self.sgr("1;35", &strip)))?;
+            y += 1;
+        }
+
         // ---- input box: the prompt and the wrapped buffer inside a frame, so
         // the editable area has a visible edge (grows up to INPUT_MAX_ROWS,
         // then scrolls with the cursor).
@@ -2968,6 +3143,146 @@ impl Live {
         }
         queue!(out, MoveTo(x, height as u16), Print(self.dim(&bottom)))?;
         Ok(())
+    }
+
+    /// One key press at the busy input box. Same editing rules as the idle
+    /// prompt (cursor, history-free, completion popup), plus the two queue
+    /// submits: Enter waits its turn, Ctrl+S (`/steer` also works) goes into
+    /// the running turn at its next round.
+    fn busy_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        // The completion popup owns the arrows while it is open.
+        if self.completion.is_open() {
+            match (code, modifiers) {
+                (KeyCode::Up, KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                    self.completion.move_by(-1);
+                    return;
+                }
+                (KeyCode::Down, KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                    self.completion.move_by(1);
+                    return;
+                }
+                (KeyCode::Tab, _) => {
+                    if let Some(cmd) = self.completion.current() {
+                        self.input.buf = cmd.fill();
+                        self.input.cursor = self.input.buf.len();
+                        self.completion.refresh(&self.input.buf);
+                    }
+                    return;
+                }
+                (KeyCode::Esc, _) => {
+                    self.completion = Completion::default();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        match (code, modifiers) {
+            // Shift+Tab cycles permission even mid-turn; it lands when armed.
+            (KeyCode::BackTab, _) => {
+                self.transcript.cycle_mode();
+            }
+            (code, m) if tools_key_hit(code, m) => {
+                self.transcript.toggle_tools_expanded();
+            }
+            // Ctrl+C only interrupts when the draft is empty (the caller checked);
+            // here it means "throw the half-written prompt away".
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                self.input = InputState::default();
+                self.completion = Completion::default();
+            }
+            // Enter with a completion highlighted runs that bare command now —
+            // slash commands are cheap and never wait behind the turn.
+            (KeyCode::Enter, m) if !m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                if self.completion.is_open() {
+                    if let Some(cmd) = self.completion.current() {
+                        self.transcript.push_queued(cmd.command());
+                        self.input = InputState::default();
+                        self.completion = Completion::default();
+                        return;
+                    }
+                }
+                let line = std::mem::take(&mut self.input.buf);
+                self.input.cursor = 0;
+                self.submit_busy(line, false);
+                self.completion = Completion::default();
+            }
+            // Ctrl+S: steer the turn in flight instead of waiting for it.
+            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                let line = std::mem::take(&mut self.input.buf);
+                self.input.cursor = 0;
+                self.submit_busy(line, true);
+                self.completion = Completion::default();
+            }
+            (KeyCode::Enter, _) => {
+                // Shift/Alt+Enter insert a newline, exactly like the idle box.
+                self.input.insert('\n');
+                self.completion.refresh(&self.input.buf);
+            }
+            (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                self.input.insert('\n');
+                self.completion.refresh(&self.input.buf);
+            }
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                self.input.kill_to_start();
+                self.completion.refresh(&self.input.buf);
+            }
+            (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                self.input.insert(ch);
+                self.completion.refresh(&self.input.buf);
+            }
+            (KeyCode::Backspace, _) => {
+                self.input.backspace();
+                self.completion.refresh(&self.input.buf);
+            }
+            (KeyCode::Delete, _) => {
+                self.input.delete();
+                self.completion.refresh(&self.input.buf);
+            }
+            (KeyCode::Left, _) => self.input.left(),
+            (KeyCode::Right, _) => self.input.right(),
+            (KeyCode::Char('a'), KeyModifiers::CONTROL) => self.input.line_start(),
+            (KeyCode::Char('e'), KeyModifiers::CONTROL) => self.input.line_end(),
+            (KeyCode::Home, KeyModifiers::NONE) if !self.input.buf.is_empty() => self.input.line_start(),
+            (KeyCode::End, KeyModifiers::NONE) if !self.input.buf.is_empty() => self.input.line_end(),
+            (KeyCode::Up | KeyCode::Down, KeyModifiers::NONE) => {
+                self.handle_scroll_key(code, modifiers);
+            }
+            (KeyCode::PageUp | KeyCode::PageDown, _) => {
+                self.handle_scroll_key(code, modifiers);
+            }
+            _ => {}
+        }
+    }
+
+    /// Hand a busy-box submission to its destination: the steering mailbox of
+    /// the running turn, or the FIFO queue the REPL pops after it.
+    fn submit_busy(&mut self, line: String, steer: bool) {
+        let Some(action) = busy_submission(&line, steer) else { return };
+        self.history.push(&line);
+        let text = match action {
+            BusyAction::Steer(t) => t,
+            BusyAction::Queue(t) => t,
+        };
+        if steer {
+            // The agent shows a `you` row when it injects the instruction, and
+            // the strip above the box counts it until then. An instruction that
+            // arrives after the turn's last round falls back to the queue (see
+            // the return path below), so it is never lost.
+            self.turn_steer.push(&text);
+            self.transcript.note_steer(&text);
+        } else {
+            self.transcript.flush_stream();
+            // A row in the log so the user sees the message was taken, plus the
+            // strip above the box while it waits.
+            self.transcript.push_queued(text.clone());
+            self.transcript.push(text, Scope::Queued);
+        }
+    }
+
+    /// `/steer <text>`: hand an instruction to the turn in flight.
+    pub fn push_steer(&mut self, text: &str) {
+        self.turn_steer.push(text);
+        self.transcript.note_steer(text);
     }
 
     fn handle_scroll_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
@@ -3301,7 +3616,7 @@ impl Live {
     /// approval requests inline, and handle Esc (interrupt / force stop).
     pub async fn run_turn<T, F, Fut>(&mut self, turn: F) -> Result<T>
     where
-        F: FnOnce(Approver, Cancel) -> Fut,
+        F: FnOnce(Approver, Cancel, crate::cancel::Steer) -> Fut,
         Fut: std::future::Future<Output = T>,
     {
         use tokio::sync::{mpsc, oneshot};
@@ -3318,24 +3633,37 @@ impl Live {
         });
         let cancel = Cancel::new();
         self.transcript.set_busy(true);
-        let mut fut = Box::pin(turn(approver, cancel.clone()));
+        // The busy input box writes Ctrl+S lines here; `run_turn` in the agent
+        // drains them before each provider round.
+        let steer = crate::cancel::Steer::new();
+        self.turn_steer = steer.clone();
+        // The busy box edits the same state `draw()` renders, so what is typed
+        // shows up immediately. Nothing else reads it while the turn runs, and
+        // `read_line` resets it before the next idle prompt.
+        self.input = InputState::default();
+        self.completion = Completion::default();
         let mut result: Option<T> = None;
         let mut interrupting = false;
+        let mut fut = Box::pin(turn(approver, cancel.clone(), steer.clone()));
         loop {
             let tick = if self.transcript.has_pending() { TYPE_TICK } else { TICK };
             tokio::select! {
-                // Read live events here; keys that are not interrupts are
+                // The input box stays live while the turn runs: editing keys
+                // drive `qinput`, Enter queues a follow-up prompt, Ctrl+S
+                // steers the turn in flight. Keys nothing here understands are
                 // deferred in `pending_events` for the next prompt instead of
-                // being replayed into this select loop.
+                // being swallowed.
                 ev = self.events.next(), if result.is_none() => {
                     let Some(ev) = ev else {
                         self.transcript.set_busy(false);
+                        self.turn_steer = crate::cancel::Steer::default();
                         return Err(anyhow::anyhow!("terminal input closed"));
                     };
                     let ev = match ev {
                         Ok(ev) => ev,
                         Err(e) => {
                             self.transcript.set_busy(false);
+                            self.turn_steer = crate::cancel::Steer::default();
                             return Err(e.into());
                         }
                     };
@@ -3359,31 +3687,42 @@ impl Live {
                         }
                         _ => {}
                     }
-                    let is_interrupt = match &ev {
+                    match ev {
                         Event::Key(KeyEvent { code, modifiers, kind, .. })
-                            if *kind != KeyEventKind::Release =>
+                            if kind != KeyEventKind::Release =>
                         {
-                            *code == KeyCode::Esc
-                                || (*code == KeyCode::Char('c')
-                                    && modifiers.contains(KeyModifiers::CONTROL))
-                        }
-                        _ => false,
-                    };
-                    if is_interrupt {
-                        match interrupt_action(interrupting) {
-                            InterruptAction::Interrupt => {
-                                interrupting = true;
-                                cancel.interrupt();
+                            // Esc / Ctrl-C keep their interrupt meaning, but only
+                            // when nothing is being typed: a lone Esc inside a
+                            // half-written prompt should not stop the agent.
+                            let interrupt = code == KeyCode::Esc
+                                || (code == KeyCode::Char('c')
+                                    && modifiers.contains(KeyModifiers::CONTROL));
+                            if interrupt && self.input.buf.trim().is_empty() {
+                                match interrupt_action(interrupting) {
+                                    InterruptAction::Interrupt => {
+                                        interrupting = true;
+                                        cancel.interrupt();
+                                    }
+                                    InterruptAction::ForceStop => {
+                                        cancel.force_stop();
+                                        self.transcript.set_busy(false);
+                                        self.turn_steer = crate::cancel::Steer::default();
+                                        return Err(anyhow::anyhow!(crate::cancel::FORCE_STOPPED));
+                                    }
+                                }
+                            } else {
+                                self.busy_key(code, modifiers);
                             }
-                            InterruptAction::ForceStop => {
-                                cancel.force_stop();
-                                self.transcript.set_busy(false);
-                                return Err(anyhow::anyhow!(crate::cancel::FORCE_STOPPED));
-                            }
                         }
-                    } else {
-                        self.pending_events.push_back(ev);
+                        Event::Paste(text) => {
+                            self.input.insert_str(&text);
+                            self.completion.refresh(&self.input.buf);
+                        }
+                        Event::Mouse(m) => self.handle_mouse(m),
+                        Event::Resize(_, _) => {}
+                        _ => {}
                     }
+                    self.draw("›", None)?;
                     continue;
                 }
                 out = &mut fut, if result.is_none() => {
@@ -3426,6 +3765,18 @@ impl Live {
                 && (!self.transcript.has_pending() || cancel.is_cancelled())
             {
                 self.transcript.set_busy(false);
+                // Anything queued with Ctrl+S that no round got to read is not
+                // lost: the REPL drains it as a follow-up prompt.
+                self.turn_steer = crate::cancel::Steer::default();
+                let leftover = steer.drain();
+                if !leftover.is_empty() {
+                    self.transcript.flush_stream();
+                    self.transcript.clear_steer_pending();
+                }
+                for line in leftover {
+                    self.transcript.push_queued(line.clone());
+                    self.transcript.push(line, Scope::Queued);
+                }
                 return Ok(result.take().unwrap());
             }
             if self.transcript.is_busy() {
@@ -3810,7 +4161,7 @@ mod tests {
                 "first reply",
                 "second reply",
                 "",
-                format!("✓ 1 command · 0s  (click or {} expand)", tools_key_label()).as_str(),
+                format!("✓ 1 command · 0.0s  (click or {} expand)", tools_key_label()).as_str(),
                 "plain tool row",
                 "",
                 "back to reply",
@@ -3834,27 +4185,27 @@ mod tests {
     fn tool_call_is_yellow_while_running_then_green_or_red() {
         let t = Transcript::new();
         t.tool_started("bash", "cargo test");
-        let snap = t.snapshot(60, 5);
+        let snap = t.snapshot(80, 5);
         let row = snap.rows.last().unwrap();
         assert!(row.running, "running call paints yellow");
         assert_eq!(row.text, "→ bash  cargo test", "a running call shows its full command");
         assert_eq!(row.scope, Scope::Tool);
         assert!(Scope::Tool.sgr().contains("32"), "done tool is green");
         t.tool_finished("bash", true, "ok", "ok");
-        let snap = t.snapshot(60, 5);
+        let snap = t.snapshot(80, 5);
         assert_eq!(snap.rows.len(), 1, "the running row is updated in place");
         let row = snap.rows.last().unwrap();
         assert!(!row.running);
-        assert_eq!(row.text, format!("✓ 1 command · 0s  (click or {} expand)", tools_key_label()));
+        assert_eq!(row.text, format!("✓ 1 command · 0.0s  (click or {} expand)", tools_key_label()));
         assert_eq!(row.scope, Scope::Tool);
         t.tool_started("read_file", "a.png");
         t.tool_finished("read_file", false, "denied", "denied");
-        let snap = t.snapshot(60, 5);
+        let snap = t.snapshot(80, 5);
         assert_eq!(snap.rows.len(), 1, "consecutive calls fold into one row");
         let row = snap.rows.last().unwrap();
         assert_eq!(row.scope, Scope::ToolFail);
         assert!(Scope::ToolFail.sgr().contains("31"));
-        assert_eq!(row.text, format!("✗ 1 command, 1 read · 1 failed · 0s  (click or {} expand)", tools_key_label()));
+        assert_eq!(row.text, format!("✗ 1 command, 1 read · 1 failed · 0.0s  (click or {} expand)", tools_key_label()));
     }
 
     #[test]
@@ -3889,7 +4240,7 @@ mod tests {
         let rows = t.snapshot(60, 10).rows;
         assert_eq!(
             rows.last().unwrap().text,
-            format!("✓ 1 command · 0s  (click or {} expand)", tools_key_label()),
+            format!("✓ 1 command · 0.0s  (click or {} expand)", tools_key_label()),
             "done: folded back to the green summary"
         );
     }
@@ -3903,7 +4254,7 @@ mod tests {
         t.tool_started("edit_file", "src/a.rs");
         t.tool_finished("edit_file", false, "not found", "not found");
         assert!(t.toggle_tools_expanded());
-        let snap = t.snapshot(60, 20);
+        let snap = t.snapshot(80, 20);
         let rows: Vec<(&str, bool, bool)> =
             snap.rows.iter().map(|r| (r.text.as_str(), r.continuation, r.output)).collect();
         assert_eq!(
@@ -3911,16 +4262,16 @@ mod tests {
             vec![
                 ("reply", false, false),
                 ("", true, false),
-                ("✓ bash  git status · 0s", false, false),
+                ("✓ bash  git status · 0.0s", false, false),
                 ("  M a.rs", true, true),
                 ("  M b.rs", true, true),
-                ("✗ edit_file  src/a.rs · 0s", false, false),
+                ("✗ edit_file  src/a.rs · 0.0s", false, false),
                 ("  not found", true, true),
             ]
         );
         assert_eq!(snap.rows[5].scope, Scope::ToolFail);
         assert!(!t.toggle_tools_expanded());
-        assert_eq!(t.snapshot(60, 20).rows.len(), 3, "collapsed again");
+        assert_eq!(t.snapshot(80, 20).rows.len(), 3, "collapsed again");
     }
 
     #[test]
@@ -4353,9 +4704,11 @@ mod tests {
         // Key hints are pinned to the bottom of the panel.
         assert_eq!(lines.len(), 30, "padded to the panel height: {lines:?}");
         let keys = lines.iter().position(|l| l == "keys").expect("keys label");
-        assert_eq!(keys, 30 - 7, "keys block ends on the last row: {lines:?}");
+        assert_eq!(keys, 30 - 9, "keys block ends on the last row: {lines:?}");
         assert!(lines[keys + 1].starts_with(" shift+tab") && lines[keys + 1].ends_with("permission"), "{lines:?}");
         assert!(lines[29].ends_with("interrupt"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.ends_with("queue")), "enter queues: {lines:?}");
+        assert!(lines.iter().any(|l| l.ends_with("steer now")), "ctrl+s steers: {lines:?}");
         assert!(lines.iter().any(|l| l.ends_with("expand tools")));
         assert!(sidebar_lines(&status, 24, 30, true).iter().any(|l| l.ends_with("collapse tools")));
         assert!(lines.iter().all(|l| display_width(l) <= 24));
@@ -4688,6 +5041,80 @@ mod tests {
     }
 
     #[test]
+    fn queue_is_fifo_and_reports_what_waits() {
+        let t = Transcript::new();
+        assert_eq!(t.queued_count(), 0);
+        assert!(t.take_next_queued().is_none());
+        t.push_queued("first".into());
+        t.push_queued("second".into());
+        t.push_queued("third".into());
+        assert_eq!(t.queued_count(), 3);
+        assert_eq!(t.queued_list(), vec!["first", "second", "third"]);
+        // The REPL pops one at a time, oldest first.
+        assert_eq!(t.take_next_queued().as_deref(), Some("first"));
+        assert_eq!(t.queued_count(), 2);
+        // `/queue drop` removes the one that would run last.
+        assert_eq!(t.drop_last_queued().as_deref(), Some("third"));
+        assert_eq!(t.clear_queue(), 1);
+        assert_eq!(t.queued_count(), 0);
+        assert_eq!(t.clear_queue(), 0, "clearing an empty queue says so");
+    }
+
+    #[test]
+    fn transcript_clear_drops_the_queue_too() {
+        let t = Transcript::new();
+        t.push_queued("doomed".into());
+        t.note_steer("also doomed");
+        t.clear();
+        assert_eq!(t.queued_count(), 0, "a clean screen starts with no queue");
+        assert_eq!(t.steer_pending(), 0);
+    }
+
+    #[test]
+    fn pending_strip_lists_queued_and_steer_lines() {
+        assert_eq!(pending_strip(0, 0, "", 60), "", "nothing waiting: no strip row");
+        let one = pending_strip(2, 0, "", 60);
+        assert!(one.contains("2 queued"), "{one}");
+        let both = pending_strip(1, 2, "use sqlite", 60);
+        assert!(both.contains("1 queued"), "{both}");
+        assert!(both.contains("2 to steer"), "{both}");
+        assert!(both.contains("use sqlite"), "{both}");
+        let narrow = pending_strip(9, 9, "a quite long steering instruction indeed", 20);
+        assert!(display_width(&narrow) <= 20, "strip clips to the box: {narrow}");
+    }
+
+    #[test]
+    fn note_steer_tracks_the_mailbox_until_the_agent_reads_it() {
+        let t = Transcript::new();
+        t.note_steer("focus on the parser");
+        assert_eq!(t.steer_pending(), 1);
+        assert_eq!(t.status().steer_preview, "focus on the parser");
+        t.clear_steer_pending();
+        assert_eq!(t.steer_pending(), 0);
+        assert_eq!(t.status().steer_preview, "");
+    }
+
+    #[test]
+    fn busy_submit_routes_enter_to_the_queue_and_ctrl_s_to_steer() {
+        assert_eq!(busy_submission("  ", false), None, "an empty line submits nothing");
+        assert_eq!(
+            busy_submission("  add tests \n", false),
+            Some(BusyAction::Queue("add tests".into()))
+        );
+        assert_eq!(
+            busy_submission("use sqlite", true),
+            Some(BusyAction::Steer("use sqlite".into()))
+        );
+    }
+
+    #[test]
+    fn queued_scope_has_its_own_gutter_label_and_colour() {
+        assert_eq!(Scope::Queued.label(), "queue");
+        assert_eq!(Scope::Queued.gutter(), "\u{231b}");
+        assert_eq!(Scope::Queued.sgr(), "1;35");
+    }
+
+    #[test]
     fn sidebar_lines_clip_to_width_and_height() {
         let status = Status {
             session: "cli:some-very-long-session-name".into(),
@@ -4703,6 +5130,49 @@ mod tests {
         assert!(lines.len() <= 5, "panel clipped to the requested height");
         for l in &lines {
             assert!(display_width(l) <= 10, "panel row {l:?} fits the interior width");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod elapsed_tests {
+    use super::*;
+
+    #[test]
+    fn sub_second_elapsed_is_not_masked_as_zero() {
+        // A green "0s" row right after a long "Thinking…" count reads as a
+        // broken timer; sub-second runs must show decimals instead.
+        assert_eq!(fmt_elapsed(std::time::Duration::from_millis(400)), "0.4s");
+        assert_eq!(fmt_elapsed(std::time::Duration::ZERO), "0.0s");
+        assert_eq!(fmt_elapsed(std::time::Duration::from_millis(1500)), "1s");
+        assert_eq!(fmt_elapsed(std::time::Duration::from_secs(26)), "26s");
+        assert_eq!(fmt_elapsed(std::time::Duration::from_secs(65)), "1m 05s");
+    }
+
+    #[test]
+    fn folded_tool_rows_keep_their_real_duration() {
+        let t = Transcript::new();
+        t.set_busy(true);
+        t.push("ok", Scope::User);
+        t.tool_started("bash", "cmd1");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        t.tool_finished("bash", true, "A", "A");
+        t.stream_text("Checking…\n");
+        t.advance();
+        t.tool_started("bash", "cmd2");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        t.tool_finished("bash", true, "B", "B");
+        t.set_busy(false);
+        let rows = t.snapshot(80, 30).rows;
+        let folds: Vec<String> = rows
+            .iter()
+            .filter(|r| r.text.contains("command"))
+            .map(|r| r.text.clone())
+            .collect();
+        assert_eq!(folds.len(), 2, "interleaved text splits the run: {folds:?}");
+        for f in &folds {
+            assert!(f.contains("1s"), "fold lost its duration: {f}");
         }
     }
 }

@@ -114,7 +114,7 @@ The entry owns url/key/dialect; a non-empty `base_url` or `api_key` in `[model]`
 
 | Permission | Behavior |
 |---|---|
-| `plan` | Planning only: `read_file` and `web_fetch` are allowed; writes, `edit_file`, `bash`, and MCP tools are denied. |
+| `plan` | Planning only: `read_file`, `web_fetch`, and **read-only** shell commands (`ls`, `cat`, `grep`, `find`, `git status/log/diff`, …) are allowed so the agent can gather facts. Writes, `edit_file`, mutating/unknown commands, and MCP tools are denied. |
 | `ask` | Ask before every write or access (`read_file`, `write_file`, `edit_file`, `bash`, `web_fetch`, MCP tools). A denied call returns a guardrail error to the model. |
 | `yolo` | No approval prompts for normal tools. A guardrail hit (secrets, database writes) is **asked, not auto-rejected** — see [Guardrail prompts](#guardrail-prompts). |
 
@@ -132,7 +132,13 @@ ask_default = "deny"    # what happens when nobody answers: deny | allow
 - Hard guardrails (every permission level, including `yolo`):
   - **Credentials:** never read, print, or exfiltrate credentials/secrets unless the user explicitly requested that credential. This covers `~/.ssh`, `~/.aws`, `.env*`, `~/.hx/config.toml`, `.netrc`, `.npmrc`, `.git-credentials`, cloud config paths, private-key files, secret env vars (`printenv`, `$..._TOKEN`, `$..._API_KEY`, etc.), and MCP inputs touching those paths. In `ask` you get an explicit warning prompt; in `yolo` the read is denied unless the user prompt names the credential (or asks with an explicit credential verb).
   - **Databases:** never write, update, delete, truncate, drop, or migrate a database. Database files (`.db`, `.sqlite`, `.sqlite3`, `.duckdb`, `.mdb`, …) cannot be written/edited; SQL mutations (`DROP`, `DELETE FROM`, `UPDATE ... SET`, `INSERT INTO`, `CREATE/ALTER TABLE`, `TRUNCATE`, `GRANT`, etc.), DB CLI scripts/stdin, Redis/Mongo writes, ORM migrations, and MCP database mutation tools are blocked at every permission level.
-- If no interactive approver is available (for example Telegram/Slack `hx serve`), `ask` prompts are denied. Set `[guardrails] mode = "yolo"` explicitly if a channel should run tools without approval; `tools.allow_shell_in_serve` still gates `bash`. `plan` stays read-only.
+- Credentials may always be *read* (in every permission, `plan` included),
+  but their values are redacted from `bash` / `read_file` output before the
+  model, the chat transcript, or the session store ever see them. PEM blocks,
+  known token prefixes (`sk-…`, `ghp_…`, `AKIA…`, JWTs), `user:pass@` URLs,
+  `Bearer …` headers and `key = value` pairs whose key names a secret
+  (`password`, `token`, `api_key`, `auth`, …) become `[redacted]`.
+- If no interactive approver is available (for example Telegram/Slack `hx serve`), `ask` prompts are denied. Set `[guardrails] mode = "yolo"` explicitly if a channel should run tools without approval; `tools.allow_shell_in_serve` still gates `bash`. `plan` stays read-only (read-only shell commands included).
 
 ## Images
 
@@ -180,7 +186,8 @@ expands calls to show each command or path and its output (up to 40 lines
 per call); click or press again to fold. Every step counts its
 time: the waiting row cycles verbs (`Thinking…`, `Pondering…`, …, one every
 3 s) beside a live `⠋ 12s` timer, and finished calls keep how long they took
-(`✓ 1 command · 6s`). The input box is
+(`✓ 1 command · 6s`; sub-second runs show decimals, `· 0.4s`, never a bare
+`0s`). The input box is
 multi-line: Enter sends, Shift+Enter (terminals with the kitty keyboard
 protocol), Alt+Enter or Ctrl-J insert a line break, and pasted text keeps its
 line breaks. ←/→ move the cursor, ↑/↓ move between input lines; on the
@@ -188,11 +195,32 @@ first/last line they recall older/newer submitted prompts (including a prompt
 whose tool approval was denied, so it can be resent), and on a one-line input
 with no history left they scroll the log. Home/End or Ctrl-A/Ctrl-E jump to
 the line start/end, and the box grows up to 8 rows before it scrolls. While
-the agent is working, `Esc` interrupts the running turn (cancelling the model
+the agent is working the input box **stays editable**: nothing is swallowed and
+nothing is disabled. `Enter` **queues** the message (it runs as its own turn
+after the current one), and `Ctrl+S` **steers** it into the turn in flight — the
+instruction is appended to the conversation at the agent's next round, so the
+work already done and the reply streamed so far are kept instead of discarded.
+While a turn runs, one strip above the box shows what is waiting
+(`⌛ 2 queued · 1 to steer (next: "use sqlite")`), a queued message gets its own
+`queue` row in the log, and a steered one appears as a `you` row the moment the
+agent reads it. `Esc` still interrupts the running turn (cancelling the model
 request and signalling a running shell); pressing `Esc` a second time while it
-is still stopping force-stops the process group. On a pipe or non-terminal
+is still stopping force-stops the process group. `Ctrl+C` on an empty draft does
+the same; with text typed it just discards the draft. On a pipe or non-terminal
 stdout it degrades to plain lines, so `hx chat | tee log.txt` and CI keep
 working.
+
+Two commands cover the same ground from the keyboard:
+
+- `/queue [show|clear|drop]` — inspect what is waiting behind the turn,
+  drop the next one, or empty the list. Queued prompts always run before the
+  input box is read again, strictly one at a time, oldest first.
+- `/steer <text>` — the typed form of `Ctrl+S`. With no turn running it is
+  simply sent as a prompt.
+
+Switching or clearing the session (`/new`, `/clear`, `/session`) drops the
+queue along with the transcript, and `/quit` reports what it dropped, so a
+message can never leak into another session.
 
 ### Status panel
 
