@@ -1,3 +1,4 @@
+use crate::cancel::Cancel;
 use crate::guard::{self, Approver, Decision, PermissionMode};
 use crate::model::{estimate_tokens, Message, Part, Request, Role, StreamEvent, Usage};
 use crate::provider::Provider;
@@ -14,6 +15,9 @@ pub struct Agent {
     tools: ToolRegistry,
     allow_shell: bool,
     mode: PermissionMode,
+    /// Timeout policy for guardrail approval prompts (the actions that used
+    /// to be automatic denials). Applied in `run_turn`.
+    guard_timeout: guard::ApprovalTimeout,
     max_steps: usize,
     max_tokens: u32,
     context_budget: usize,
@@ -24,6 +28,11 @@ pub struct Agent {
     compact_threshold: f64,
     /// How many recent messages survive a compaction untouched.
     compact_keep_recent: usize,
+    /// Derive a one-line session title from the new summary on each
+    /// compaction.
+    auto_title: bool,
+    /// Cooperative cancellation for the interactive Esc shortcut.
+    cancel: Cancel,
 }
 
 /// One-line summary of what a tool call does, shown next to its name in the
@@ -60,6 +69,10 @@ pub enum AgentEvent {
     ContextUpdate { used: usize },
     /// Non-fatal notice for the user (step limit reached, reply truncated, ...).
     Warning(String),
+    /// A one-line session title derived from the conversation (emitted after a
+    /// compaction summarises the earlier turns). The engine persists it; renderers
+    /// may repaint the header from it.
+    Title(String),
 }
 
 #[derive(Debug)]
@@ -98,6 +111,9 @@ impl Agent {
         max_tokens: u32,
         context_budget: usize,
     ) -> Self {
+        let cancel = Cancel::new();
+        let mut tools = tools;
+        tools.set_cancel(cancel.clone());
         Agent {
             provider,
             model,
@@ -105,6 +121,7 @@ impl Agent {
             tools,
             allow_shell,
             mode: PermissionMode::Plan,
+            guard_timeout: guard::ApprovalTimeout::default(),
             max_steps,
             max_tokens,
             context_budget,
@@ -112,6 +129,24 @@ impl Agent {
             auto_compact: true,
             compact_threshold: 0.8,
             compact_keep_recent: 6,
+            auto_title: true,
+            cancel,
+        }
+    }
+
+    /// Arm cancellation for this agent (the interactive Esc shortcut, or a
+    /// one-shot compactor/titler that should stop on Esc too).
+    pub fn with_cancel(mut self, cancel: Cancel) -> Self {
+        self.cancel = cancel.clone();
+        self.tools.set_cancel(cancel);
+        self
+    }
+
+    fn check_cancel(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            Err(self.cancel.error())
+        } else {
+            Ok(())
         }
     }
 
@@ -123,8 +158,31 @@ impl Agent {
         self
     }
 
+    /// Derive/rewrite a one-line session title from the conversation summary
+    /// after each compaction (see the `AgentEvent::Title` it emits).
+    pub fn with_auto_title(mut self, enabled: bool) -> Self {
+        self.auto_title = enabled;
+        self
+    }
+
+    /// A short human-readable title for the conversation so far, derived by the
+    /// model. Used by `hx title --auto` and the auto-titling on compaction.
+    pub async fn propose_title(&self, messages: &[Message]) -> Option<String> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => None,
+            title = self.title_for(messages) => title,
+        }
+    }
+
     pub fn with_mode(mut self, mode: PermissionMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Set the guardrail approval timeout (see `[guardrails]` in the config).
+    pub fn with_guard_timeout(mut self, timeout: guard::ApprovalTimeout) -> Self {
+        self.guard_timeout = timeout;
         self
     }
 
@@ -196,6 +254,7 @@ impl Agent {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         force: bool,
     ) -> Result<bool> {
+        self.check_cancel()?;
         if !force {
             if !self.auto_compact {
                 return Ok(false);
@@ -221,15 +280,22 @@ impl Agent {
             0
         };
         let split = history.len() - keep;
+        // Keep the original history intact until the summary arrives: an
+        // Esc-interrupted summariser must not drop the recent tail.
         let older: Vec<Message> = history[..split].to_vec();
-        let recent = history.split_off(split);
+        let recent: Vec<Message> = history[split..].to_vec();
         emit(AgentEvent::Warning(if force {
             format!("compacting {split} older messages into a summary")
         } else {
             format!("context at {pct}% of the budget — compacting {split} older messages")
         }));
 
-        match self.summarize(&older).await {
+        let summary = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(self.cancel.error()),
+            summary = self.summarize(&older) => summary,
+        };
+        match summary {
             Some(summary) if !summary.trim().is_empty() => {
                 let mut compacted = Vec::new();
                 compacted.push(Message {
@@ -240,6 +306,18 @@ impl Agent {
                 compacted.extend(recent);
                 *history = compacted;
                 emit(AgentEvent::ContextUpdate { used: self.estimate_used(history) });
+                // Re/derive a one-line session title from the fresh summary the
+                // agent just wrote, so the conversation can be retitled by hx.
+                if self.auto_title {
+                    let title = tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => return Err(self.cancel.error()),
+                        title = self.title_for(history) => title,
+                    };
+                    if let Some(t) = title {
+                        emit(AgentEvent::Title(t));
+                    }
+                }
                 Ok(true)
             }
             _ => {
@@ -301,6 +379,47 @@ impl Agent {
         estimate_tokens(history) + estimate_tokens(&[Message::user_text(self.system.as_str())])
     }
 
+    /// Ask the model for a short human-readable session title from the
+    /// conversation so far (typically a `[conversation summary]` + recent
+    /// messages, right after a compaction). Empty/failed → None.
+    async fn title_for(&self, messages: &[Message]) -> Option<String> {
+        let transcript = render_transcript(messages);
+        if transcript.trim().is_empty() {
+            return None;
+        }
+        let system = "Give this conversation a title. Read the transcript (which may start \
+                      with a conversation summary of earlier turns) and return one line: a \
+                      short, specific noun phrase, at most 12 words, no quotes, no trailing \
+                      period, no preamble.";
+        let req = Request {
+            model: self.model.clone(),
+            system: system.to_string(),
+            messages: vec![Message::user_text(transcript)],
+            tools: Vec::new(),
+            max_tokens: 64,
+        };
+        let mut stream = self.provider.stream(req);
+        let mut buf = String::new();
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Ok(StreamEvent::Text(t)) => buf.push_str(&t),
+                Ok(StreamEvent::Done(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+        let buf = buf
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .trim_matches(|c| c == '"' || c == '\u{201c}' || c == '\u{201d}');
+        if buf.is_empty() {
+            None
+        } else {
+            Some(buf.to_string())
+        }
+    }
+
     async fn run_turn(
         &self,
         history: &mut Vec<Message>,
@@ -322,10 +441,12 @@ impl Agent {
         // a local estimate before each provider round, and the count the
         // provider actually charged as soon as a round reports it.
         for step in 0..self.max_steps.max(1) {
+            self.check_cancel()?;
             steps = step + 1;
             // Keep the context inside the budget: summarise the older part
             // first, and only drop old tool output when that is not enough.
             self.compact_if_needed(history, emit).await?;
+            self.check_cancel()?;
             prune_history(history, self.context_budget);
             prune_images(history, self.image_history_keep);
             // The history may just have shrunk (compaction/pruning); let the
@@ -337,6 +458,7 @@ impl Agent {
             }
             let (mut assistant_parts, round_usage, round_truncated) =
                 self.request_round(history.as_slice(), specs, emit).await?;
+            self.check_cancel()?;
             usage.add(&round_usage);
             if round_truncated {
                 truncated = true;
@@ -377,32 +499,83 @@ impl Agent {
             // execute tools
             let mut results: Vec<Part> = Vec::new();
             for p in &assistant_parts {
+                self.check_cancel()?;
                 let Part::ToolUse { id, name, input } = p else { continue };
                 emit(AgentEvent::ToolStart { name: name.clone(), detail: tool_detail(name, input) });
-                let res = match guard::check(self.mode, &self.tools.workdir, name, input, user_input) {
+                let res = match guard::check(
+                    self.mode,
+                    &self.tools.workdir,
+                    name,
+                    input,
+                    user_input,
+                    self.guard_timeout,
+                ) {
                     Decision::Allow => self.tools.execute(name, input, self.allow_shell).await,
                     Decision::Deny(reason) => ToolResult {
                         content: format!("guardrail: {reason}"),
                         is_error: true,
                     },
                     Decision::Ask(req) => {
+                        // A guardrail prompt is bounded: if nobody answers
+                        // within `[guardrails] ask_timeout_secs`, the
+                        // configured `ask_default` decides. Ordinary
+                        // permission asks keep waiting for the user.
+                        let mut timed_out = false;
                         let approved = match approver {
-                            Some(approver) => approver(req.clone()).await,
-                            None => false,
+                            Some(approver) => {
+                                let fut = approver(req.clone());
+                                if req.guardrail && req.timeout_secs > 0 {
+                                    tokio::select! {
+                                        approved = fut => approved,
+                                        _ = tokio::time::sleep(
+                                            std::time::Duration::from_secs(req.timeout_secs)
+                                        ) => {
+                                            timed_out = true;
+                                            req.default_allow
+                                        }
+                                    }
+                                } else {
+                                    fut.await
+                                }
+                            }
+                            // Non-interactive (e.g. `hx serve`): nobody to ask,
+                            // so a guardrail hit takes the configured default.
+                            None => {
+                                if req.guardrail {
+                                    req.default_allow
+                                } else {
+                                    false
+                                }
+                            }
                         };
                         if approved {
                             self.tools.execute(name, input, self.allow_shell).await
                         } else {
                             let what = if req.credential { "credential access" } else { "tool access" };
-                            ToolResult {
-                                content: format!(
+                            let content = if req.guardrail {
+                                let tail = if timed_out {
+                                    format!(
+                                        " (no answer within {}s, so the configured ask_default denied it)",
+                                        req.timeout_secs
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                format!(
+                                    "guardrail: {what} for `{name}` was denied{tail}. Do not retry it or work around it; tell the user what was blocked and let them re-run with approval."
+                                )
+                            } else {
+                                format!(
                                     "guardrail: {what} for `{name}` was not approved (ask permission). Ask the user to approve it, or to switch to yolo permission (`/permissions yolo` in chat, `--mode yolo` on the command line)."
-                                ),
-                                is_error: true,
-                            }
+                                )
+                            };
+                            ToolResult { content, is_error: true }
                         }
                     }
                 };
+                if self.cancel.is_cancelled() {
+                    return Err(self.cancel.error());
+                }
                 let preview = crate::tools::clip(&res.content, 160).replace('\n', " ");
                 let output = crate::tools::clip(&res.content, 4000);
                 emit(AgentEvent::ToolEnd { name: name.clone(), ok: !res.is_error, preview, output });
@@ -411,6 +584,7 @@ impl Agent {
             history.push(Message { role: Role::User, parts: results });
         }
         if !finished {
+            self.check_cancel()?;
             // Tool-round budget exhausted: ask for one final summary with tools disabled.
             step_limit_hit = true;
             emit(AgentEvent::Warning(format!(
@@ -442,10 +616,17 @@ impl Agent {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<(Vec<Part>, Usage, bool)> {
         let allow_tools = !tool_specs.is_empty();
+        // Tool definitions ride along in the request but not in the local
+        // estimate; count them so a plausible provider number is not
+        // mistaken for an inflated one.
+        let specs_tokens = tool_specs
+            .iter()
+            .map(|s| (s.name.len() + s.description.len() + s.schema.to_string().len()) / 4)
+            .sum::<usize>();
         let req = Request {
             model: self.model.clone(),
             system: self.system.clone(),
-            messages: history.to_vec(),
+            messages: repair_tool_pairs(history),
             tools: tool_specs,
             max_tokens: self.max_tokens,
         };
@@ -473,7 +654,12 @@ impl Agent {
             emit(AgentEvent::ContextUpdate { used });
         };
         loop {
-            match stream.next().await {
+            let next = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(self.cancel.error()),
+                next = stream.next() => next,
+            };
+            match next {
                 Some(Ok(StreamEvent::Text(t))) => {
                     text_buf.push_str(&t);
                     streamed += t.chars().count() / 4;
@@ -488,7 +674,7 @@ impl Agent {
                 // The provider's own count for this round: prompt tokens are the
                 // window as it stands, output is what has been written so far.
                 Some(Ok(StreamEvent::Usage { prompt, output })) => {
-                    reported = Some((prompt + output) as usize);
+                    reported = Some(window_or_local(base, streamed, specs_tokens, prompt, output));
                     push(emit, reported.unwrap(), true);
                 }
                 Some(Ok(StreamEvent::Truncated)) => truncated = true,
@@ -497,7 +683,7 @@ impl Agent {
                     if let Some(reported) = reported {
                         push(emit, reported, true);
                     } else if u.input + u.output > 0 {
-                        push(emit, (u.input + u.output) as usize, true);
+                        push(emit, window_or_local(base, streamed, specs_tokens, u.input, u.output), true);
                     } else {
                         push(emit, base + streamed, true);
                     }
@@ -521,6 +707,24 @@ impl Agent {
             assistant_parts.insert(0, Part::Text { text: text_buf });
         }
         Ok((assistant_parts, usage, truncated))
+    }
+}
+
+/// The context window as the provider counts it (`prompt + output`), unless
+/// that is implausibly far above the local estimate of the same request
+/// (system + history + tool defs + streamed reply). The provider's number is
+/// normally trusted (it beats the char/4 estimate); some proxies, however,
+/// report cumulative session totals or fold cached tokens into the prompt,
+/// and following those makes the meter jump to 100% at the end of a round
+/// and drop back when the turn resyncs. Anything more than 8x the local
+/// estimate is dropped as inflated.
+fn window_or_local(base: usize, streamed: usize, specs_tokens: usize, prompt: u64, output: u64) -> usize {
+    let reported = (prompt + output) as usize;
+    let local = base + streamed + specs_tokens;
+    if reported > local.saturating_mul(8).saturating_add(8_192) {
+        local
+    } else {
+        reported
     }
 }
 
@@ -570,6 +774,62 @@ pub fn prune_images(history: &mut [Message], keep: usize) {
             }
         }
     }
+}
+
+/// Make the history acceptable to providers that pair tool calls strictly
+/// (Anthropic: every `tool_result` must answer a `tool_use` in the message
+/// right before it, and every `tool_use` needs its result). Orphans are
+/// dropped from the copy that is sent; a message left empty is dropped too.
+/// A history damaged by an earlier bug (or a cut-off turn) stays usable
+/// instead of failing every request with a 400.
+pub fn repair_tool_pairs(history: &[Message]) -> Vec<Message> {
+    use std::collections::HashSet;
+    let ids_of = |m: &Message, uses: bool| -> HashSet<String> {
+        m.parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::ToolUse { id, .. } if uses => Some(id.clone()),
+                Part::ToolResult { id, .. } if !uses => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut out: Vec<Message> = Vec::with_capacity(history.len());
+    for (i, m) in history.iter().enumerate() {
+        let mut m = m.clone();
+        match m.role {
+            Role::User => {
+                // Results must answer a call in the previous (kept) message.
+                let calls = out
+                    .last()
+                    .filter(|p| p.role == Role::Assistant)
+                    .map(|p| ids_of(p, true))
+                    .unwrap_or_default();
+                m.parts.retain(|p| match p {
+                    Part::ToolResult { id, .. } => calls.contains(id),
+                    _ => true,
+                });
+            }
+            Role::Assistant => {
+                // Calls must be answered by the next message.
+                let answered = history
+                    .get(i + 1)
+                    .filter(|n| n.role == Role::User)
+                    .map(|n| ids_of(n, false))
+                    .unwrap_or_default();
+                let last = i + 1 == history.len();
+                m.parts.retain(|p| match p {
+                    // The final message may hold calls still being executed.
+                    Part::ToolUse { id, .. } => last || answered.contains(id),
+                    _ => true,
+                });
+            }
+        }
+        if !m.parts.is_empty() {
+            out.push(m);
+        }
+    }
+    out
 }
 
 /// Cheap local context pruning: collapse old tool results first (no LLM call).
@@ -651,6 +911,14 @@ mod tests {
             self.calls.lock().unwrap().push(req);
             let events = self.rounds.lock().unwrap().pop_front().unwrap_or_default();
             Box::pin(futures_util::stream::iter(events))
+        }
+    }
+
+    struct PendingProvider;
+
+    impl Provider for PendingProvider {
+        fn stream(&self, _req: Request) -> crate::provider::EventStream {
+            Box::pin(futures_util::stream::pending())
         }
     }
 
@@ -945,6 +1213,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guardrail_prompt_timeout_denies_by_default() {
+        let dir = std::env::temp_dir().join(format!("hx-guard-to-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1").unwrap();
+        let tools = ToolRegistry::new(
+            vec!["read_file".into()],
+            dir.clone(),
+            crate::config::Limits::default(),
+        );
+        let provider = Arc::new(MockProvider::new(vec![
+            vec![
+                StreamEvent::ToolUse {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({"path": ".env"}),
+                },
+                StreamEvent::Done(Usage::default()),
+            ],
+            vec![StreamEvent::Text("done".into()), StreamEvent::Done(Usage::default())],
+        ]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 2, 100, 80_000)
+            .with_mode(PermissionMode::FullAccess)
+            .with_guard_timeout(guard::ApprovalTimeout { secs: 1, default_allow: false });
+        // An approver that never answers.
+        let slow: Approver = Arc::new(|_req| Box::pin(async { tokio::time::sleep(std::time::Duration::from_secs(30)).await; true }));
+        let mut history = Vec::new();
+        agent
+            .turn_with(&mut history, "summarise the repo config", &mut |_| {}, Some(&slow))
+            .await
+            .unwrap();
+        let denied = history.iter().any(|m| m.parts.iter().any(|p| matches!(
+            p,
+            Part::ToolResult { content, is_error: true, .. }
+                if content.contains("guardrail") && content.contains("no answer within 1s")
+        )));
+        assert!(denied, "an unanswered guardrail prompt must deny by default");
+        let allowed = history.iter().any(|m| m.parts.iter().any(|p| matches!(
+            p,
+            Part::ToolResult { content, is_error: false, .. } if content.contains("SECRET=1")
+        )));
+        assert!(!allowed, "the guarded read must not have run without approval");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guardrail_prompt_timeout_applies_ask_default_allow() {
+        let dir = std::env::temp_dir().join(format!("hx-guard-ta-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1").unwrap();
+        let tools = ToolRegistry::new(
+            vec!["read_file".into()],
+            dir.clone(),
+            crate::config::Limits::default(),
+        );
+        let provider = Arc::new(MockProvider::new(vec![
+            vec![
+                StreamEvent::ToolUse {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({"path": ".env"}),
+                },
+                StreamEvent::Done(Usage::default()),
+            ],
+            vec![StreamEvent::Text("done".into()), StreamEvent::Done(Usage::default())],
+        ]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 2, 100, 80_000)
+            .with_mode(PermissionMode::FullAccess)
+            .with_guard_timeout(guard::ApprovalTimeout { secs: 1, default_allow: true });
+        let slow: Approver = Arc::new(|_req| Box::pin(async { tokio::time::sleep(std::time::Duration::from_secs(30)).await; false }));
+        let mut history = Vec::new();
+        agent
+            .turn_with(&mut history, "summarise the repo config", &mut |_| {}, Some(&slow))
+            .await
+            .unwrap();
+        // ask_default = allow => the file is read even though nobody answered.
+        let read = history.iter().any(|m| m.parts.iter().any(|p| matches!(
+            p,
+            Part::ToolResult { content, is_error: false, .. } if content.contains("SECRET=1")
+        )));
+        assert!(read, "ask_default=allow must run the guarded action on timeout");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_drops_orphan_tool_results_and_unanswered_calls() {
+        let use_ = |id: &str| Part::ToolUse { id: id.into(), name: "bash".into(), input: serde_json::json!({}) };
+        let res = |id: &str| Part::ToolResult { id: id.into(), content: "ok".into(), is_error: false };
+        let history = vec![
+            Message::user_text("hi"),
+            Message { role: Role::Assistant, parts: vec![Part::Text { text: "asking".into() }] },
+            // orphan: the call that produced it was lost
+            Message { role: Role::User, parts: vec![res("lost")] },
+            Message { role: Role::Assistant, parts: vec![use_("a"), use_("b")] },
+            Message { role: Role::User, parts: vec![res("a")] },
+            Message { role: Role::Assistant, parts: vec![use_("c")] },
+        ];
+        let fixed = repair_tool_pairs(&history);
+        assert_eq!(fixed.len(), 5, "the message holding only the orphan result is dropped");
+        let ids: Vec<Vec<String>> = fixed
+            .iter()
+            .map(|m| {
+                m.parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        Part::ToolUse { id, .. } | Part::ToolResult { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(ids[2], vec!["a"], "unanswered call b dropped");
+        assert_eq!(ids[3], vec!["a"]);
+        assert_eq!(ids[4], vec!["c"], "calls in the last message are kept");
+    }
+
+    #[tokio::test]
     async fn compact_now_ignores_threshold_and_auto_flag() {
         let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
         let provider = Arc::new(MockProvider::new(vec![vec![
@@ -1031,6 +1415,41 @@ mod tests {
         assert_eq!(*used.last().unwrap(), 5000 + 120, "final meter must use the provider usage");
     }
 
+    #[test]
+    fn window_or_local_trusts_reports_in_range_and_drops_inflated_ones() {
+        // A provider count near the local estimate wins (it is the real one).
+        assert_eq!(window_or_local(10_000, 500, 2_000, 12_000, 800), 12_800);
+        // A cumulative session total (millions against a 17k window) is dropped.
+        assert_eq!(window_or_local(17_000, 0, 0, 9_200_000, 10_000), 17_000);
+    }
+
+    #[tokio::test]
+    async fn inflated_provider_usage_does_not_spike_the_meter() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let provider = Arc::new(MockProvider::new(vec![vec![
+            StreamEvent::Text("short reply".into()),
+            // Proxy reporting a cumulative total rather than this round's window.
+            StreamEvent::Usage { prompt: 5_000_000, output: 40_000 },
+            StreamEvent::Done(Usage::default()),
+        ]]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 1, 100, 80_000);
+        let mut history = vec![Message::user_text("hi")];
+        let mut used: Vec<usize> = Vec::new();
+        agent
+            .turn(&mut history, "hi", &mut |ev| {
+                if let AgentEvent::ContextUpdate { used: u } = ev {
+                    used.push(u);
+                }
+            })
+            .await
+            .unwrap();
+        let local = agent.estimate_used(&history);
+        assert!(
+            used.iter().all(|u| *u <= local + 8_192),
+            "the meter must stay near the local estimate, got {used:?} vs local {local}"
+        );
+    }
+
     #[tokio::test]
     async fn context_update_after_compaction_reflects_shrunk_history() {
         let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
@@ -1057,5 +1476,44 @@ mod tests {
         let after = agent.estimate_used(&history);
         assert_eq!(updates, vec![after], "compaction must refresh the meter");
         assert!(after < before, "compaction must shrink the meter: {before} -> {after}");
+    }
+
+    #[tokio::test]
+    async fn cancel_during_provider_stream_interrupts_the_turn() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let cancel = Cancel::new();
+        let agent = Agent::new(Arc::new(PendingProvider), "m".into(), "sys".into(), tools, false, 2, 100, 80_000)
+            .with_cancel(cancel.clone());
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            trigger.interrupt();
+        });
+        let mut history = Vec::new();
+        let started = Instant::now();
+        let err = agent.turn(&mut history, "hi", &mut |_| {}).await.unwrap_err();
+        assert_eq!(err.to_string(), crate::cancel::INTERRUPTED);
+        assert!(started.elapsed() < Duration::from_secs(2), "cancel must not wait for the stream");
+    }
+
+    #[tokio::test]
+    async fn cancel_during_compaction_keeps_history_intact() {
+        let tools = ToolRegistry::new(Vec::new(), std::env::temp_dir(), crate::config::Limits::default());
+        let cancel = Cancel::new();
+        let agent = Agent::new(Arc::new(PendingProvider), "m".into(), "sys".into(), tools, false, 2, 100, 80_000)
+            .with_cancel(cancel.clone())
+            .with_auto_compact(true, 0.8, 2);
+        let mut history: Vec<Message> =
+            (0..5).map(|i| Message::user_text(format!("msg {i}"))).collect();
+        let snapshot: Vec<String> = history.iter().map(|m| serde_json::to_string(m).unwrap()).collect();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            trigger.interrupt();
+        });
+        let err = agent.compact_now(&mut history, &mut |_| {}).await.unwrap_err();
+        assert_eq!(err.to_string(), crate::cancel::INTERRUPTED);
+        let after: Vec<String> = history.iter().map(|m| serde_json::to_string(m).unwrap()).collect();
+        assert_eq!(after, snapshot, "an interrupted compaction must not drop messages");
     }
 }

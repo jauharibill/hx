@@ -6,7 +6,7 @@ use crate::guard::{self, PermissionMode};
 use crate::connect::{self, Prompter};
 use crate::model::Part;
 use crate::tui::Scope;
-use crate::tui::display_width;
+use crate::tui::{display_width, truncate_display};
 use crate::{setup, update};
 use anyhow::Result;
 use std::io::{IsTerminal, Write};
@@ -15,6 +15,15 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 
 type LineReader = Lines<BufReader<Stdin>>;
+
+/// `live.title` (the window header) and `status.session` (the panel row) both
+/// show the session: the key, and a title when one is set or auto-derived.
+fn session_label(key: &str, title: Option<&str>) -> String {
+    match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{key} — {t}"),
+        None => key.to_string(),
+    }
+}
 
 /// Start the REPL.
 ///
@@ -71,29 +80,41 @@ pub async fn run(
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     // Full-screen log box when attached to a terminal; plain lines when piped/CI.
     let transcript = crate::tui::Transcript::new();
-    let title = format!("hx chat · {key}");
-    let live = if std::io::stdout().is_terminal() {
-        Some(crate::tui::Live::start(transcript.clone(), color, title)?)
-    } else {
-        None
-    };
-    let mut repl = Repl {
+    let repl0 = Repl {
         engine,
         lines: Arc::new(tokio::sync::Mutex::new(BufReader::new(tokio::io::stdin()).lines())),
         key: key.clone(),
         // A chat opened by a bare `hx chat` may be discarded on exit when it is
         // still empty; `/new` adds the fresh keys it hands out to the same list.
-        disposable: if fresh { vec![key] } else { Vec::new() },
+        disposable: if fresh { vec![key.clone()] } else { Vec::new() },
         current,
         color,
         pending_images: Vec::new(),
         pending_names: Vec::new(),
         transcript,
-        live,
+        live: None,
         remembered: stored,
         health: None,
         stamp: 0,
+        title: None,
     };
+    let title = {
+        let store = repl0.engine.store.lock().await;
+        store.title(&repl0.key).ok().flatten()
+    };
+    let repl = Repl { title, ..repl0 };
+    let live = if std::io::stdout().is_terminal() {
+        Some(
+            crate::tui::Live::start(
+                repl.transcript.clone(),
+                color,
+                format!("hx chat · {}", session_label(&repl.key, repl.title.as_deref())),
+            )?,
+        )
+    } else {
+        None
+    };
+    let mut repl = Repl { live, ..repl };
     repl.banner();
     repl.health = spawn_mcp_health(&repl.engine, repl.transcript.clone());
     repl.stamp = repl.engine.fingerprint();
@@ -215,6 +236,9 @@ struct Repl {
     /// `Engine::fingerprint` at the last (re)load; a change before a turn
     /// triggers an automatic reload.
     stamp: u64,
+    /// The session's own title, set by `/title`, by `hx title`, or auto-derived
+    /// from the conversation summary on compaction. Shown in the header/panel.
+    title: Option<String>,
 }
 
 impl Repl {
@@ -475,6 +499,7 @@ impl Repl {
             "new" => self.new_session(arg).await?,
             "clear" | "reset" => self.reset_session().await?,
             "stats" => self.show_stats().await?,
+            "title" => self.handle_title(arg).await?,
             "compact" => self.compact().await,
             "autocompact" | "auto-compact" => self.autocompact(arg),
             "status" | "doctor" => self.print_status().await,
@@ -553,6 +578,81 @@ impl Repl {
                 Err(e) => self.say(format!("preset  : {} (error: {e})", p.name)),
             }
         }
+    }
+
+    /// `/title [auto|clear|<text>]` — show or set this session's title.
+    ///
+    /// The model rewrites the title from the conversation summary, so hx itself
+    /// can retitle the session (a plain string is stored verbatim instead).
+    async fn handle_title(&mut self, arg: &str) -> Result<()> {
+        let arg = arg.trim();
+        let key = self.key.clone();
+        let current = self.current.clone();
+        let res: Result<()> = match arg {
+            "" => {
+                let store = self.engine.store.lock().await;
+                let t = store.title(&key)?.unwrap_or_default();
+                drop(store);
+                if t.is_empty() {
+                    self.say_scoped("no title yet — /title auto to derive one, or /title <text>", Scope::System);
+                } else {
+                    self.say_scoped(format!("title: {t}"), Scope::System);
+                }
+                Ok(())
+            }
+            "clear" | "none" => {
+                let mut store = self.engine.store.lock().await;
+                store.set_title(&key, "")?;
+                drop(store);
+                self.title = None;
+                self.refresh_title();
+                self.say_scoped("title cleared", Scope::System);
+                Ok(())
+            }
+            "auto" => {
+                self.say_scoped("deriving a title from the conversation…", Scope::System);
+                let res = if let Some(live) = self.live.as_mut() {
+                    live.run_turn(|_a, cancel| async {
+                        self.engine
+                            .auto_title_session_with_cancel(&key, &current, cancel)
+                            .await
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e))
+                } else {
+                    self.engine.auto_title_session(&key, &current).await
+                };
+                match res {
+                    Ok(Some(t)) => {
+                        self.title = Some(t.clone());
+                        self.refresh_title();
+                        self.say_scoped(format!("session titled: {t}"), Scope::System);
+                    }
+                    Ok(None) => {
+                        self.say_scoped("nothing to title yet (no messages, or the model gave no title)", Scope::System);
+                    }
+                    Err(e) => {
+                        if let Some(msg) = crate::cancel::message(&e) {
+                            self.say_scoped(msg.to_string(), Scope::System);
+                        } else {
+                            self.say_scoped(format!("auto-title failed: {e:#}"), Scope::Error);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            text => {
+                let mut store = self.engine.store.lock().await;
+                store.set_title(&key, text)?;
+                drop(store);
+                self.title = Some(text.to_string());
+                self.refresh_title();
+                self.say_scoped(format!("session titled: {text}"), Scope::System);
+                Ok(())
+            }
+        };
+        res?;
+        Ok(())
     }
 
     /// `/permissions` — with no argument, offer the permissions in a picker.
@@ -912,23 +1012,34 @@ impl Repl {
         let key = self.key.clone();
         let result = if let Some(live) = self.live.as_mut() {
             // Keep the spinner running while the model writes the summary.
-            live.run_turn(|_approver| async { self.engine.compact_session_resolved(&key, &current).await })
-                .await
-                .unwrap_or_else(|e| Err(e))
+            live.run_turn(|_approver, cancel| async {
+                self.engine
+                    .compact_session_resolved_with_cancel(&key, &current, cancel)
+                    .await
+            })
+            .await
+            .unwrap_or_else(|e| Err(e))
         } else {
             self.engine.compact_session_resolved(&key, &current).await
         };
         match result {
-            Ok(r) if r.compacted => self.say_scoped(
-                format!(
-                    "compacted · {} → {} messages · ~{} → ~{} tokens",
-                    r.before,
-                    r.after,
-                    fmt_count(r.tokens_before as i64),
-                    fmt_count(r.tokens_after as i64)
-                ),
-                Scope::System,
-            ),
+            Ok(r) if r.compacted => {
+                self.say_scoped(
+                    format!(
+                        "compacted · {} → {} messages · ~{} → ~{} tokens",
+                        r.before,
+                        r.after,
+                        fmt_count(r.tokens_before as i64),
+                        fmt_count(r.tokens_after as i64)
+                    ),
+                    Scope::System,
+                );
+                if let Some(t) = r.titled {
+                    self.say_scoped(format!("session titled: {t}"), Scope::System);
+                    self.title = Some(t);
+                    self.refresh_title();
+                }
+            }
             Ok(r) => self.say_scoped(
                 format!(
                     "nothing to compact ({} messages; the last {} are always kept)",
@@ -936,7 +1047,13 @@ impl Repl {
                 ),
                 Scope::System,
             ),
-            Err(e) => self.say_scoped(format!("compact failed: {e:#}"), Scope::Error),
+            Err(e) => {
+                if let Some(msg) = crate::cancel::message(&e) {
+                    self.say_scoped(msg.to_string(), Scope::System);
+                } else {
+                    self.say_scoped(format!("compact failed: {e:#}"), Scope::Error);
+                }
+            }
         }
         // The stored history changed size, so the panel meter must follow.
         self.sync_context().await;
@@ -1043,18 +1160,34 @@ impl Repl {
 
     /// Repaint the window title after a session or model change.
     fn refresh_title(&mut self) {
+        let label = self.label();
         if let Some(live) = self.live.as_mut() {
-            let title = format!("hx chat · {}", self.key);
-            live.set_title(title);
+            live.set_title(format!("hx chat · {label}"));
             self.sync_location();
         }
     }
 
-    /// Push the working directory + current session key into the side panel's
-    /// "session" and "folder" sections.
+    /// The session line as shown to the user: the key, and the title when one
+    /// is set — `key — title`, or just the key while untitled.
+    fn label(&self) -> String {
+        session_label(&self.key, self.title.as_deref())
+    }
+
+    /// ` — {title}` when the session has a title, otherwise empty — for
+    /// messages that already print the key.
+    fn title_label(&self) -> String {
+        match self.title.as_deref() {
+            Some(t) if !t.trim().is_empty() => format!(" — {t}"),
+            _ => String::new(),
+        }
+    }
+
+    /// Push the working directory + current session (key and title) into the
+    /// side panel's "session" and "folder" sections.
     fn sync_location(&self) {
         let dir = self.engine.workdir.display().to_string();
-        self.transcript.set_location(&dir, &self.key);
+        self.transcript
+            .set_location(&dir, &session_label(&self.key, self.title.as_deref()));
     }
 
     /// Point the REPL at another session key and refresh the UI. Each session
@@ -1088,8 +1221,14 @@ impl Repl {
         }
         let previous = std::mem::replace(&mut self.key, key);
         self.remembered = crate::config::load_session_settings(&self.key);
+        self.title = {
+            let store = self.engine.store.lock().await;
+            store.title(&self.key).ok().flatten()
+        };
         self.pending_images.clear();
         self.pending_names.clear();
+        // The last prompt's cache/speed belonged to the session being left.
+        self.transcript.clear_turn_stats();
         self.apply_remembered();
         self.sync_context().await;
         self.refresh_title();
@@ -1103,15 +1242,13 @@ impl Repl {
         if !announce {
             return Ok(messages);
         }
+        let label = self.label();
         if messages == 0 && previous == self.key {
-            self.say(format!("session → {} (empty — send a message to start it)", self.key));
+            self.say(format!("session → {label} (empty — send a message to start it)"));
         } else if messages == 0 {
-            self.say(format!("session → {} (new, was {})", self.key, previous));
+            self.say(format!("session → {label} (new, was {previous})"));
         } else {
-            self.say(format!(
-                "session → {} ({} messages · {} turns, was {})",
-                self.key, messages, turns, previous
-            ));
+            self.say(format!("session → {label} ({messages} messages · {turns} turns, was {previous})"));
             self.say("type /history to review it, or just continue chatting");
         }
         Ok(messages)
@@ -1140,13 +1277,18 @@ impl Repl {
     async fn handle_session(&mut self, arg: &str) -> Result<()> {
         let arg = arg.trim();
         if arg.is_empty() {
+            let t = self.title_label();
             let store = self.engine.store.lock().await;
             match store.find(&self.key)? {
                 Some(s) => self.say(format!(
-                    "session : {} · {} messages · {} turns · model {}",
-                    s.key, s.messages, s.turns, s.model
+                    "session : {}{} · {} messages · {} turns · model {}",
+                    s.key, t, s.messages, s.turns, s.model
                 )),
-                None => self.say(format!("session : {} (no messages yet)", self.key)),
+                None => self.say(format!(
+                    "session : {}{} (no messages yet)",
+                    self.key,
+                    self.title_label()
+                )),
             }
             self.say("switch: /session <name> · rename: /session rename <new> · delete: /session delete [name]");
             return Ok(());
@@ -1278,8 +1420,16 @@ impl Repl {
                 let when = chrono::DateTime::from_timestamp(r.updated, 0)
                     .map(|d| d.format("%m-%d %H:%M").to_string())
                     .unwrap_or_default();
-                let p = if p.is_empty() { "(empty)" } else { p.as_str() };
-                format!("{mark} {:<kw$} {:>4} msgs  {}  {}", r.key, r.messages, when, p, kw = key_w)
+                let title = if r.title.trim().is_empty() { p.clone() } else { r.title.clone() };
+                let p = if p.is_empty() { "(empty)" } else { p };
+                format!(
+                    "{mark} {key:<kw$} {title:<20} {when}  {p}",
+                    key = truncate_display(&r.key, 28),
+                    title = truncate_display(&title, 20),
+                    when = when,
+                    p = p,
+                    kw = key_w
+                )
             })
             .collect();
 
@@ -1456,7 +1606,8 @@ impl Repl {
 
         let transcript = self.transcript.clone();
         let piped = self.live.is_none();
-        let mut emit = move |ev: AgentEvent| match ev {
+        let mut emit = move |ev: AgentEvent| {
+            match ev {
             AgentEvent::TextDelta(t) => {
                 // In piped mode there is no renderer, so mirror the stream to stdout.
                 if piped {
@@ -1483,12 +1634,26 @@ impl Repl {
             // Realtime context meter: the estimate grows while the answer and
             // tool output stream, so the percentage moves without a command.
             AgentEvent::ContextUpdate { used } => transcript.set_context_used(used),
+            // Captured above; the header repaint happens after the turn.
+            AgentEvent::Title(_) => {}
+            }
         };
 
+        // Cache/speed are per prompt: drop the previous prompt's figures so the
+        // footer shows "calculating…" until this one reports its own usage.
+        self.transcript.clear_turn_stats();
         let outcome = if let Some(live) = self.live.as_mut() {
-            live.run_turn(|approver| async {
+            live.run_turn(|approver, cancel| async {
                 self.engine
-                    .turn_resolved_approved_images(&self.key, &current, &prompt, images, &mut emit, approver)
+                    .turn_resolved_approved_images_with_cancel(
+                        &self.key,
+                        &current,
+                        &prompt,
+                        images,
+                        &mut emit,
+                        approver,
+                        cancel,
+                    )
                     .await
             })
             .await
@@ -1531,7 +1696,27 @@ impl Repl {
                     );
                 }
             }
-            Err(e) => self.say_scoped(format!("error: {e:#}"), Scope::Error),
+            Err(e) => {
+                if let Some(msg) = crate::cancel::message(&e) {
+                    self.say_scoped(msg.to_string(), Scope::System);
+                } else {
+                    self.say_scoped(format!("error: {e:#}"), Scope::Error);
+                }
+            }
+        }
+        // A compaction inside the turn may have derived a new title; the engine
+        // has already persisted it, so pick it up and repaint header + panel.
+        let stored_title = {
+            let store = self.engine.store.lock().await;
+            store.title(&self.key).ok().flatten()
+        };
+        if stored_title.is_some() && stored_title != self.title {
+            self.say_scoped(
+                format!("session titled: {}", stored_title.as_deref().unwrap_or_default()),
+                Scope::System,
+            );
+            self.title = stored_title;
+            self.refresh_title();
         }
     }
 }

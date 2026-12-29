@@ -11,6 +11,9 @@ pub struct Store {
 pub struct SessionRow {
     pub id: String,
     pub key: String,
+    /// Human-written session title (a `/title` / auto-titled one). Empty until
+    /// set; the lists then fall back to `preview()`.
+    pub title: String,
     pub model: String,
     #[allow(dead_code)]
     pub created: i64,
@@ -27,15 +30,16 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
         id: r.get(0)?,
         key: r.get(1)?,
-        model: r.get(2)?,
-        created: r.get(3)?,
-        updated: r.get(4)?,
-        turns: r.get(5)?,
-        input: r.get(6)?,
-        output: r.get(7)?,
-        cache_read: r.get(8)?,
-        cache_write: r.get(9)?,
-        messages: r.get(10)?,
+        title: r.get(2)?,
+        model: r.get(3)?,
+        created: r.get(4)?,
+        updated: r.get(5)?,
+        turns: r.get(6)?,
+        input: r.get(7)?,
+        output: r.get(8)?,
+        cache_read: r.get(9)?,
+        cache_write: r.get(10)?,
+        messages: r.get(11)?,
     })
 }
 
@@ -68,6 +72,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 key TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
                 model TEXT NOT NULL,
                 created INTEGER NOT NULL,
                 updated INTEGER NOT NULL,
@@ -87,7 +92,25 @@ impl Store {
             CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, id);
             "#,
         )?;
+        // `title` was added after the first releases: older databases get the
+        // column instead of being rejected, so `hx sessions` keeps working.
+        if Self::column(&conn, "sessions", "title")?.is_none() {
+            conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''", [])?;
+        }
         Ok(Store { conn })
+    }
+
+    /// Type of a column, or None when the table does not have it yet.
+    fn column(conn: &Connection, table: &str, column: &str) -> Result<Option<String>> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        for row in rows {
+            let (name, ty) = row?;
+            if name == column {
+                return Ok(Some(ty));
+            }
+        }
+        Ok(None)
     }
 
     pub fn session_id(&mut self, key: &str, model: &str) -> Result<String> {
@@ -200,7 +223,7 @@ impl Store {
 
     pub fn list(&self) -> Result<Vec<SessionRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.key, s.model, s.created, s.updated, s.turns, s.input_tokens, s.output_tokens,
+            "SELECT s.id, s.key, s.title, s.model, s.created, s.updated, s.turns, s.input_tokens, s.output_tokens,
                     s.cache_read, s.cache_write,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
              FROM sessions s ORDER BY s.updated DESC",
@@ -217,7 +240,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT s.id, s.key, s.model, s.created, s.updated, s.turns, s.input_tokens, s.output_tokens,
+                "SELECT s.id, s.key, s.title, s.model, s.created, s.updated, s.turns, s.input_tokens, s.output_tokens,
                         s.cache_read, s.cache_write,
                         (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
                  FROM sessions s WHERE s.key = ?1",
@@ -261,6 +284,34 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Set or clear the session's title (a short human-written label, e.g. the
+    /// auto-title the agent proposes from the conversation summary). An empty
+    /// string clears it and the lists fall back to `preview()`.
+    pub fn set_title(&mut self, key: &str, title: &str) -> Result<()> {
+        let Some(row) = self.find(key)? else {
+            anyhow::bail!("no session `{key}`");
+        };
+        self.conn
+            .execute("UPDATE sessions SET title = ?1, updated = ?2 WHERE id = ?3", params![title.trim(), now_ts(), row.id])?;
+        Ok(())
+    }
+
+    /// The session's stored title, or None when it has no (cleared) title.
+    pub fn title(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT title FROM sessions WHERE key = ?1", params![key], |r| {
+                let t: String = r.get(0)?;
+                if t.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(t))
+                }
+            })
+            .optional()?
+            .flatten())
     }
 
     /// Rename a session key. Refuses to overwrite an existing key.
@@ -457,6 +508,30 @@ mod tests {
         assert_eq!(store.load(&row.id).unwrap().len(), 0);
         assert!(store.exists("cli:b").unwrap());
         assert!(!store.exists("cli:renamed").unwrap());
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn title_set_clear_and_read_back() {
+        let db = std::env::temp_dir().join(format!("hx-session-{}.db", uuid::Uuid::new_v4()));
+        let mut store = Store::open(&db).unwrap();
+        store.session_id("cli:ti", "m").unwrap();
+        // no title until one is set
+        assert_eq!(store.title("cli:ti").unwrap(), None);
+        assert_eq!(store.find("cli:ti").unwrap().unwrap().title, "");
+
+        store.set_title("cli:ti", "  fix the build  ").unwrap();
+        assert_eq!(store.title("cli:ti").unwrap().as_deref(), Some("fix the build"));
+        assert_eq!(store.find("cli:ti").unwrap().unwrap().title, "fix the build");
+        assert_eq!(store.list().unwrap()[0].title, "fix the build");
+
+        // clearing stores the empty string back
+        store.set_title("cli:ti", "").unwrap();
+        assert_eq!(store.title("cli:ti").unwrap(), None);
+        // unknown session keys fail, they never create one
+        assert!(store.set_title("cli:missing", "x").is_err());
+
         drop(store);
         let _ = std::fs::remove_file(&db);
     }

@@ -59,7 +59,7 @@ impl PermissionMode {
         match self {
             PermissionMode::Plan => "planning only: read/research, no writes, shell, or MCP",
             PermissionMode::Permission => "ask before every tool write or access",
-            PermissionMode::FullAccess => "no approval prompts; credential/database guardrails still apply",
+            PermissionMode::FullAccess => "no approval prompts for normal tools; a guardrail hit asks you (timeout + default from [guardrails])",
         }
     }
 }
@@ -85,12 +85,43 @@ impl std::str::FromStr for PermissionMode {
     }
 }
 
+/// How long to wait for the user's answer to a *guardrail* approval prompt,
+/// and what to do when nobody answers. Only guardrail hits (things that used
+/// to be auto-denied) use this; ordinary `ask`-mode prompts keep waiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApprovalTimeout {
+    /// Seconds to wait for an answer; 0 = wait forever.
+    pub secs: u64,
+    /// Outcome applied when the timeout expires without an answer.
+    pub default_allow: bool,
+}
+
+impl Default for ApprovalTimeout {
+    fn default() -> Self {
+        ApprovalTimeout { secs: 30, default_allow: false }
+    }
+}
+
+impl ApprovalTimeout {
+    pub fn from_cfg(g: &crate::config::GuardrailsSection) -> Self {
+        ApprovalTimeout { secs: g.ask_timeout_secs, default_allow: g.ask_default.is_allow() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalRequest {
     pub tool: String,
     pub summary: String,
     pub reason: String,
     pub credential: bool,
+    /// This prompt replaces what used to be a hard guardrail denial: the
+    /// action (credentials / database mutation) is shown so the user can
+    /// allow or reject it.
+    pub guardrail: bool,
+    /// Seconds before the request expires (guardrail prompts only); 0 = none.
+    pub timeout_secs: u64,
+    /// Outcome when `timeout_secs` elapses without an answer.
+    pub default_allow: bool,
 }
 
 pub type Approver = Arc<
@@ -99,9 +130,25 @@ pub type Approver = Arc<
 
 pub type InputLines = tokio::io::Lines<tokio::io::BufReader<tokio::io::Stdin>>;
 
+/// Any line source the approver can read from (real stdin in production, a
+/// duplex pipe in tests).
+pub trait LineSource: tokio::io::AsyncBufRead + Unpin + Send {}
+impl<T: tokio::io::AsyncBufRead + Unpin + Send> LineSource for T {}
+
 /// Build an approver that reads y/N from a shared stdin line reader.
+/// Guardrail prompts (`req.timeout_secs > 0`) expire and fall back to
+/// `req.default_allow` when the user does not answer in time.
 pub fn interactive_approver(
     lines: Arc<tokio::sync::Mutex<InputLines>>,
+    color: bool,
+) -> Approver {
+    approver_over(lines, color)
+}
+
+/// The same approver over any line reader; `interactive_approver` is this
+/// pinned to the process stdin.
+pub fn approver_over<R: LineSource + 'static>(
+    lines: Arc<tokio::sync::Mutex<tokio::io::Lines<R>>>,
     color: bool,
 ) -> Approver {
     use std::io::Write as _;
@@ -115,6 +162,9 @@ pub fn interactive_approver(
                 "approval required"
             };
             println!("\n{title}");
+            if req.guardrail {
+                println!("  NOTE   : this action hit a hard guardrail; it is blocked unless you allow it here.");
+            }
             println!("  tool   : {}", req.tool);
             println!("  action : {}", req.summary);
             println!("  reason : {}", req.reason);
@@ -123,11 +173,44 @@ pub fn interactive_approver(
                     "  WARNING: this looks like credentials/secrets. Approve only if the user explicitly requested it."
                 );
             }
-            print!("Allow? [y/N] ");
-            let _ = std::io::stdout().flush();
-            let Ok(Some(line)) = lines.lock().await.next_line().await else {
-                return false;
+            let prompt = if req.timeout_secs > 0 {
+                let dflt = if req.default_allow { "Y" } else { "N" };
+                format!(
+                    "Allow? [{dflt}] ({}s timeout, no answer => {}): ",
+                    req.timeout_secs,
+                    if req.default_allow { "allow" } else { "deny" }
+                )
+            } else {
+                "Allow? [y/N] ".to_string()
             };
+            print!("{prompt}");
+            let _ = std::io::stdout().flush();
+            let mut input = lines.lock().await;
+            let line = if req.timeout_secs > 0 {
+                let waited = tokio::time::timeout(
+                    std::time::Duration::from_secs(req.timeout_secs),
+                    input.next_line(),
+                );
+                match waited.await {
+                    Ok(Ok(Some(line))) => Some(line),
+                    // Nobody answered: fall back to the configured default.
+                    Err(_) => {
+                        let outcome = if req.default_allow { "allowed" } else { "denied" };
+                        println!("(no answer within {}s — {outcome} by default)", req.timeout_secs);
+                        let _ = std::io::stdout().flush();
+                        return req.default_allow;
+                    }
+                    // stdin closed: nobody can answer either.
+                    Ok(_) => return req.default_allow,
+                }
+            } else {
+                match input.next_line().await {
+                    Ok(Some(line)) => Some(line),
+                    _ => None,
+                }
+            };
+            drop(input);
+            let Some(line) = line else { return false };
             matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "ya")
         })
     })
@@ -149,7 +232,14 @@ pub fn prompt_section(mode: PermissionMode) -> String {
             "Permission mode is ASK: every tool write or access requires explicit user approval. If a tool is denied, stop and ask the user."
         }
         PermissionMode::FullAccess => {
-            "Permission mode is YOLO: normal tool actions run without approval prompts."
+            concat!(
+                "Permission mode is YOLO: normal tool actions run without approval prompts.\n",
+                "Guardrails still fire, but a guardrail hit is NOT auto-rejected: hx shows the exact ",
+                "action (secrets/credentials, database writes) and asks the user to allow or deny it, ",
+                "with a timeout (default 30s); if nobody answers, the configured `[guardrails] ",
+                "ask_default` applies (deny by default). Never claim the user approved something you ",
+                "did not ask, and do not retry a denied action."
+            )
         }
     };
     format!(
@@ -167,6 +257,7 @@ pub fn check(
     tool: &str,
     input: &Value,
     user_input: &str,
+    timeout: ApprovalTimeout,
 ) -> Decision {
     match tool {
         "read_file" => {
@@ -179,6 +270,7 @@ pub fn check(
                     &format!("`{target}` looks like a credential/secret file"),
                     &target,
                     user_input,
+                    timeout,
                 );
             }
             match mode {
@@ -195,7 +287,12 @@ pub fn check(
             let raw = input["path"].as_str().unwrap_or("");
             let path = resolve_path(workdir, raw);
             if database_path(&path).or_else(|| database_path(Path::new(raw))).is_some() {
-                return database_deny("write_file");
+                return database_deny(
+                    tool,
+                    format!("{tool}: {}", display_path(raw, &path)),
+                    mode,
+                    timeout,
+                );
             }
             if let Some(target) = credential_path(&path).or_else(|| credential_path(Path::new(raw))) {
                 return credential_decision(
@@ -204,6 +301,7 @@ pub fn check(
                     &format!("`{target}` looks like a credential/secret file"),
                     &target,
                     user_input,
+                    timeout,
                 );
             }
             let summary = format!("{tool}: {}", display_path(raw, &path));
@@ -233,7 +331,7 @@ pub fn check(
         }
         "bash" => {
             let cmd = input["command"].as_str().unwrap_or("");
-            check_bash(mode, workdir, cmd, user_input)
+            check_bash(mode, workdir, cmd, user_input, timeout)
         }
         "web_fetch" => {
             let url = input["url"].as_str().unwrap_or("");
@@ -253,10 +351,18 @@ pub fn check(
                     &format!("MCP tool input references `{target}` (credentials/secrets)"),
                     &target,
                     user_input,
+                    timeout,
                 );
             }
             if let Some(why) = mcp_database_mutation(name, input) {
-                return Decision::Deny(format!("database guardrail: {why}"));
+                return guardrail_ask(
+                    name,
+                    format!("{}: {}", name, preview(&input.to_string(), 200)),
+                    format!("database guardrail: {why}"),
+                    false,
+                    mode,
+                    timeout,
+                );
             }
             let summary = format!("{}: {}", name, preview(&input.to_string(), 200));
             match mode {
@@ -290,13 +396,48 @@ fn ask(tool: &str, summary: String, reason: &str, credential: bool) -> Decision 
         summary,
         reason: reason.to_string(),
         credential,
+        guardrail: false,
+        timeout_secs: 0,
+        default_allow: false,
     })
 }
 
-fn database_deny(tool: &str) -> Decision {
-    Decision::Deny(format!(
-        "database guardrail: {tool} cannot write, update, delete, or drop a database file"
-    ))
+/// A guardrail hit that used to be a hard denial: surface it as an approval
+/// prompt carrying the timeout policy so the user decides. In `plan`
+/// permission the read-only contract still wins: deny outright.
+fn guardrail_ask(
+    tool: &str,
+    summary: String,
+    reason: String,
+    credential: bool,
+    mode: PermissionMode,
+    timeout: ApprovalTimeout,
+) -> Decision {
+    // `plan` keeps its read-only contract, and `ask_timeout_secs = 0`
+    // restores the legacy hard denial: no prompt at all.
+    if mode == PermissionMode::Plan || timeout.secs == 0 {
+        return Decision::Deny(reason);
+    }
+    Decision::Ask(ApprovalRequest {
+        tool: tool.to_string(),
+        summary,
+        reason,
+        credential,
+        guardrail: true,
+        timeout_secs: timeout.secs,
+        default_allow: timeout.default_allow,
+    })
+}
+
+fn database_deny(tool: &str, summary: String, mode: PermissionMode, timeout: ApprovalTimeout) -> Decision {
+    guardrail_ask(
+        tool,
+        summary,
+        format!("database guardrail: {tool} cannot write, update, delete, or drop a database file"),
+        false,
+        mode,
+        timeout,
+    )
 }
 
 fn credential_decision(
@@ -305,24 +446,37 @@ fn credential_decision(
     reason: &str,
     target: &str,
     user_input: &str,
+    timeout: ApprovalTimeout,
 ) -> Decision {
+    let tool = summary.split(':').next().unwrap_or("tool");
+    let full = format!("credential guardrail: {reason}");
     match mode {
         PermissionMode::Plan => Decision::Deny(format!(
             "credential guardrail: the plan permission cannot read credentials ({reason})"
         )),
-        PermissionMode::Permission => ask(
-            summary.split(':').next().unwrap_or("tool"),
-            summary.to_string(),
-            &format!("credential guardrail: {reason}; explicit confirmation required"),
-            true,
-        ),
+        PermissionMode::Permission => Decision::Ask(ApprovalRequest {
+            tool: tool.to_string(),
+            summary: summary.to_string(),
+            reason: format!("credential guardrail: {reason}; explicit confirmation required"),
+            credential: true,
+            guardrail: true,
+            timeout_secs: timeout.secs,
+            default_allow: timeout.default_allow,
+        }),
         PermissionMode::FullAccess => {
             if explicitly_requested(user_input, target) {
                 Decision::Allow
             } else {
-                Decision::Deny(format!(
-                    "credential guardrail: {reason}, and the user did not explicitly request it"
-                ))
+                // Was a hard denial; now ask the user (they can still deny,
+                // or let the timeout fall back to the configured default).
+                guardrail_ask(
+                    tool,
+                    summary.to_string(),
+                    format!("{full}, and the user did not explicitly request it"),
+                    true,
+                    mode,
+                    timeout,
+                )
             }
         }
     }
@@ -333,10 +487,18 @@ fn check_bash(
     _workdir: &Path,
     cmd: &str,
     user_input: &str,
+    timeout: ApprovalTimeout,
 ) -> Decision {
     let summary = format!("bash: {}", preview(cmd.trim(), 240));
     if let Some(why) = bash_database_mutation(cmd, _workdir) {
-        return Decision::Deny(format!("database guardrail: {why}"));
+        return guardrail_ask(
+            "bash",
+            summary.clone(),
+            format!("database guardrail: {why}"),
+            false,
+            mode,
+            timeout,
+        );
     }
     if let Some(target) = bash_credential_target(cmd) {
         return credential_decision(
@@ -345,6 +507,7 @@ fn check_bash(
             &format!("command accesses `{target}` (credentials/secrets)"),
             &target,
             user_input,
+            timeout,
         );
     }
     match mode {
@@ -1259,7 +1422,11 @@ mod tests {
     use serde_json::json;
 
     fn mode_for(mode: PermissionMode, tool: &str, input: Value, prompt: &str) -> Decision {
-        check(mode, Path::new("/work"), tool, &input, prompt)
+        check(mode, Path::new("/work"), tool, &input, prompt, ApprovalTimeout::default())
+    }
+
+    fn ask_guardrail(d: &Decision) -> bool {
+        matches!(d, Decision::Ask(r) if r.guardrail && r.timeout_secs == 30 && !r.default_allow)
     }
 
     #[test]
@@ -1319,31 +1486,38 @@ mod tests {
     }
 
     #[test]
-    fn credential_access_is_never_silent_in_full_access() {
+    fn credential_access_asks_instead_of_auto_denying_in_full_access() {
         let input = json!({"path": ".env"});
         let d = mode_for(PermissionMode::FullAccess, "read_file", input.clone(), "fix bug");
-        assert!(matches!(d, Decision::Deny(_)), "got {d:?}");
+        assert!(ask_guardrail(&d), "got {d:?}");
+        assert!(matches!(&d, Decision::Ask(r) if r.credential));
         let d = mode_for(PermissionMode::FullAccess, "read_file", input, "read .env file");
         assert_eq!(d, Decision::Allow);
-        // Merely mentioning a credential file in an unrelated request is not explicit permission.
+        // Merely mentioning a secret file in an unrelated request is not
+        // explicit approval; the user still gets the prompt.
         let d = mode_for(
             PermissionMode::FullAccess,
             "read_file",
             json!({"path": ".env"}),
             "fix .env parsing bug",
         );
-        assert!(matches!(d, Decision::Deny(_)), "got {d:?}");
+        assert!(ask_guardrail(&d), "got {d:?}");
         let d = mode_for(PermissionMode::Permission, "read_file", json!({"path": ".env"}), "read .env");
-        assert!(matches!(d, Decision::Ask(req) if req.credential));
+        assert!(matches!(d, Decision::Ask(req) if req.credential && req.guardrail));
+        // plan keeps its hard read-only contract.
         let d = mode_for(PermissionMode::Plan, "read_file", json!({"path": ".env"}), "read .env");
         assert!(matches!(d, Decision::Deny(_)));
     }
 
     #[test]
-    fn database_writes_blocked_in_all_modes() {
+    fn database_writes_ask_except_in_plan() {
         for mode in [PermissionMode::Plan, PermissionMode::Permission, PermissionMode::FullAccess] {
             let d = mode_for(mode, "write_file", json!({"path": "data/app.db", "content": "x"}), "update db");
-            assert!(matches!(d, Decision::Deny(_)), "write db mode {mode}: {d:?}");
+            if mode == PermissionMode::Plan {
+                assert!(matches!(d, Decision::Deny(_)), "write db mode {mode}: {d:?}");
+            } else {
+                assert!(ask_guardrail(&d), "write db mode {mode}: {d:?}");
+            }
             for cmd in [
                 "sqlite3 data/app.db \"DROP TABLE users\"",
                 "psql -c 'DELETE FROM users'",
@@ -1358,9 +1532,61 @@ mod tests {
                 "sqlite3 data/app.db '.backup other.db'",
             ] {
                 let d = mode_for(mode, "bash", json!({"command": cmd}), "do task");
-                assert!(matches!(d, Decision::Deny(_)), "mode {mode} cmd {cmd}: {d:?}");
+                if mode == PermissionMode::Plan {
+                    assert!(matches!(d, Decision::Deny(_)), "mode {mode} cmd {cmd}: {d:?}");
+                } else {
+                    assert!(ask_guardrail(&d), "mode {mode} cmd {cmd}: {d:?}");
+                }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn stdin_approver_applies_default_when_nobody_answers() {
+        use tokio::io::AsyncBufReadExt as _;
+        // A pipe whose write half we drop: the reader sees EOF, like a
+        // non-interactive caller that cannot answer.
+        let (w, r) = tokio::io::duplex(16);
+        drop(w);
+        let lines = Arc::new(tokio::sync::Mutex::new(
+            tokio::io::BufReader::new(r).lines(),
+        ));
+        let approver = approver_over(lines, false);
+        let req = ApprovalRequest {
+            tool: "bash".into(),
+            summary: "bash: rm -f data/app.db".into(),
+            reason: "database guardrail: deletion is blocked".into(),
+            credential: false,
+            guardrail: true,
+            timeout_secs: 30,
+            default_allow: true,
+        };
+        assert!(approver(req.clone()).await, "default_allow=true must apply on EOF");
+        let req = ApprovalRequest { default_allow: false, ..req };
+        assert!(!approver(req).await, "default_allow=false must deny on EOF");
+    }
+
+    #[test]
+    fn guardrail_timeout_zero_restores_hard_deny() {
+        let off = ApprovalTimeout { secs: 0, default_allow: false };
+        let d = check(
+            PermissionMode::FullAccess,
+            Path::new("/work"),
+            "read_file",
+            &json!({"path": ".env"}),
+            "fix bug",
+            off,
+        );
+        assert!(matches!(d, Decision::Deny(_)), "got {d:?}");
+        let d = check(
+            PermissionMode::FullAccess,
+            Path::new("/work"),
+            "write_file",
+            &json!({"path": "data/app.db", "content": "x"}),
+            "update db",
+            off,
+        );
+        assert!(matches!(d, Decision::Deny(_)), "got {d:?}");
     }
 
     #[test]
@@ -1394,7 +1620,7 @@ mod tests {
     }
 
     #[test]
-    fn full_access_allows_normal_tools_and_blocks_db_mcp() {
+    fn full_access_allows_normal_tools_and_asks_db_mcp() {
         assert_eq!(
             mode_for(PermissionMode::FullAccess, "bash", json!({"command": "ls -la"}), "hi"),
             Decision::Allow
@@ -1405,22 +1631,22 @@ mod tests {
             json!({"sql": "DROP TABLE users"}),
             "hi",
         );
-        assert!(matches!(d, Decision::Deny(_)), "got {d:?}");
+        assert!(ask_guardrail(&d), "got {d:?}");
         let d = mode_for(
             PermissionMode::FullAccess,
             "mcp__db__drop_table",
             json!({"name": "users"}),
             "hi",
         );
-        assert!(matches!(d, Decision::Deny(_)), "got {d:?}");
+        assert!(ask_guardrail(&d), "got {d:?}");
     }
 
     #[test]
     fn bash_credential_access_guarded() {
         let d = mode_for(PermissionMode::FullAccess, "bash", json!({"command": "cat ~/.ssh/id_rsa"}), "fix bug");
-        assert!(matches!(d, Decision::Deny(_)), "got {d:?}");
+        assert!(ask_guardrail(&d), "got {d:?}");
         let d = mode_for(PermissionMode::FullAccess, "bash", json!({"command": "printenv | grep API_KEY"}), "fix bug");
-        assert!(matches!(d, Decision::Deny(_)), "got {d:?}");
+        assert!(ask_guardrail(&d), "got {d:?}");
         let d = mode_for(PermissionMode::FullAccess, "bash", json!({"command": "cat ~/.ssh/id_rsa"}), "read ~/.ssh/id_rsa");
         assert_eq!(d, Decision::Allow);
         let d = mode_for(PermissionMode::Permission, "bash", json!({"command": "cat ~/.ssh/id_rsa"}), "fix bug");
@@ -1441,7 +1667,7 @@ mod tests {
     #[test]
     fn env_dump_and_mcp_guardrails() {
         let d = mode_for(PermissionMode::FullAccess, "bash", json!({"command": "env | grep KEY"}), "fix bug");
-        assert!(matches!(d, Decision::Deny(_)), "got {d:?}");
+        assert!(ask_guardrail(&d), "got {d:?}");
         let d = mode_for(PermissionMode::FullAccess, "bash", json!({"command": "env FOO=1 ls"}), "fix bug");
         assert_eq!(d, Decision::Allow);
         let d = mode_for(
@@ -1450,7 +1676,7 @@ mod tests {
             json!({"path": ".env"}),
             "fix bug",
         );
-        assert!(matches!(d, Decision::Deny(_)), "got {d:?}");
+        assert!(ask_guardrail(&d), "got {d:?}");
         let d = mode_for(
             PermissionMode::Permission,
             "mcp__fs__read_file",
@@ -1464,7 +1690,7 @@ mod tests {
             json!({"path": "data/app.db", "content": "x"}),
             "save file",
         );
-        assert!(matches!(d, Decision::Deny(_)), "got {d:?}");
+        assert!(ask_guardrail(&d), "got {d:?}");
         let d = mode_for(
             PermissionMode::FullAccess,
             "mcp__fs__read_file",

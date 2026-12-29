@@ -1,5 +1,6 @@
 use crate::agent::{default_system, Agent, AgentEvent, TurnOutcome};
 use crate::agents;
+use crate::cancel::Cancel;
 use crate::config::{Config, ResolvedModel};
 use crate::guard::{self, Approver, PermissionMode};
 use crate::mcp::McpManager;
@@ -23,6 +24,8 @@ pub struct CompactReport {
     pub tokens_after: usize,
     /// False when there was nothing to compact (too short a history).
     pub compacted: bool,
+    /// The title auto-derived from the new summary, when one was produced.
+    pub titled: Option<String>,
 }
 
 /// What `Engine::reload` changed: (before, after) counts.
@@ -102,6 +105,16 @@ impl Engine {
     /// Manual context compaction (`/compact`): summarise the session's stored
     /// history now and persist the compacted result.
     pub async fn compact_session_resolved(&self, session_key: &str, resolved: &ResolvedModel) -> Result<CompactReport> {
+        self.compact_session_resolved_with_cancel(session_key, resolved, Cancel::new()).await
+    }
+
+    /// [`Engine::compact_session_resolved`] with Esc cancellation wired in.
+    pub async fn compact_session_resolved_with_cancel(
+        &self,
+        session_key: &str,
+        resolved: &ResolvedModel,
+        cancel: Cancel,
+    ) -> Result<CompactReport> {
         let sid = {
             let mut store = self.store.lock().await;
             store.session_id(session_key, &resolved.name)?
@@ -112,11 +125,22 @@ impl Engine {
         };
         let tokens_before = estimate_tokens(&history);
         let before = history.len();
-        let agent = self.compactor(resolved)?;
-        let compacted = agent.compact_now(&mut history, &mut |_| {}).await?;
+        let agent = self.compactor(resolved, cancel)?;
+        let mut derived: Option<String> = None;
+        let compacted = agent
+            .compact_now(&mut history, &mut |ev: AgentEvent| {
+                if let AgentEvent::Title(t) = &ev {
+                    derived = Some(t.clone());
+                }
+            })
+            .await?;
+        let titled = derived.clone();
         if compacted {
             let mut store = self.store.lock().await;
             store.replace_messages(&sid, &history)?;
+            if let Some(t) = &derived {
+                let _ = store.set_title(session_key, t);
+            }
         }
         Ok(CompactReport {
             before,
@@ -124,11 +148,12 @@ impl Engine {
             tokens_before,
             tokens_after: estimate_tokens(&history),
             compacted,
+            titled,
         })
     }
 
     /// A summariser-only agent for compaction: no tools, no system prompt.
-    fn compactor(&self, resolved: &ResolvedModel) -> Result<Agent> {
+    fn compactor(&self, resolved: &ResolvedModel, cancel: Cancel) -> Result<Agent> {
         let tools = ToolRegistry::new(Vec::new(), self.workdir.clone(), self.cfg.limits.clone());
         Ok(Agent::new(
             self.provider(resolved)?,
@@ -141,6 +166,7 @@ impl Engine {
             self.cfg.limits.context_budget,
         )
         .with_mode(self.mode())
+        .with_cancel(cancel)
         .with_auto_compact(false, self.cfg.limits.compact_threshold, self.cfg.limits.compact_keep_recent))
     }
 
@@ -299,7 +325,7 @@ impl Engine {
         approver: Option<Approver>,
     ) -> Result<TurnOutcome> {
         let resolved = self.cfg.resolve(model_name)?;
-        self.turn_resolved_inner(session_key, &resolved, input, images, emit, approver).await
+        self.turn_resolved_inner(session_key, &resolved, input, images, emit, approver, Cancel::new()).await
     }
 
     /// Run one turn with an already-resolved model and no approver (asks are denied).
@@ -311,7 +337,7 @@ impl Engine {
         input: &str,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnOutcome> {
-        self.turn_resolved_inner(session_key, resolved, input, Vec::new(), emit, None).await
+        self.turn_resolved_inner(session_key, resolved, input, Vec::new(), emit, None, Cancel::new()).await
     }
 
     /// Run one resolved-model turn with an approval callback.
@@ -324,7 +350,7 @@ impl Engine {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Approver,
     ) -> Result<TurnOutcome> {
-        self.turn_resolved_inner(session_key, resolved, input, Vec::new(), emit, Some(approver)).await
+        self.turn_resolved_inner(session_key, resolved, input, Vec::new(), emit, Some(approver), Cancel::new()).await
     }
 
     /// Run one resolved-model turn with an approval callback and image attachments.
@@ -337,9 +363,34 @@ impl Engine {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Approver,
     ) -> Result<TurnOutcome> {
-        self.turn_resolved_inner(session_key, resolved, input, images, emit, Some(approver)).await
+        self.turn_resolved_inner(
+            session_key,
+            resolved,
+            input,
+            images,
+            emit,
+            Some(approver),
+            Cancel::new(),
+        )
+        .await
     }
 
+    /// [`Engine::turn_resolved_approved_images`] with Esc cancellation wired in.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn turn_resolved_approved_images_with_cancel(
+        &self,
+        session_key: &str,
+        resolved: &ResolvedModel,
+        input: &str,
+        images: Vec<crate::model::Part>,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+        approver: Approver,
+        cancel: Cancel,
+    ) -> Result<TurnOutcome> {
+        self.turn_resolved_inner(session_key, resolved, input, images, emit, Some(approver), cancel).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn turn_resolved_inner(
         &self,
         session_key: &str,
@@ -348,6 +399,7 @@ impl Engine {
         images: Vec<crate::model::Part>,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Option<Approver>,
+        cancel: Cancel,
     ) -> Result<TurnOutcome> {
         let sid = {
             let mut store = self.store.lock().await;
@@ -366,6 +418,7 @@ impl Engine {
             tools = tools.with_memory(path, self.cfg.agents.max_file_bytes);
         }
         let mode = self.mode();
+        let guard_timeout = guard::ApprovalTimeout::from_cfg(&self.cfg.guardrails);
         let mut system = default_system(&self.workdir.display().to_string());
         if let Some(section) = agents::prompt_section(&self.agents_files) {
             system.push_str("\n\n");
@@ -388,12 +441,15 @@ impl Engine {
             self.cfg.limits.context_budget,
         )
         .with_mode(mode)
+        .with_cancel(cancel)
+        .with_guard_timeout(guard_timeout)
         .with_image_history_keep(self.cfg.limits.image_history_keep)
         .with_auto_compact(
             self.cfg.limits.auto_compact,
             self.cfg.limits.compact_threshold,
             self.cfg.limits.compact_keep_recent,
-        );
+        )
+        .with_auto_title(self.cfg.limits.auto_title);
 
         let mut history;
         let saved_len;
@@ -402,16 +458,33 @@ impl Engine {
             history = store.load(&sid)?;
             saved_len = history.len();
         }
+        let saved: Vec<String> = history.iter().filter_map(|m| serde_json::to_string(m).ok()).collect();
 
+        // A title derived mid-turn (on compaction) is captured here and written
+        // back once the turn is over, in the same store lock as the messages.
+        let mut derived_title: Option<String> = None;
         let outcome = agent
-            .turn_with_images(&mut history, input, images, emit, approver.as_ref())
+            .turn_with_images(&mut history, input, images, &mut |ev: AgentEvent| {
+                if let AgentEvent::Title(t) = &ev {
+                    derived_title = Some(t.clone());
+                }
+                emit(ev);
+            }, approver.as_ref())
             .await;
 
         {
             let mut store = self.store.lock().await;
-            if saved_len > history.len() {
-                // The history got shorter, so a compaction rewrote it mid-turn:
-                // replace the stored messages instead of appending duplicates.
+            // A compaction mid-turn rewrites the front of the history. A long
+            // turn can grow it back past `saved_len`, so length alone does not
+            // tell; compare the stored prefix and rewrite when it changed.
+            // (Appending the tail of a rewritten history dropped the summary
+            // and left tool results without their tool call.)
+            let rewritten = saved_len > history.len()
+                || history[..saved_len]
+                    .iter()
+                    .zip(saved.iter())
+                    .any(|(m, s)| serde_json::to_string(m).ok().as_deref() != Some(s.as_str()));
+            if rewritten {
                 store.replace_messages(&sid, &history)?;
             } else {
                 for msg in history.iter().skip(saved_len) {
@@ -421,8 +494,54 @@ impl Engine {
             if let Ok(o) = &outcome {
                 store.add_usage(&sid, &o.usage)?;
             }
+            if let Some(t) = &derived_title {
+                // Never fail a turn over a title; the store key always exists here.
+                let _ = store.set_title(session_key, t);
+            }
         }
         outcome
+    }
+
+    /// Set a session's title directly (`/title <text>`, `hx title <session> <text>`).
+    pub async fn set_session_title(&self, session_key: &str, title: &str) -> Result<()> {
+        let mut store = self.store.lock().await;
+        store.set_title(session_key, title)
+    }
+
+    /// Ask the model for a title from the session's stored conversation
+    /// (`/title auto`, `hx title <session> --auto`) and persist it.
+    /// Returns None when the session has no text to title or the call failed.
+    pub async fn auto_title_session(&self, session_key: &str, resolved: &ResolvedModel) -> Result<Option<String>> {
+        self.auto_title_session_with_cancel(session_key, resolved, Cancel::new()).await
+    }
+
+    /// [`Engine::auto_title_session`] with Esc cancellation wired in.
+    pub async fn auto_title_session_with_cancel(
+        &self,
+        session_key: &str,
+        resolved: &ResolvedModel,
+        cancel: Cancel,
+    ) -> Result<Option<String>> {
+        let sid = {
+            let mut store = self.store.lock().await;
+            store.session_id(session_key, &resolved.name)?
+        };
+        let history = {
+            let store = self.store.lock().await;
+            store.load(&sid)?
+        };
+        let agent = self.compactor(resolved, cancel.clone())?;
+        let Some(title) = agent.propose_title(&history).await else {
+            if cancel.is_cancelled() {
+                return Err(cancel.error());
+            }
+            return Ok(None);
+        };
+        if cancel.is_cancelled() {
+            return Err(cancel.error());
+        }
+        self.set_session_title(session_key, &title).await?;
+        Ok(Some(title))
     }
 }
 

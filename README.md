@@ -74,7 +74,7 @@ hx update --check  # only report current vs latest
 | Section | What it does |
 |---|---|
 | `[model]` | `provider` (`openai_compat`, `anthropic`, or a `[[custom_providers]]` name), `model`, `base_url`, `api_key` / `api_key_env`, `stream_usage` |
-| `[limits]` | `context_budget` (default 80k tokens), `context_window` (default 0 = use `context_budget`), `tool_output_limit` (chars), `max_steps` (default 200 tool-call rounds per turn), `max_tokens`, `bash_timeout_secs` (default 180 = 3 minutes), `image_max_bytes` (default 5 MB), `image_history_keep` (default 2), `auto_compact` (default true), `compact_threshold` (0.8), `compact_keep_recent` (6) |
+| `[limits]` | `context_budget` (default 80k tokens), `context_window` (default 0 = use `context_budget`), `tool_output_limit` (chars), `max_steps` (default 200 tool-call rounds per turn), `max_tokens`, `bash_timeout_secs` (default 180 = 3 minutes), `image_max_bytes` (default 5 MB), `image_history_keep` (default 2), `auto_compact` (default true), `compact_threshold` (0.8), `compact_keep_recent` (6), `auto_title` (default true — retitle the session from the summary on each compaction) |
 | `[tools]` | `enabled` list (`bash`, `read_file`, `write_file`, `edit_file`, `web_fetch`), `allow_shell`, `allow_shell_in_serve`, `workdir` |
 | `[guardrails]` | `mode`: `plan` \| `ask` (default) \| `yolo` (legacy `permission` / `full-access` still accepted); credential/database guardrails always enforced |
 | `[telegram]` | `enabled`, `bot_token` / `bot_token_env`, `allow_users` (numeric ids, empty = anyone) |
@@ -116,13 +116,15 @@ The entry owns url/key/dialect; a non-empty `base_url` or `api_key` in `[model]`
 |---|---|
 | `plan` | Planning only: `read_file` and `web_fetch` are allowed; writes, `edit_file`, `bash`, and MCP tools are denied. |
 | `ask` | Ask before every write or access (`read_file`, `write_file`, `edit_file`, `bash`, `web_fetch`, MCP tools). A denied call returns a guardrail error to the model. |
-| `yolo` | No approval prompts for normal tools. Credential and database guardrails still apply. |
+| `yolo` | No approval prompts for normal tools. A guardrail hit (secrets, database writes) is **asked, not auto-rejected** — see [Guardrail prompts](#guardrail-prompts). |
 
 Default permission: `plan` (config `[guardrails] mode`, template default, and the agent default when no config is present). In chat, show or switch it with `/permissions` (or press **Shift+Tab**).
 
 ```toml
 [guardrails]
-mode = "ask"   # plan | ask | yolo
+mode = "ask"            # plan | ask | yolo
+ask_timeout_secs = 30   # seconds an unanswered guardrail prompt waits (0 = hard-deny again)
+ask_default = "deny"    # what happens when nobody answers: deny | allow
 ```
 
 - Override per command: `hx --mode plan run "..."` or `hx chat --mode yolo` (also works after the subcommand). The flag stays `--mode` so existing scripts keep working; everywhere in chat and the UI it is called *permission*.
@@ -173,14 +175,20 @@ terminal scrollback), a spinner while the agent works, and permission
 prompts answered inline just above the input line. Tool calls are folded
 into one summary row per batch (`✓ 3 commands, 1 read, 1 edit`); Ctrl-O
 expands them to show each call's command or path and its output (up to 40
-lines per call), and Ctrl-O again folds them back. The input box is
+lines per call), and Ctrl-O again folds them back. Every step counts its
+time: the waiting row cycles verbs (`Thinking…`, `Pondering…`, …, one every
+3 s) beside a live `⠋ 12s` timer, and finished calls keep how long they took
+(`✓ 1 command · 6s`). The input box is
 multi-line: Enter sends, Shift+Enter (terminals with the kitty keyboard
 protocol), Alt+Enter or Ctrl-J insert a line break, and pasted text keeps its
 line breaks. ←/→ move the cursor, ↑/↓ move between input lines; on the
 first/last line they recall older/newer submitted prompts (including a prompt
 whose tool approval was denied, so it can be resent), and on a one-line input
 with no history left they scroll the log. Home/End or Ctrl-A/Ctrl-E jump to
-the line start/end, and the box grows up to 8 rows before it scrolls. On a pipe or non-terminal
+the line start/end, and the box grows up to 8 rows before it scrolls. While
+the agent is working, `Esc` interrupts the running turn (cancelling the model
+request and signalling a running shell); pressing `Esc` a second time while it
+is still stopping force-stops the process group. On a pipe or non-terminal
 stdout it degrades to plain lines, so `hx chat | tee log.txt` and CI keep
 working.
 
@@ -188,9 +196,11 @@ working.
 
 When the terminal is wide enough (≥ 60 columns) a status panel is drawn on the
 right: the **session** title, the working **folder**, the MCP
-server list, and the active **permission** (`permission` · `shift+tab to
-switch`). The permission is coloured: **plan** yellow, **ask** blue, **yolo**
-red. The model updates live — switch with `/model` or `/connect` and the
+server list, and the active **permission**. The permission is coloured:
+**plan** yellow, **ask** blue, **yolo** red. The **keys** block is pinned to
+the bottom of the panel (`shift+tab` permission, `shift/alt+enter` newline,
+`pgup/pgdn` scroll, `ctrl-o` expand/collapse tools, `ctrl-c` interrupt); it is
+dropped when the panel is too short. The model updates live — switch with `/model` or `/connect` and the
 panel follows on the next frame. Below ~60 columns the panel is hidden so
 the transcript keeps the full width.
 
@@ -199,9 +209,17 @@ the transcript keeps the full width.
 immediately.
 
 Below the input box, the footer shows the **context** meter, the last
-turn's **prompt-cache share** and **output speed** (`cache 82% · 41 tok/s`
-— both appear after the first turn), the active model with its provider,
-and the key hints.
+prompt's **prompt-cache share** and **output speed** (`cache 82% · 41 tok/s`),
+and the active model with its provider, on one row. Cache and speed are
+**per prompt** — that prompt's own usage, not session totals (`/stats` has
+those). While a prompt runs the old figures are hidden and the slot shows
+`⠋ calculating… · esc 2x to interrupt` with the spinner; the new numbers
+appear when it finishes. Switching session clears them too.
+
+The **spinner** lives in the log's label column: the row of the step in
+progress (a running tool, the reply being streamed, or a `thinking…` row while
+waiting for the model) shows `⠋` instead of `you`/`hx`/`tool`. When that step
+finishes the label comes back and the next step gets the spinner.
 
 The context meter is a 10-cell bar plus `used / max`. It updates **live while a
 turn streams** (an estimate pushed at most every 250 ms and refined by the
@@ -323,6 +341,7 @@ part of the chat instead of cutting it off:
 auto_compact = true
 compact_threshold = 0.8
 compact_keep_recent = 6
+auto_title = true
 ```
 
 In chat you can also control it directly:
@@ -338,6 +357,23 @@ In chat you can also control it directly:
 
 A compaction that happens mid-turn now rewrites the stored session instead of
 appending to it, so the next turn loads the compacted history.
+
+### Session titles
+
+Each session can have a short human title next to its key
+(`hx chat · cli:chat-3 — Fix S3 upload retries`). hx can write it itself: on
+every compaction (auto or `/compact`) the model reads the fresh conversation
+summary and rewrites the title, so it follows the conversation as it drifts.
+Turn that off with `auto_title = false` in `[limits]`.
+
+- `/title` — show the current title
+- `/title auto` — derive a title from the conversation now
+- `/title <text>` — set it by hand · `/title clear` — remove it
+- `hx title <session>` / `hx title <session> "text"` / `hx title <session> --auto`
+  do the same from the shell.
+
+Titles show in the window header, the side panel, `/session`, `/sessions`
+and `hx sessions` (which falls back to the last-prompt preview when untitled).
 
 ### Command completion
 
@@ -496,6 +532,7 @@ In `hx chat`:
 | `/session <name>` | switch to (or create) `cli:<name>` |
 | `/session rename <new>` | rename the current session (refuses to overwrite an existing one) |
 | `/session delete [name]` | delete a session after a yes/no confirmation |
+| `/title [auto\|clear\|<text>]` | show, set, clear, or model-derive the session title |
 | `/history [n\|all]` | print the stored history of the current session (default 20 messages) |
 | `/new [name]` | start a fresh session (`cli:chat-N` if no name is given) and clear the log — the chat starts on a clean screen |
 | `/clear` | clear this session's history (keeping the session) and wipe the log — starts fresh on a clean screen |
@@ -532,12 +569,13 @@ hx setup [telegram|slack|channels] [--force]
 hx [--mode plan|ask|yolo] <command>
 hx run [--session S] [--model M] [--image PATH]... TEXT
                                        one-shot prompt (streams to stdout, tool log to stderr; asks when permission is ask)
-hx chat [--resume S] [--model M]       REPL: /menu /model [name|pick] /models /permissions [plan|ask|yolo] /image /skills /mcp /reload /connect /stats /sessions /session [name|rename|delete] /history [n|all] /new [name] /clear /status /update /help /quit
+hx chat [--resume S] [--model M]       REPL: /menu /model [name|pick] /models /permissions [plan|ask|yolo] /image /skills /mcp /reload /connect /stats /sessions /session [name|rename|delete] /title [auto|clear|text] /history [n|all] /new [name] /clear /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
 hx skills                              list discovered skills (~/.hx/skills, project)
 hx memory [note]                       show loaded AGENTS.md memory files, or append `note`
+hx title S [TEXT|--auto]               show, set, or model-derive a session's title
 hx mcp                                 connect configured MCP servers and list tools
 hx sessions                            sessions with msgs/turns/tokens/cache% + preview
 hx history KEY [--limit N]             print a session's stored messages (N=0 → all, default 20)
@@ -632,7 +670,7 @@ launchctl load ~/Library/LaunchAgents/com.bill.hx.serve.plist
 - **Local pruning first, LLM compaction when needed** — old tool results are collapsed to a one-line marker (last 4 kept) when a session exceeds `limits.context_budget`; past `compact_threshold` (or on `/compact`) the older chat is summarised by the model. Disable the summary call with `/autocompact off` or `auto_compact = false`.
 - **Truncation is surfaced, not hidden** — when a reply is cut off at `limits.max_tokens`, the provider's `finish_reason` is read: the agent warns, keeps the text, drops the half-formed tool call, and continues where it stopped (3 cuts in a row → error). Hitting `limits.max_steps` emits a warning and the turn reports `step_limit_hit`, so the CLI/chat says the job may be unfinished instead of passing off the summary as a finished answer.
 - **Tool output cap** — each tool result is clipped to `limits.tool_output_limit` chars (head + tail).
-- **Minimal core** — small system prompt, 5 small tools, no memory/title/telemetry LLM calls, no background agents.
+- **Minimal core** — small system prompt, 5 small tools, no memory/telemetry LLM calls (titles piggyback on compaction, or `/title auto`), no background agents.
 - **Lean process** — Rust single binary; SQLite (WAL) in `~/.hx/state.db`.
 
 ## Layout

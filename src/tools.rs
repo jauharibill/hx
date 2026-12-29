@@ -1,10 +1,16 @@
+use crate::cancel::Cancel;
 use crate::config::Limits;
 use crate::mcp::McpManager;
 use crate::model::ToolSpec;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// How long an interrupted shell gets to exit after SIGINT before it is
+/// killed (and the tool call returns anyway).
+const INTERRUPT_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
 pub struct ToolResult {
@@ -21,6 +27,8 @@ pub struct ToolRegistry {
     pub memory_file: Option<PathBuf>,
     /// Byte cap for that file; 0 = no cap.
     pub memory_max_bytes: usize,
+    /// Cancellation for the turn currently running these tools (Esc).
+    cancel: Option<Cancel>,
 }
 
 impl ToolRegistry {
@@ -32,7 +40,13 @@ impl ToolRegistry {
             mcp: None,
             memory_file: None,
             memory_max_bytes: 0,
+            cancel: None,
         }
+    }
+
+    /// Arm cancellation for this registry (used by the interactive chat).
+    pub fn set_cancel(&mut self, cancel: Cancel) {
+        self.cancel = Some(cancel);
     }
 
     /// Enable the `remember` tool, writing to `path`.
@@ -148,17 +162,37 @@ impl ToolRegistry {
         if !self.has_tool(name, allow_shell) {
             return ToolResult { content: format!("tool `{name}` is not enabled"), is_error: true };
         }
-        let res = match name {
-            "bash" => self.bash(input).await,
-            "read_file" => self.read_file(input),
-            "write_file" => self.write_file(input),
-            "edit_file" => self.edit_file(input),
-            "web_fetch" => self.web_fetch(input).await,
-            "remember" => self.remember(input),
-            _ => match &self.mcp {
-                Some(mcp) if mcp.has_tool(name) => mcp.call(name, input).await,
-                _ => Err(format!("unknown tool `{name}`")),
-            },
+        if let Some(cancel) = &self.cancel {
+            if cancel.is_cancelled() {
+                return ToolResult { content: cancel.error().to_string(), is_error: true };
+            }
+        }
+        let res = if name == "bash" {
+            // bash handles cancellation itself so it can signal the whole
+            // process group and give it a short grace period.
+            self.bash(input).await
+        } else {
+            let fut = async {
+                match name {
+                    "read_file" => self.read_file(input),
+                    "write_file" => self.write_file(input),
+                    "edit_file" => self.edit_file(input),
+                    "web_fetch" => self.web_fetch(input).await,
+                    "remember" => self.remember(input),
+                    _ => match &self.mcp {
+                        Some(mcp) if mcp.has_tool(name) => mcp.call(name, input).await,
+                        _ => Err(format!("unknown tool `{name}`")),
+                    },
+                }
+            };
+            match &self.cancel {
+                Some(cancel) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(cancel.error().to_string()),
+                    res = fut => res,
+                },
+                None => fut.await,
+            }
         };
         match res {
             Ok(content) => ToolResult { content: clip(&content, self.limits.tool_output_limit), is_error: false },
@@ -181,38 +215,75 @@ impl ToolRegistry {
             Some(c) if !c.is_empty() => self.resolve(c),
             _ => self.workdir.clone(),
         };
-        let fut = tokio::process::Command::new("bash")
+        let mut command = tokio::process::Command::new("bash");
+        command
             .arg("-c")
             .arg(cmd)
             .current_dir(&cwd)
-            .kill_on_drop(true)
-            .output();
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        // Own process group: an interrupt/force stop reaches the shell's
+        // children too, not just the top-level bash process.
+        #[cfg(unix)]
+        command.process_group(0);
+        let child = command.spawn().map_err(|e| format!("failed to run bash: {e}"))?;
+        let _guard = match (&self.cancel, child.id()) {
+            (Some(cancel), Some(pid)) => Some(cancel.register_process(pid)),
+            _ => None,
+        };
         let timeout = Duration::from_secs(self.limits.bash_timeout_secs.max(1));
-        match tokio::time::timeout(timeout, fut).await {
-            Err(_) => Err(format!("command timed out after {}s", self.limits.bash_timeout_secs)),
-            Ok(Err(e)) => Err(format!("failed to run bash: {e}")),
-            Ok(Ok(out)) => {
-                let mut s = String::new();
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if !stdout.is_empty() {
-                    s.push_str(&stdout);
-                }
-                if !stderr.is_empty() {
-                    if !s.is_empty() && !s.ends_with('\n') {
-                        s.push('\n');
-                    }
-                    s.push_str(&stderr);
-                }
-                let code = out.status.code().unwrap_or(-1);
-                if s.trim().is_empty() {
-                    s = format!("(exit {code})");
-                } else if code != 0 {
-                    s = format!("{s}\n(exit {code})");
-                }
-                if code == 0 { Ok(s) } else { Err(s) }
+        let mut wait = Box::pin(child.wait_with_output());
+        let cancelled = async {
+            match &self.cancel {
+                Some(cancel) => cancel.cancelled().await,
+                None => std::future::pending::<()>().await,
             }
+        };
+        let out = tokio::select! {
+            biased;
+            _ = cancelled => {
+                let level = self.cancel.as_ref().map(Cancel::level).unwrap_or(0);
+                // SIGINT was already sent when the interrupt was requested.
+                // Give the process a moment to exit cleanly; a force stop or
+                // an unresponsive process is killed as a group.
+                if level < 2 {
+                    if tokio::time::timeout(INTERRUPT_GRACE, &mut wait).await.is_err() {
+                        if let Some(cancel) = &self.cancel {
+                            cancel.kill_process_group();
+                        }
+                    }
+                }
+                return Err(self.cancel.as_ref().map(|c| c.error().to_string()).unwrap_or_else(|| "interrupted".into()));
+            }
+            res = &mut wait => res.map_err(|e| format!("failed to run bash: {e}"))?,
+            _ = tokio::time::sleep(timeout) => {
+                if let Some(cancel) = &self.cancel {
+                    cancel.kill_process_group();
+                }
+                return Err(format!("command timed out after {}s", self.limits.bash_timeout_secs));
+            }
+        };
+        let mut s = String::new();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stdout.is_empty() {
+            s.push_str(&stdout);
         }
+        if !stderr.is_empty() {
+            if !s.is_empty() && !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s.push_str(&stderr);
+        }
+        let code = out.status.code().unwrap_or(-1);
+        if s.trim().is_empty() {
+            s = format!("(exit {code})");
+        } else if code != 0 {
+            s = format!("{s}\n(exit {code})");
+        }
+        if code == 0 { Ok(s) } else { Err(s) }
     }
 
     fn read_file(&self, input: &Value) -> Result<String, String> {
@@ -337,5 +408,47 @@ mod tests {
         assert!(c.starts_with('H'));
         assert!(c.ends_with('T'));
         assert!(c.len() < 300);
+    }
+
+    #[tokio::test]
+    async fn bash_interrupt_stops_a_running_command() {
+        let mut tools = ToolRegistry::new(
+            vec!["bash".into()],
+            std::env::temp_dir(),
+            crate::config::Limits::default(),
+        );
+        let cancel = Cancel::new();
+        tools.set_cancel(cancel.clone());
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            trigger.interrupt();
+        });
+        let started = std::time::Instant::now();
+        let res = tools.execute("bash", &json!({"command": "sleep 30"}), true).await;
+        assert!(res.is_error, "{res:?}");
+        assert!(res.content.contains("interrupted"), "{}", res.content);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn bash_force_stop_stops_a_running_command() {
+        let mut tools = ToolRegistry::new(
+            vec!["bash".into()],
+            std::env::temp_dir(),
+            crate::config::Limits::default(),
+        );
+        let cancel = Cancel::new();
+        tools.set_cancel(cancel.clone());
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            trigger.force_stop();
+        });
+        let started = std::time::Instant::now();
+        let res = tools.execute("bash", &json!({"command": "sleep 30"}), true).await;
+        assert!(res.is_error, "{res:?}");
+        assert!(res.content.contains("force-stopped"), "{}", res.content);
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

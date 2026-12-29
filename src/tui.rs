@@ -9,6 +9,7 @@
 //!
 //! Built on crossterm only — no ratatui, no extra runtime.
 
+use crate::cancel::Cancel;
 use anyhow::Result;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
@@ -20,6 +21,7 @@ use crossterm::style::Print;
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, queue};
 use futures_util::StreamExt;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,9 +33,27 @@ const TICK: Duration = Duration::from_millis(90);
 const TYPE_TICK: Duration = Duration::from_millis(30);
 /// Rows of the slash-command popup that are visible at once.
 const POPUP_ROWS: usize = 6;
-/// Rows reserved below the input box for the live model/permission/context
-/// footer (permission + context + model on one line, key hints on the next).
-pub const FOOTER_ROWS: usize = 2;
+/// Rows reserved below the input box for the live context/model footer. The
+/// key hints live at the bottom of the side panel, the spinner in the log.
+pub const FOOTER_ROWS: usize = 1;
+/// Hint shown beside `⠋ calculating…` while a prompt runs.
+pub const ESC_INTERRUPT_HINT: &str = "esc 2x to interrupt";
+
+/// What a fresh `Esc` press during a running turn means: the first one
+/// interrupts, a second one while it is still running force-stops it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterruptAction {
+    Interrupt,
+    ForceStop,
+}
+
+fn interrupt_action(already_interrupting: bool) -> InterruptAction {
+    if already_interrupting {
+        InterruptAction::ForceStop
+    } else {
+        InterruptAction::Interrupt
+    }
+}
 /// Rows the input box's own frame costs: its top and bottom border.
 pub const INPUT_FRAME_ROWS: usize = 2;
 
@@ -88,6 +108,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "sessions", args: "", desc: "list sessions and resume one" },
     SlashCommand { name: "session", args: "[name|rename <new>|delete [name]]", desc: "show, switch, rename or delete a session" },
     SlashCommand { name: "history", args: "[n|all]", desc: "show the stored history of this session" },
+    SlashCommand { name: "title", args: "[auto|clear|<text>]", desc: "show, set or auto-derive the session title from the conversation" },
     SlashCommand { name: "new", args: "[name]", desc: "start a new session and clear the log" },
     SlashCommand { name: "clear", args: "", desc: "clear this session's history and the log" },
     SlashCommand { name: "image", args: "<path>", desc: "attach an image (png/jpeg/gif/webp) to the next message" },
@@ -206,23 +227,6 @@ impl Scope {
     }
 }
 
-/// Cells a tool row's body gives up to its box: one padding cell on each side
-/// inside the fill plus one cell of margin before the right border (the bar's
-/// trailing space is the left margin).
-const TOOL_INSET: usize = 3;
-
-/// Background/foreground SGR codes painting a tool row, `None` for every
-/// other row. Running calls sit on yellow, finished ones on green, failures
-/// on red; the text flips to black (white on red) for contrast.
-fn tool_paint(color: bool, scope: Scope, running: bool) -> Option<(&'static str, &'static str)> {
-    match (color, scope, running) {
-        (true, Scope::Tool, true) => Some(("43", "30")),
-        (true, Scope::Tool, false) => Some(("42", "30")),
-        (true, Scope::ToolFail, _) => Some(("41", "97")),
-        _ => None,
-    }
-}
-
 /// An entry in the transcript: body text plus its scope.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogLine {
@@ -247,6 +251,9 @@ pub struct ToolCall {
     pub ok: Option<bool>,
     pub preview: String,
     pub output: String,
+    /// When the call started / finished, for the elapsed counter.
+    pub started: Instant,
+    pub ended: Option<Instant>,
 }
 
 impl LogLine {
@@ -268,6 +275,12 @@ pub struct Row {
     pub accent: Option<(usize, usize)>,
     /// A line of a tool's output in the expanded view: plain dim text, no fill.
     pub output: bool,
+    /// The step in progress (running tool, reply being streamed, or the
+    /// `thinking…` placeholder): its label column shows the spinner.
+    pub live: bool,
+    /// Time spent in the step in progress (the placeholder or a running
+    /// tool call); drawn after the text as a live counter.
+    pub elapsed: Option<Duration>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -404,6 +417,9 @@ struct Inner {
     /// Tool calls shown with their command and output (Ctrl-O) instead of
     /// folded into one summary row.
     tools_expanded: bool,
+    /// Start of the current step (waiting for the model, or a tool call),
+    /// for the elapsed counter on the live row.
+    step_since: Option<Instant>,
     /// Permission picked with Shift+Tab, waiting for the REPL to arm it.
     mode_request: Option<crate::guard::PermissionMode>,
 }
@@ -444,9 +460,14 @@ impl Transcript {
                 ok: None,
                 preview: String::new(),
                 output: String::new(),
+                started: Instant::now(),
+                ended: None,
             }),
         });
         g.rev += 1;
+        if g.busy {
+            g.step_since = Some(Instant::now());
+        }
     }
 
     /// Complete the newest running call to `name`, turning the row green (or
@@ -458,6 +479,9 @@ impl Transcript {
         let scope = if ok { Scope::Tool } else { Scope::ToolFail };
         let mut g = self.inner.lock().unwrap();
         flush_pending(&mut g);
+        if g.busy {
+            g.step_since = Some(Instant::now());
+        }
         if let Some(line) = g
             .lines
             .iter_mut()
@@ -471,6 +495,7 @@ impl Transcript {
                 t.ok = Some(ok);
                 t.preview = preview.to_string();
                 t.output = output.to_string();
+                t.ended = Some(Instant::now());
             }
             g.rev += 1;
             return;
@@ -482,6 +507,8 @@ impl Transcript {
             ok: Some(ok),
             preview: preview.to_string(),
             output: output.to_string(),
+            started: Instant::now(),
+            ended: Some(Instant::now()),
         });
         g.lines.push(line);
         g.rev += 1;
@@ -654,7 +681,9 @@ impl Transcript {
     }
 
     pub fn set_busy(&self, busy: bool) {
-        self.inner.lock().unwrap().busy = busy;
+        let mut g = self.inner.lock().unwrap();
+        g.busy = busy;
+        g.step_since = busy.then(Instant::now);
     }
 
     pub fn is_busy(&self) -> bool {
@@ -691,6 +720,17 @@ impl Transcript {
         let mut g = self.inner.lock().unwrap();
         g.status.cache_pct = Some(cache_pct);
         g.status.tok_per_sec = Some(tok_per_sec);
+        g.status_rev += 1;
+    }
+
+    /// Forget the last prompt's cache/speed numbers: a new prompt is starting
+    /// (the footer shows "calculating…" until it ends) or the session changed,
+    /// so the old figures no longer describe anything on screen.
+    pub fn clear_turn_stats(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.status.cache_pct = None;
+        g.status.tok_per_sec = None;
+        g.status_rev += 1;
     }
 
     /// Update the working directory and session title shown in the side panel.
@@ -774,10 +814,12 @@ impl Transcript {
             let mut in_list = false;
             let mut entries = tool_entries(&g.lines, g.tools_expanded);
             if !g.partial.is_empty() {
-                entries.push(Entry::plain(g.partial.clone(), g.partial_scope.unwrap_or(Scope::Assistant)));
+                let mut e = Entry::plain(g.partial.clone(), g.partial_scope.unwrap_or(Scope::Assistant));
+                e.live = true;
+                entries.push(e);
             }
             let mut prev_kind: Option<Scope> = None;
-            for Entry { text, scope, continuation, running, output } in entries {
+            for Entry { text, scope, continuation, running, output, live } in entries {
                 let text = text.as_str();
                 // A blank spacer row between runs of different kinds (hx vs
                 // tool), never between same-kind neighbours. Tool/ToolFail are
@@ -801,14 +843,17 @@ impl Transcript {
                             heading: false,
                             accent: None,
                             output: false,
+                            live: false,
+                            elapsed: None,
                         });
                     }
                     prev_kind = Some(kind);
                 }
                 let p = pretty_reply_line(text, scope, width, &mut in_list);
-                // Tool rows render inside an inset box, so wrap them narrower.
+                // Tool rows are plain text now; a running one leaves room for
+                // its spinner + counter.
                 let wrap_w = match scope {
-                    Scope::Tool | Scope::ToolFail => width.saturating_sub(TOOL_INSET).max(1),
+                    Scope::Tool | Scope::ToolFail if running => width.saturating_sub(LIVE_RESERVE).max(1),
                     _ => width,
                 };
                 for (i, part) in wrap_hanging(&p.text, wrap_w, p.hang).into_iter().enumerate() {
@@ -823,12 +868,34 @@ impl Transcript {
                         heading: p.heading,
                         accent: if i == 0 { p.accent } else { None },
                         output,
+                        // only the labelled row carries the spinner
+                        live: (live || running) && !continuation && i == 0,
+                        elapsed: None,
                     });
                 }
             }
             g.cache = Some((width, g.rev, rows));
         }
-        let total = g.cache.as_ref().unwrap().2.len();
+        // While a prompt runs with no step visibly in flight (waiting for the
+        // model, or between steps), a placeholder row carries the spinner.
+        // A reply still being typed out between two lines (partial empty,
+        // text pending) keeps the spinner on its last labelled row instead.
+        let cached = g.cache.as_ref().unwrap().2.len();
+        let (placeholder, carry) = {
+            let rows = &g.cache.as_ref().unwrap().2;
+            if !g.busy || rows.iter().any(|r| r.live) {
+                (false, None)
+            } else {
+                let last = rows.iter().rposition(|r| !r.continuation && !r.text.trim().is_empty());
+                match last {
+                    Some(i) if !g.pending.is_empty() && matches!(rows[i].scope, Scope::Assistant | Scope::Code) => {
+                        (false, Some(i))
+                    }
+                    _ => (true, None),
+                }
+            }
+        };
+        let total = cached + placeholder as usize;
         g.content_rows = total;
         let max_scroll = total.saturating_sub(height);
         if g.scroll > max_scroll {
@@ -837,10 +904,97 @@ impl Transcript {
         let scroll = g.scroll;
         let end = total.saturating_sub(scroll);
         let start = end.saturating_sub(height);
-        let visible = g.cache.as_ref().unwrap().2[start..end].to_vec();
+        let rows = &g.cache.as_ref().unwrap().2;
+        let mut visible = rows[start.min(cached)..end.min(cached)].to_vec();
+        if let Some(i) = carry {
+            if (start..end).contains(&i) {
+                visible[i - start].live = true;
+            }
+        }
+        if placeholder && end > cached {
+            let waited = g.step_since.map(|t| t.elapsed()).unwrap_or_default();
+            // Blank rows above and below so the live step breathes.
+            let blank = || Row {
+                text: String::new(),
+                scope: Scope::System,
+                continuation: true,
+                running: false,
+                heading: false,
+                accent: None,
+                output: false,
+                live: false,
+                elapsed: None,
+            };
+            if !visible.last().map(|r| r.text.trim().is_empty()).unwrap_or(true) {
+                visible.push(blank());
+            }
+            visible.push(Row {
+                text: format!("{}…", thinking_word(waited)),
+                scope: Scope::Assistant,
+                continuation: false,
+                running: true,
+                heading: false,
+                accent: None,
+                output: false,
+                live: true,
+                elapsed: Some(waited),
+            });
+            visible.push(blank());
+        }
+        // A running tool call counts its own time too.
+        if let Some(since) = g.step_since {
+            for r in visible.iter_mut().filter(|r| r.live && r.running && r.elapsed.is_none()) {
+                r.elapsed = Some(since.elapsed());
+            }
+        }
+        // The placeholder and its blank margins are appended past the cached
+        // rows, so a full box would push the live row off the bottom (the
+        // renderer only paints `height` rows). Keep the newest rows instead.
+        if visible.len() > height {
+            visible.drain(0..visible.len() - height);
+        }
         Snapshot { rows: visible, scroll }
     }
 }
+
+/// Words cycled on the waiting row, one every [`THINKING_WORD_EVERY`],
+/// the way Claude's CLI keeps a long wait visibly alive.
+const THINKING_WORDS: [&str; 12] = [
+    "Thinking",
+    "Pondering",
+    "Reasoning",
+    "Mulling",
+    "Cogitating",
+    "Ruminating",
+    "Brewing",
+    "Percolating",
+    "Noodling",
+    "Synthesizing",
+    "Crafting",
+    "Conjuring",
+];
+const THINKING_WORD_EVERY: Duration = Duration::from_secs(3);
+
+/// The verb shown after waiting `elapsed` for the model.
+fn thinking_word(elapsed: Duration) -> &'static str {
+    let i = (elapsed.as_secs() / THINKING_WORD_EVERY.as_secs()) as usize;
+    THINKING_WORDS[i % THINKING_WORDS.len()]
+}
+
+/// `7s`, `1m 05s`, `1h 02m`: the live step counter.
+fn fmt_elapsed(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+/// Cells kept free on a running tool row for the spinner and the counter.
+const LIVE_RESERVE: usize = 12;
 
 /// One logical line fed to the wrapper in [`Transcript::snapshot`].
 struct Entry {
@@ -850,11 +1004,13 @@ struct Entry {
     running: bool,
     /// Tool output line in the expanded view.
     output: bool,
+    /// The streamed reply row still being written.
+    live: bool,
 }
 
 impl Entry {
     fn plain(text: String, scope: Scope) -> Self {
-        Entry { text, scope, continuation: false, running: false, output: false }
+        Entry { text, scope, continuation: false, running: false, output: false, live: false }
     }
 }
 
@@ -877,6 +1033,7 @@ fn tool_entries(lines: &[LogLine], expanded: bool) -> Vec<Entry> {
                 continuation: l.continuation,
                 running: l.running,
                 output: false,
+                live: false,
             });
             i += 1;
             continue;
@@ -903,8 +1060,12 @@ fn expanded_call(c: &ToolCall) -> Vec<Entry> {
         Some(true) => ("✓", Scope::Tool, false),
         Some(false) => ("✗", Scope::ToolFail, false),
     };
-    let head = if c.detail.is_empty() { format!("{mark} {}", c.name) } else { format!("{mark} {}  {}", c.name, c.detail) };
-    let mut v = vec![Entry { text: head, scope, continuation: false, running, output: false }];
+    let mut head = if c.detail.is_empty() { format!("{mark} {}", c.name) } else { format!("{mark} {}  {}", c.name, c.detail) };
+    // A finished call keeps how long it took.
+    if let Some(end) = c.ended {
+        head.push_str(&format!(" · {}", fmt_elapsed(end - c.started)));
+    }
+    let mut v = vec![Entry { text: head, scope, continuation: false, running, output: false, live: false }];
     let body = if c.output.is_empty() { c.preview.as_str() } else { c.output.as_str() };
     let body_lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
     for line in body_lines.iter().take(TOOL_OUTPUT_LINES) {
@@ -914,6 +1075,7 @@ fn expanded_call(c: &ToolCall) -> Vec<Entry> {
             continuation: true,
             running: false,
             output: true,
+            live: false,
         });
     }
     if body_lines.len() > TOOL_OUTPUT_LINES {
@@ -923,6 +1085,7 @@ fn expanded_call(c: &ToolCall) -> Vec<Entry> {
             continuation: true,
             running: false,
             output: true,
+            live: false,
         });
     }
     v
@@ -965,6 +1128,13 @@ fn folded_calls(calls: &[&ToolCall]) -> Entry {
         None if failed > 0 => format!("✗ {summary} · {failed} failed"),
         None => format!("✓ {summary}"),
     };
+    // A finished batch keeps how long the whole run took.
+    let done: Vec<_> = calls.iter().filter_map(|c| c.ended).collect();
+    if done.len() == calls.len() && !done.is_empty() {
+        let start = calls.iter().map(|c| c.started).min().unwrap();
+        let end = done.into_iter().max().unwrap();
+        text.push_str(&format!(" · {}", fmt_elapsed(end - start)));
+    }
     if running.is_none() {
         text.push_str("  (ctrl-o expand)");
     }
@@ -974,6 +1144,7 @@ fn folded_calls(calls: &[&ToolCall]) -> Entry {
         continuation: false,
         running: running.is_some(),
         output: false,
+        live: false,
     }
 }
 
@@ -1232,7 +1403,7 @@ const NO_MCP: &str = "<no mcp connection>";
 /// `height` rows. "session", "folder" and "commands" are section labels the
 /// renderer paints dim. Live model/permission/context facts live in the footer
 /// below the input instead, so the prompt box sits a little higher.
-pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String> {
+pub fn sidebar_lines(status: &Status, width: usize, height: usize, tools_expanded: bool) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     rows.push("session".to_string());
     for part in wrap_line(&status.session, width.saturating_sub(1).max(8)) {
@@ -1266,11 +1437,34 @@ pub fn sidebar_lines(status: &Status, width: usize, height: usize) -> Vec<String
     rows.push(String::new());
     rows.push("permission".to_string());
     rows.push(format!(" {}", mode_label(status)));
-    rows.push(" shift+tab to switch".to_string());
+    // Key hints pinned to the bottom of the panel, below a blank gap; dropped
+    // when the panel is too short to show them under the content.
+    let keys = sidebar_keys(width, tools_expanded);
+    if rows.len() + 1 + keys.len() <= height {
+        rows.resize(height - keys.len(), String::new());
+        rows.extend(keys);
+    }
     rows.iter()
         .map(|l| truncate_display(l, width))
         .take(height)
         .collect()
+}
+
+/// The `keys` block at the bottom of the side panel: key on the left,
+/// action flush right.
+pub fn sidebar_keys(width: usize, tools_expanded: bool) -> Vec<String> {
+    let tools = if tools_expanded { "collapse tools" } else { "expand tools" };
+    let mut rows = vec!["keys".to_string()];
+    for (key, what) in [
+        (" shift+tab", "permission"),
+        (" shift/alt+enter", "newline"),
+        (" pgup/pgdn", "scroll"),
+        (" ctrl-o", tools),
+        (" ctrl-c", "interrupt"),
+    ] {
+        rows.push(justify_row(key, what, width));
+    }
+    rows
 }
 
 /// The permission shown in the panel; `plan` until one is set.
@@ -1278,7 +1472,8 @@ pub fn mode_label(status: &Status) -> &str {
     if status.mode.is_empty() { "plan" } else { &status.mode }
 }
 
-/// `cache 82% · 41 tok/s` for the last turn ("" before the first turn).
+/// `cache 82% · 41 tok/s` for the last prompt ("" before the first one).
+/// The numbers are per prompt — that prompt's own usage, not session totals.
 pub fn turn_stats(status: &Status) -> String {
     let mut parts = Vec::new();
     if let Some(c) = status.cache_pct {
@@ -1290,24 +1485,50 @@ pub fn turn_stats(status: &Status) -> String {
     parts.join(" · ")
 }
 
-/// Rows shown *below* the input box. The first line carries the live facts —
-/// permission mode and context meter on the left, model + provider pushed to
-/// the right edge — and the second carries the working/scroll status on the
-/// left with the key hints (`Shift/Alt+Enter newline · …`) right-aligned
-/// beside them. `status_left`/`hint` are passed in because the spinner and the
-/// scroll offset change per frame.
-pub fn footer_lines(status: &Status, width: usize, status_left: &str, hint: &str) -> Vec<String> {
+/// The row shown *below* the input box: the context meter and the last
+/// prompt's cache/speed on the left, model + provider pushed to the right
+/// edge. The key hints moved to the bottom of the side panel and the spinner
+/// to the log's label column.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn footer_lines(status: &Status, width: usize) -> Vec<String> {
+    footer_lines_with(status, width, None)
+}
+
+/// [`footer_lines`] while a prompt runs: `spinner` is the current frame, and
+/// the cache/speed slot shows `⠋ calculating…` instead of numbers — they are
+/// only known once the prompt finishes.
+pub fn footer_lines_with(status: &Status, width: usize, spinner: Option<&str>) -> Vec<String> {
+    let model = format!("{} ({})", status.model, status.provider);
+    if let Some(frame) = spinner {
+        let context = format!("{} {}", context_bar(status), context_detail(status));
+        let indicator = format!("{frame} calculating… · {ESC_INTERRUPT_HINT}");
+        // Keep the running indicator + Esc hint whole: on narrow terminals
+        // shorten the context prefix before it rather than clipping the hint.
+        let right_w = display_width(&truncate_display(&model, width));
+        let left_room = width.saturating_sub(right_w + 1);
+        let sep = " · ";
+        let left = if display_width(&context) + display_width(sep) + display_width(&indicator) <= left_room {
+            format!("{context}{sep}{indicator}")
+        } else if display_width(&indicator) <= left_room {
+            let room = left_room.saturating_sub(display_width(&indicator) + display_width(sep));
+            let prefix = truncate_display(&context, room);
+            if prefix.is_empty() {
+                indicator
+            } else {
+                format!("{prefix}{sep}{indicator}")
+            }
+        } else {
+            truncate_display(&indicator, left_room)
+        };
+        return vec![justify_row(&left, &model, width)];
+    }
     let mut facts = format!("{} {}", context_bar(status), context_detail(status));
     let stats = turn_stats(status);
     if !stats.is_empty() {
         facts.push_str(" · ");
         facts.push_str(&stats);
     }
-    let model = format!("{} ({})", status.model, status.provider);
-    vec![
-        justify_row(&facts, &model, width),
-        justify_row(status_left, hint, width),
-    ]
+    vec![justify_row(&facts, &model, width)]
 }
 
 /// Lay out one footer row: `left` at the margin, `right` flush to the right
@@ -1993,6 +2214,23 @@ impl Drop for Screen {
     }
 }
 
+/// Build the terminal tab title from the header title (`hx chat · <label>`),
+/// the busy flag, and the current spinner frame.
+fn tab_title_for(header: &str, busy: bool, frame: &str) -> String {
+    let label: String = header
+        .strip_prefix("hx chat · ")
+        .unwrap_or(header)
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut t = if label.is_empty() { "⌬ HX".to_string() } else { format!("⌬ HX | {label}") };
+    if busy {
+        t.push_str(&format!(" {frame}"));
+    }
+    t
+}
+
 /// Full-screen chat UI.
 pub struct Live {
     screen: Screen,
@@ -2013,6 +2251,12 @@ pub struct Live {
     last_tick: Instant,
     /// `Transcript::status_rev` at the last idle repaint.
     drawn_status_rev: u64,
+    /// Last terminal tab title written (OSC 2), so it is only sent when it
+    /// changes.
+    last_tab: Option<String>,
+    /// Keys/mouse events seen while a turn ran that were not interrupts, kept
+    /// for the next prompt instead of being swallowed.
+    pending_events: VecDeque<Event>,
 }
 
 impl Live {
@@ -2031,6 +2275,8 @@ impl Live {
             spinner: 0,
             last_tick: Instant::now(),
             drawn_status_rev: 0,
+            last_tab: None,
+            pending_events: VecDeque::new(),
         })
     }
 
@@ -2078,6 +2324,27 @@ impl Live {
 
     pub fn shutdown(&mut self) {
         self.screen.leave();
+        // Hand the tab back: the title drops the spinner (nothing runs).
+        let want = self.tab_title();
+        let mut out = std::io::stdout();
+        let _ = queue!(out, Print(format!("\x1b]2;{want}\x07")));
+        let _ = out.flush();
+    }
+
+    /// The terminal tab title: `⌬ HX | <session title>`, with a spinner frame
+    /// appended while a process runs, so the tab shows which session this is
+    /// and whether hx is working.
+    fn tab_title(&self) -> String {
+        tab_title_for(&self.title, self.transcript.is_busy(), SPINNER[self.spinner % SPINNER.len()])
+    }
+
+    /// Push the tab title to the terminal (OSC 2), only when it changed.
+    fn sync_tab_title(&mut self, out: &mut Vec<u8>) {
+        let want = self.tab_title();
+        if self.last_tab.as_deref() != Some(want.as_str()) {
+            let _ = queue!(out, Print(format!("\x1b]2;{want}\x07")));
+            self.last_tab = Some(want);
+        }
     }
 
     /// Replace the header title (used when `/session` or `/new` switches session).
@@ -2282,6 +2549,8 @@ impl Live {
         // clipped and every row is exactly as wide as the box.
         let label_w = 5usize;
         let head_w = label_w + 2;
+        let frame = SPINNER[self.spinner % SPINNER.len()];
+        self.sync_tab_title(&mut out);
         let body_w = inner_w.saturating_sub(head_w + 2);
         let snap = self.transcript.snapshot(body_w, inner_h);
         let box_title = if snap.scroll > 0 {
@@ -2303,13 +2572,15 @@ impl Live {
             for r in 0..inner_h {
                 let y = 2 + r as u16;
                 let row = snap.rows.get(r);
-                let (text, scope, cont, running, heading) = match row {
-                    Some(row) => (row.text.as_str(), row.scope, row.continuation, row.running, row.heading),
-                    None => ("", Scope::System, true, false, false),
+                let (text, scope, cont, running, heading, live) = match row {
+                    Some(row) => (row.text.as_str(), row.scope, row.continuation, row.running, row.heading, row.live),
+                    None => ("", Scope::System, true, false, false, false),
                 };
                 let accent = row.and_then(|r| r.accent);
+                let elapsed = row.and_then(|r| r.elapsed);
+                // `⠋ 12s` drawn beside a live step.
+                let live_tag = elapsed.map(|d| format!("{frame} {}", fmt_elapsed(d)));
                 let output_row = row.map(|r| r.output).unwrap_or(false);
-                let tool_bg = if output_row { None } else { tool_paint(self.color, scope, running) };
                 queue!(out, MoveTo(0, y), Print(self.dim("│")))?;
                 if cont || text.trim().is_empty() {
                     // continuation/blank row: no gutter or label, just the bar
@@ -2321,10 +2592,13 @@ impl Live {
                     )?;
                 } else {
                     let gutter = scope.gutter();
-                    let label = scope.label();
+                    // A step with its own counter (waiting row, running tool)
+                    // shows the spinner next to its text; a reply being
+                    // streamed keeps it in the label column.
+                    let label = if live && elapsed.is_none() { frame } else { scope.label() };
                     let pad = label_w.saturating_sub(display_width(label));
                     // Running tool calls are yellow, finished ones green (red on failure).
-                    let code = if running { "1;33" } else { scope.sgr() };
+                    let code = if running || live { "1;33" } else { scope.sgr() };
                     let head = format!("{gutter} {label}");
                     let painted_head = if self.color && !code.is_empty() {
                         format!("\x1b[{}m{head}\x1b[0m", code)
@@ -2339,18 +2613,42 @@ impl Live {
                         Print(" ")
                     )?;
                 }
-                // Tool entries: the body sits in a filled box (yellow while
-                // running, green when done, red on failure) inset from the
-                // bar and the right border; the gutter and label stay on the
-                // terminal background.
-                if let Some((bg, fg)) = tool_bg {
-                    let inner = body_w.saturating_sub(TOOL_INSET);
-                    let clipped = truncate_display(&spans_plain(&parse_spans(text)), inner);
-                    let fill = " ".repeat(inner.saturating_sub(display_width(&clipped)));
+                // Tool calls: coloured text only, no background fill. Yellow
+                // while running, green when done, red on failure. A running
+                // call keeps its spinner + elapsed counter at the row's right
+                // edge.
+                if matches!(scope, Scope::Tool | Scope::ToolFail) && !output_row {
+                    let code = if running { "33" } else { scope.body_sgr() };
+                    let tag = live_tag.as_deref().map(|t| format!("  {t}")).unwrap_or_default();
+                    let tag_w = display_width(&tag);
+                    let text_w = body_w.saturating_sub(tag_w);
+                    let spans = parse_spans(text);
+                    let trimmed = trim_spans(&spans, text_w.max(1));
+                    let body = if self.color {
+                        spans_ansi(&trimmed, code)
+                    } else {
+                        spans_plain(&trimmed)
+                    };
+                    let w = display_width(&spans_plain(&trimmed));
+                    let pad = " ".repeat(text_w.saturating_sub(w));
                     queue!(
                         out,
-                        Print(format!("\x1b[{bg};{fg}m {clipped}{fill} \x1b[0m")),
-                        Print(" ".repeat(body_w.saturating_sub(inner + 2))),
+                        Print(body),
+                        Print(pad),
+                        Print(if tag.is_empty() { String::new() } else { self.sgr("2", &tag) }),
+                        Print(self.dim("│"))
+                    )?;
+                    continue;
+                }
+                // The waiting row: `⠋ Pondering…  12s`, all in the live colour.
+                if live_tag.is_some() && scope == Scope::Assistant {
+                    let d = fmt_elapsed(elapsed.unwrap_or_default());
+                    let shown = truncate_display(&format!("{frame} {text}  {d}"), body_w);
+                    let pad = body_w.saturating_sub(display_width(&shown));
+                    queue!(
+                        out,
+                        Print(self.sgr("33", &shown)),
+                        Print(" ".repeat(pad)),
                         Print(self.dim("│"))
                     )?;
                     continue;
@@ -2418,23 +2716,9 @@ impl Live {
         }
 
         // ---- rows under the log box: the input box (frame + interior) and the
-        // footer below it. The status line that used to sit here is gone; the
-        // spinner and scroll hint now live in the footer.
+        // one-row footer below it. The spinner sits in the log's label column
+        // and the key hints at the bottom of the side panel.
         let spinning = self.transcript.is_busy();
-        let status_left = if spinning {
-            format!("{} working…", SPINNER[self.spinner % SPINNER.len()])
-        } else if snap.scroll > 0 {
-            format!("↑ {} more lines above · End to bottom", snap.scroll)
-        } else {
-            String::new()
-        };
-        let hint = if spinning {
-            String::new()
-        } else {
-            let tools = if self.transcript.tools_expanded() { "collapse" } else { "expand" };
-            format!("Shift+Tab permission · Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-O {tools} tools · Ctrl-C")
-        };
-        let hint = hint.as_str();
 
         // ---- slash-command popup (above the input box)
         if self.completion.is_open() {
@@ -2488,10 +2772,9 @@ impl Live {
             queue!(out, MoveTo(0, bottom_y), Print(self.dim(&format!("╰{}╯", "─".repeat(box_inner)))))?;
         }
 
-        // ---- footer under the input box: permission + context on the left and
-        // the model on the right, then the status and key hints right-aligned
-        // beside them.
-        let footer_rows = footer_lines(&self.transcript.status(), main_w, &status_left, hint);
+        // ---- footer under the input box: context + prompt stats on the left,
+        // the model on the right.
+        let footer_rows = footer_lines_with(&self.transcript.status(), main_w, spinning.then_some(frame));
         for (i, line) in footer_rows.iter().enumerate() {
             let row_y = bottom_y + 1 + i as u16;
             if row_y as usize >= rows {
@@ -2525,7 +2808,8 @@ impl Live {
         let interior_w = width.saturating_sub(2);
         let interior_h = height.saturating_sub(2);
         let status = self.transcript.status();
-        let lines = sidebar_lines(&status, interior_w, interior_h);
+        let lines = sidebar_lines(&status, interior_w, interior_h, self.transcript.tools_expanded());
+        let keys_row = lines.iter().position(|l| l == "keys");
         let mode_row = lines.iter().position(|l| l == "permission").map(|i| i + 1);
         let title = truncate_display(" status ", interior_w.saturating_sub(1));
         let top = format!(
@@ -2541,12 +2825,12 @@ impl Live {
         for i in 0..interior_h {
             let y = 2 + i as u16;
             let line = lines.get(i).map(String::as_str).unwrap_or("");
-            let label = matches!(line, "session" | "folder" | "mcp" | "permission");
+            let label = matches!(line, "session" | "folder" | "mcp" | "permission" | "keys");
             let painted = if label {
                 self.dim(line)
             } else if Some(i) == mode_row {
                 format!(" {}", self.sgr(mode_sgr(mode_label(&status)), line.trim_start()))
-            } else if Some(i) == mode_row.map(|r| r + 2) {
+            } else if keys_row.is_some_and(|k| i > k) {
                 self.dim(line)
             } else {
                 self.paint_mcp_row(line)
@@ -2584,6 +2868,15 @@ impl Live {
         }
     }
 
+    /// Next terminal event, replaying keys and mouse events that arrived while
+    /// a turn was running and were kept for the prompt.
+    async fn next_event(&mut self) -> Option<std::io::Result<Event>> {
+        if let Some(ev) = self.pending_events.pop_front() {
+            return Some(Ok(ev));
+        }
+        self.events.next().await
+    }
+
     /// Read a submitted line. `approval` shows a question box above the input.
     /// Ctrl-C yields `Interrupted` (caller decides), Ctrl-D on empty yields `Eof`.
     pub async fn read_line(&mut self, prompt: &str, approval: Option<&str>) -> Result<PromptResult> {
@@ -2598,7 +2891,7 @@ impl Live {
         self.last_tick = Instant::now();
         loop {
             tokio::select! {
-                ev = self.events.next() => {
+                ev = self.next_event() => {
                     let Some(ev) = ev else { return Ok(PromptResult::Eof) };
                     match ev? {
                         Event::Key(KeyEvent { code, modifiers, kind, .. }) => {
@@ -2873,11 +3166,11 @@ impl Live {
         self.draw(prompt, None)
     }
 
-    /// Drive one agent turn: repaint (spinner) while it streams, and answer
-    /// approval requests inline instead of touching the raw terminal.
+    /// Drive one agent turn: repaint (spinner) while it streams, answer
+    /// approval requests inline, and handle Esc (interrupt / force stop).
     pub async fn run_turn<T, F, Fut>(&mut self, turn: F) -> Result<T>
     where
-        F: FnOnce(Approver) -> Fut,
+        F: FnOnce(Approver, Cancel) -> Fut,
         Fut: std::future::Future<Output = T>,
     {
         use tokio::sync::{mpsc, oneshot};
@@ -2892,11 +3185,56 @@ impl Live {
                 rrx.await.unwrap_or(false)
             })
         });
+        let cancel = Cancel::new();
         self.transcript.set_busy(true);
-        let mut fut = Box::pin(turn(approver));
+        let mut fut = Box::pin(turn(approver, cancel.clone()));
         let mut result: Option<T> = None;
+        let mut interrupting = false;
         loop {
+            let tick = if self.transcript.has_pending() { TYPE_TICK } else { TICK };
             tokio::select! {
+                // Read live events here; keys that are not interrupts are
+                // deferred in `pending_events` for the next prompt instead of
+                // being replayed into this select loop.
+                ev = self.events.next(), if result.is_none() => {
+                    let Some(ev) = ev else {
+                        self.transcript.set_busy(false);
+                        return Err(anyhow::anyhow!("terminal input closed"));
+                    };
+                    let ev = match ev {
+                        Ok(ev) => ev,
+                        Err(e) => {
+                            self.transcript.set_busy(false);
+                            return Err(e.into());
+                        }
+                    };
+                    let is_interrupt = match &ev {
+                        Event::Key(KeyEvent { code, modifiers, kind, .. })
+                            if *kind != KeyEventKind::Release =>
+                        {
+                            *code == KeyCode::Esc
+                                || (*code == KeyCode::Char('c')
+                                    && modifiers.contains(KeyModifiers::CONTROL))
+                        }
+                        _ => false,
+                    };
+                    if is_interrupt {
+                        match interrupt_action(interrupting) {
+                            InterruptAction::Interrupt => {
+                                interrupting = true;
+                                cancel.interrupt();
+                            }
+                            InterruptAction::ForceStop => {
+                                cancel.force_stop();
+                                self.transcript.set_busy(false);
+                                return Err(anyhow::anyhow!(crate::cancel::FORCE_STOPPED));
+                            }
+                        }
+                    } else {
+                        self.pending_events.push_back(ev);
+                    }
+                    continue;
+                }
                 out = &mut fut, if result.is_none() => {
                     result = Some(out);
                 }
@@ -2908,17 +3246,34 @@ impl Live {
                     if req.credential {
                         q.push_str("\nWARNING: this looks like credentials/secrets — approve only if you explicitly asked for it.");
                     }
+                    if req.guardrail {
+                        q.push_str("\nThis action hit a hard guardrail — it stays blocked unless you allow it here.");
+                    }
+                    // Guardrail prompts expire; the configured default decides.
+                    let deadline = if req.guardrail && req.timeout_secs > 0 {
+                        q.push_str(&format!(
+                            "\nNo answer within {}s ⇒ {}.",
+                            req.timeout_secs,
+                            if req.default_allow { "allow" } else { "deny" }
+                        ));
+                        Some(Instant::now() + std::time::Duration::from_secs(req.timeout_secs))
+                    } else {
+                        None
+                    };
                     // The question must not hide reply text still being typed out.
                     self.transcript.flush_stream();
-                    let approved = self.read_approval(&q).await?;
+                    let approved = self.read_approval(&q, deadline, req.default_allow).await?;
                     let _ = rtx.send(approved);
                 }
-                _ = tokio::time::sleep(if self.transcript.has_pending() { TYPE_TICK } else { TICK }) => {
+                _ = tokio::time::sleep(tick) => {
                     self.transcript.advance();
                 }
             }
-            // Finish typing out the reply before handing back to the caller.
-            if result.is_some() && !self.transcript.has_pending() {
+            // Finish typing out the reply before handing back to the caller,
+            // unless the turn was interrupted (then return promptly).
+            if result.is_some()
+                && (!self.transcript.has_pending() || cancel.is_cancelled())
+            {
                 self.transcript.set_busy(false);
                 return Ok(result.take().unwrap());
             }
@@ -2932,12 +3287,17 @@ impl Live {
     /// Minimal y/N line reader used while a turn is in flight. Keeps the
     /// approval question on screen and echoes what the user types next to the
     /// prompt; Enter with an empty buffer is the safe denial default.
-    async fn read_approval(&mut self, question: &str) -> Result<bool> {
+    async fn read_approval(
+        &mut self,
+        question: &str,
+        deadline: Option<Instant>,
+        default_allow: bool,
+    ) -> Result<bool> {
         let mut buf = String::new();
-        self.draw(&approval_prompt(&buf), Some(question))?;
+        self.draw(&approval_prompt(&buf, deadline), Some(question))?;
         loop {
             tokio::select! {
-                ev = self.events.next() => {
+                ev = self.next_event() => {
                     let Some(ev) = ev else { return Ok(false) };
                     let Event::Key(KeyEvent { code, modifiers, kind, .. }) = ev? else {
                         continue;
@@ -2948,7 +3308,14 @@ impl Live {
                     match (code, modifiers) {
                         (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(false),
                         (KeyCode::Enter, _) => {
-                            let yes = matches!(buf.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "ya");
+                            let a = buf.trim().to_ascii_lowercase();
+                            // Empty Enter takes the configured default when
+                            // this is a timed (guardrail) prompt.
+                            let yes = if a.is_empty() && deadline.is_some() {
+                                default_allow
+                            } else {
+                                matches!(a.as_str(), "y" | "yes" | "ya")
+                            };
                             self.draw("›", None)?;
                             return Ok(yes);
                         }
@@ -2960,11 +3327,22 @@ impl Live {
                         (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => buf.push(ch),
                         _ => {}
                     }
-                    self.draw(&approval_prompt(&buf), Some(question))?;
+                    if deadline.is_some_and(|at| Instant::now() >= at) {
+                        self.draw("›", None)?;
+                        return Ok(default_allow);
+                    }
+                    self.draw(&approval_prompt(&buf, deadline), Some(question))?;
                 }
                 _ = tokio::time::sleep(TICK) => {
                     self.spinner += 1;
-                    self.draw(&approval_prompt(&buf), Some(question))?;
+                    if let Some(at) = deadline {
+                        if Instant::now() >= at {
+                            // Nobody answered in time: configured default wins.
+                            self.draw("›", None)?;
+                            return Ok(default_allow);
+                        }
+                    }
+                    self.draw(&approval_prompt(&buf, deadline), Some(question))?;
                 }
             }
         }
@@ -2983,8 +3361,14 @@ pub enum PromptResult {
 }
 
 /// Prompt line for an approval answer, echoing what has been typed so far.
-fn approval_prompt(buf: &str) -> String {
-    format!("Allow? [y/N] › {buf}")
+fn approval_prompt(buf: &str, deadline: Option<Instant>) -> String {
+    match deadline {
+        Some(at) => {
+            let left = at.saturating_duration_since(Instant::now()).as_secs();
+            format!("Allow? [y/N] ({left}s) › {buf}")
+        }
+        None => format!("Allow? [y/N] › {buf}"),
+    }
 }
 
 /// Most rows the input area grows to before it scrolls.
@@ -3275,7 +3659,7 @@ mod tests {
                 "first reply",
                 "second reply",
                 "",
-                "✓ 1 command  (ctrl-o expand)",
+                "✓ 1 command · 0s  (ctrl-o expand)",
                 "plain tool row",
                 "",
                 "back to reply",
@@ -3296,17 +3680,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_rows_get_contrasting_background_paint() {
-        assert_eq!(tool_paint(true, Scope::Tool, true), Some(("43", "30")), "running: yellow bg, black text");
-        assert_eq!(tool_paint(true, Scope::Tool, false), Some(("42", "30")), "done: green bg, black text");
-        assert_eq!(tool_paint(true, Scope::ToolFail, false), Some(("41", "97")), "failed: red bg, white text");
-        assert_eq!(tool_paint(true, Scope::ToolFail, true), Some(("41", "97")));
-        assert_eq!(tool_paint(true, Scope::Assistant, false), None);
-        assert_eq!(tool_paint(true, Scope::System, false), None);
-        assert_eq!(tool_paint(false, Scope::Tool, true), None, "no fill without colour");
-    }
-
-    #[test]
     fn tool_call_is_yellow_while_running_then_green_or_red() {
         let t = Transcript::new();
         t.tool_started("bash", "cargo test");
@@ -3321,7 +3694,7 @@ mod tests {
         assert_eq!(snap.rows.len(), 1, "the running row is updated in place");
         let row = snap.rows.last().unwrap();
         assert!(!row.running);
-        assert_eq!(row.text, "✓ 1 command  (ctrl-o expand)");
+        assert_eq!(row.text, "✓ 1 command · 0s  (ctrl-o expand)");
         assert_eq!(row.scope, Scope::Tool);
         t.tool_started("read_file", "a.png");
         t.tool_finished("read_file", false, "denied", "denied");
@@ -3330,7 +3703,7 @@ mod tests {
         let row = snap.rows.last().unwrap();
         assert_eq!(row.scope, Scope::ToolFail);
         assert!(Scope::ToolFail.sgr().contains("31"));
-        assert_eq!(row.text, "✗ 1 command, 1 read · 1 failed  (ctrl-o expand)");
+        assert_eq!(row.text, "✗ 1 command, 1 read · 1 failed · 0s  (ctrl-o expand)");
     }
 
     #[test]
@@ -3350,10 +3723,10 @@ mod tests {
             vec![
                 ("reply", false, false),
                 ("", true, false),
-                ("✓ bash  git status", false, false),
+                ("✓ bash  git status · 0s", false, false),
                 ("  M a.rs", true, true),
                 ("  M b.rs", true, true),
-                ("✗ edit_file  src/a.rs", false, false),
+                ("✗ edit_file  src/a.rs · 0s", false, false),
                 ("  not found", true, true),
             ]
         );
@@ -3740,7 +4113,7 @@ mod tests {
             ],
             ..Status::default()
         };
-        let lines = sidebar_lines(&status, 24, 40);
+        let lines = sidebar_lines(&status, 24, 40, false);
         let at = lines.iter().position(|l| l == "mcp").expect("mcp label");
         assert!(at < lines.iter().position(|l| l == "permission").unwrap());
         assert!(lines[at + 1].starts_with(" ● filesystem") && lines[at + 1].ends_with("connected"), "{lines:?}");
@@ -3755,7 +4128,7 @@ mod tests {
 
     #[test]
     fn sidebar_shows_placeholder_without_mcp_servers() {
-        let lines = sidebar_lines(&Status::default(), 24, 40);
+        let lines = sidebar_lines(&Status::default(), 24, 40, false);
         let at = lines.iter().position(|l| l == "mcp").expect("mcp label");
         assert_eq!(lines[at + 1], " <no mcp connection>");
         assert!(lines.iter().all(|l| display_width(l) <= 24));
@@ -3782,14 +4155,25 @@ mod tests {
             mode: "yolo".into(),
             ..Status::default()
         };
-        let lines = sidebar_lines(&status, 24, 30);
+        let lines = sidebar_lines(&status, 24, 30, false);
         assert!(lines.iter().any(|l| l == "session"), "session label: {lines:?}");
         assert!(lines.iter().any(|l| l.contains("knowledgebase")), "session value: {lines:?}");
         assert!(lines.iter().any(|l| l == "folder"), "folder label: {lines:?}");
         assert!(lines.iter().any(|l| l.contains("/Users/bill")), "folder value: {lines:?}");
         let at = lines.iter().position(|l| l == "permission").expect("permission label");
         assert_eq!(lines[at + 1], " yolo", "current permission: {lines:?}");
-        assert!(lines[at + 2].contains("shift+tab"), "switch hint: {lines:?}");
+        // Key hints are pinned to the bottom of the panel.
+        assert_eq!(lines.len(), 30, "padded to the panel height: {lines:?}");
+        let keys = lines.iter().position(|l| l == "keys").expect("keys label");
+        assert_eq!(keys, 30 - 6, "keys block ends on the last row: {lines:?}");
+        assert!(lines[keys + 1].starts_with(" shift+tab") && lines[keys + 1].ends_with("permission"), "{lines:?}");
+        assert!(lines[29].ends_with("interrupt"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.ends_with("expand tools")));
+        assert!(sidebar_lines(&status, 24, 30, true).iter().any(|l| l.ends_with("collapse tools")));
+        assert!(lines.iter().all(|l| display_width(l) <= 24));
+        // Too short for content + hints: the hints are dropped, content kept.
+        let short = sidebar_lines(&status, 24, at + 3, false);
+        assert!(!short.iter().any(|l| l == "keys"), "{short:?}");
         // The command list was replaced by the permission label.
         assert!(!lines.iter().any(|l| l.contains("/help")));
         assert!(!lines.iter().any(|l| l == "context" || l == "mode"));
@@ -3829,8 +4213,47 @@ mod tests {
         assert!(!footer(&Status::default(), 120)[0].contains("cache"));
     }
 
+    #[test]
+    fn footer_hides_stale_stats_and_shows_calculating_while_a_prompt_runs() {
+        let status = Status { cache_pct: Some(82.4), tok_per_sec: Some(41.2), ..Status::default() };
+        let lines = footer_lines_with(&status, 120, Some("⠙"));
+        assert!(lines[0].contains("⠙ calculating…"), "{lines:?}");
+        let calc = lines[0].find("calculating…").unwrap();
+        let hint = lines[0].find(ESC_INTERRUPT_HINT).expect("interrupt hint next to calculating");
+        assert!(hint > calc, "hint sits beside calculating: {lines:?}");
+        assert!(lines[0].contains("esc 2x to interrupt"), "{lines:?}");
+        assert!(!lines[0].contains("cache 82%"), "old prompt's numbers hidden: {lines:?}");
+        assert!(!lines[0].contains("tok/s"), "{lines:?}");
+
+        let t = Transcript::new();
+        t.set_turn_stats(50.0, 10.0);
+        t.clear_turn_stats();
+        assert_eq!(turn_stats(&t.status()), "", "cleared for the next prompt");
+    }
+
+    #[test]
+    fn footer_keeps_the_esc_hint_whole_on_a_narrow_terminal() {
+        let status = Status {
+            model: "claude-opus-5-5".into(),
+            provider: "openai_compat".into(),
+            context_used: 40_000,
+            context_max: 128_000,
+            ..Status::default()
+        };
+        let lines = footer_lines_with(&status, 80, Some("⠙"));
+        assert!(lines[0].contains("⠙ calculating… · esc 2x to interrupt"), "{lines:?}");
+        assert!(lines[0].ends_with("claude-opus-5-5 (openai_compat)"), "{lines:?}");
+        assert!(display_width(&lines[0]) <= 80, "{lines:?}");
+    }
+
+    #[test]
+    fn first_escape_interrupts_and_a_second_while_running_force_stops() {
+        assert_eq!(interrupt_action(false), InterruptAction::Interrupt);
+        assert_eq!(interrupt_action(true), InterruptAction::ForceStop);
+    }
+
     fn footer(status: &Status, width: usize) -> Vec<String> {
-        footer_lines(status, width, "", "Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-C interrupt")
+        footer_lines(status, width)
     }
 
     #[test]
@@ -3844,15 +4267,13 @@ mod tests {
             ..Status::default()
         };
         let lines = footer(&status, 120);
-        assert_eq!(lines.len(), 2, "footer is two rows: {lines:?}");
+        assert_eq!(lines.len(), 1, "footer is one row: {lines:?}");
         // Row 1 carries the context meter, model + provider on the right.
         assert!(lines[0].starts_with('█') || lines[0].starts_with('░'), "meter first: {lines:?}");
         assert!(lines[0].contains('█') || lines[0].contains('░'), "context bar: {lines:?}");
         assert!(lines[0].contains("31%"), "context percentage: {lines:?}");
         assert!(lines[0].contains("gpt-4o"), "model on the right: {lines:?}");
         assert!(lines[0].contains("openai_compat"), "provider on the right: {lines:?}");
-        assert!(lines[1].contains("Shift/Alt+Enter newline"), "shortcuts row: {lines:?}");
-        assert!(!lines[1].contains('█'), "the meter stays on row 1: {lines:?}");
     }
 
     #[test]
@@ -3885,42 +4306,98 @@ mod tests {
             ..Status::default()
         };
         let lines = footer(&status, 40);
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 1);
         assert!(!lines[0].is_empty(), "{lines:?}");
         assert!(lines[0].contains("gpt-4o"), "model still shown narrow: {lines:?}");
         assert!(display_width(&lines[0]) <= 40, "fits the frame: {:?}", lines[0]);
     }
 
     #[test]
-    fn footer_lines_show_the_left_side_spinner_and_scroll_state() {
-        // The spinner + history position come in as the left-hand status text,
-        // so they land on the shortcuts row, right of nothing, left of the hint.
-        let lines = footer_lines(
-            &Status::default(),
-            90,
-            "⠋ working · [3/17]",
-            "Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-C interrupt",
-        );
-        assert_eq!(lines.len(), 2);
-        assert!(lines[1].contains('⠋'), "spinner row: {lines:?}");
-        assert!(lines[1].contains("[3/17]"), "history position: {lines:?}");
-        assert!(lines[1].contains("PgUp/PgDn"), "shortcuts on the same row: {lines:?}");
-        assert!(display_width(&lines[1]) <= 90, "fits the frame: {:?}", lines[1]);
+    fn footer_is_one_row_without_key_hints_or_permission() {
+        let status = Status { model: "gpt-4o".into(), provider: "openai".into(), mode: "yolo".into(), ..Status::default() };
+        let lines = footer_lines(&status, 140);
+        assert_eq!(lines.len(), FOOTER_ROWS, "{lines:?}");
+        for l in &lines {
+            assert!(!l.contains("Shift+Tab") && !l.contains("PgUp"), "hints live in the panel: {l:?}");
+            assert!(!l.contains(" yolo") && !l.contains(" plan") && !l.contains(" ask"), "{l:?}");
+        }
     }
 
     #[test]
-    fn shift_tab_hints_and_no_permission_text_in_footer() {
-        let lines = footer_lines(
-            &Status::default(),
-            140,
-            "",
-            "Shift+Tab permission · Shift/Alt+Enter newline · PgUp/PgDn scroll · Ctrl-O expand tools · Ctrl-C",
-        );
-        assert!(lines[1].contains("Shift+Tab permission"), "shortcut advertised: {lines:?}");
-        // The permission is shown in the panel only, never as text below the input.
-        for l in &lines {
-            assert!(!l.contains(" yolo") && !l.contains(" plan") && !l.contains(" ask"), "{l:?}");
+    fn thinking_row_survives_a_full_box() {
+        // A full log box: the placeholder and its blank margins must not push
+        // the live row off the bottom, where the renderer would clip it.
+        let t = Transcript::new();
+        for i in 0..20 {
+            t.push(format!("line {i}"), Scope::Assistant);
         }
+        t.set_busy(true);
+        let height = 6;
+        let rows = t.snapshot(40, height).rows;
+        assert!(rows.len() <= height, "never more rows than the box: {}", rows.len());
+        assert!(
+            rows.iter().any(|r| r.live && r.text.ends_with("Thinking…")),
+            "the live thinking row stays visible: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn tab_title_shows_session_and_a_spinner_while_busy() {
+        assert_eq!(tab_title_for("hx chat · Fix the parser", false, "⠋"), "⌬ HX | Fix the parser");
+        assert_eq!(tab_title_for("hx chat · Fix the parser", true, "⠹"), "⌬ HX | Fix the parser ⠹");
+        assert_eq!(tab_title_for("hx chat · ", false, "⠋"), "⌬ HX", "no title yet");
+        assert_eq!(tab_title_for("something else", false, "⠋"), "⌬ HX | something else");
+        assert_eq!(tab_title_for("hx chat · a\u{7}b\n", false, "⠋"), "⌬ HX | a b", "control chars cannot steer the terminal");
+    }
+
+    #[test]
+    fn thinking_word_changes_every_three_seconds_and_elapsed_formats() {
+        assert_eq!(thinking_word(Duration::from_secs(0)), "Thinking");
+        assert_eq!(thinking_word(Duration::from_millis(2900)), "Thinking");
+        assert_eq!(thinking_word(Duration::from_secs(3)), "Pondering");
+        assert_eq!(thinking_word(Duration::from_secs(7)), "Reasoning");
+        assert_eq!(thinking_word(Duration::from_secs(3 * 12)), "Thinking", "cycles");
+        assert_eq!(fmt_elapsed(Duration::from_secs(7)), "7s");
+        assert_eq!(fmt_elapsed(Duration::from_secs(65)), "1m 05s");
+        assert_eq!(fmt_elapsed(Duration::from_secs(3720)), "1h 02m");
+    }
+
+    #[test]
+    fn spinner_marks_the_step_in_progress_in_the_label_column() {
+        let t = Transcript::new();
+        t.push("hi", Scope::User);
+        t.set_busy(true);
+        // Waiting for the model: a placeholder row carries the spinner, with a
+        // blank row of margin above and below it.
+        let rows = t.snapshot(60, 10).rows;
+        let live = rows.iter().find(|r| r.live).unwrap();
+        assert!(live.text == "Thinking…", "{rows:?}");
+        assert!(live.elapsed.is_some(), "the waiting row counts its time");
+        assert!(!rows[0].live, "the user row keeps its label");
+        let i = rows.iter().position(|r| r.live).unwrap();
+        assert!(rows[i - 1].text.trim().is_empty(), "blank margin above the live step");
+        assert!(rows[i + 1].text.trim().is_empty(), "blank margin below the live step");
+        // A running tool takes over; no placeholder.
+        t.tool_started("bash", "ls");
+        let rows = t.snapshot(60, 10).rows;
+        assert_eq!(rows.iter().filter(|r| r.live).count(), 1, "{rows:?}");
+        assert!(rows.last().unwrap().running && rows.last().unwrap().live);
+        assert!(rows.last().unwrap().elapsed.is_some(), "a running tool counts its time");
+        // Done: the tool row gets its label back, the next step spins again.
+        t.tool_finished("bash", true, "ok", "ok");
+        let rows = t.snapshot(60, 10).rows;
+        assert!(!rows.iter().any(|r| r.live && r.scope == Scope::Tool), "{rows:?}");
+        assert_eq!(rows.iter().find(|r| r.live).unwrap().text, "Thinking…");
+        // Streaming a reply: the partial row spins.
+        t.stream_text("hello wor");
+        t.flush_stream();
+        let rows = t.snapshot(60, 10).rows;
+        assert!(rows.last().unwrap().live && rows.last().unwrap().text.starts_with("hello"), "{rows:?}");
+        assert_eq!(rows.iter().filter(|r| r.live).count(), 1);
+        // Idle: nothing spins.
+        t.finish_partial();
+        t.set_busy(false);
+        assert!(!t.snapshot(60, 10).rows.iter().any(|r| r.live));
     }
 
     #[test]
@@ -3958,9 +4435,9 @@ mod tests {
         // With the input boxed, its two border rows must come out of what is
         // left for the input itself, never off the bottom of the screen.
         // Reserved: header 1 + log box minimum 2 + gap 1 + input frame 2 +
-        // footer 2 = 8 rows before any input interior.
-        assert_eq!(input_max_rows(100), 92);
-        assert_eq!(input_max_rows(12), 4);
+        // footer 1 = 7 rows before any input interior.
+        assert_eq!(input_max_rows(100), 93);
+        assert_eq!(input_max_rows(12), 5);
         assert_eq!(input_max_rows(6), 1, "never zero, never negative");
     }
 
@@ -4012,7 +4489,7 @@ mod tests {
             context_max: 2_000_000,
             ..Status::default()
         };
-        let lines = sidebar_lines(&status, 10, 5);
+        let lines = sidebar_lines(&status, 10, 5, false);
         assert!(lines.len() <= 5, "panel clipped to the requested height");
         for l in &lines {
             assert!(display_width(l) <= 10, "panel row {l:?} fits the interior width");

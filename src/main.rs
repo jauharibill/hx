@@ -1,5 +1,6 @@
 mod agent;
 mod agents;
+mod cancel;
 mod channel;
 mod config;
 mod connect;
@@ -130,6 +131,18 @@ enum Cmd {
         #[arg(long)]
         session: String,
     },
+    /// Show, set, or auto-derive a session's human title.
+    /// `hx title demo` shows it; `hx title demo "My fix"` sets it;
+    /// `hx title demo --auto` asks the model for one from the conversation.
+    Title {
+        /// Session key or name (e.g. cli:demo, demo, tg:42)
+        session: String,
+        /// New title; join all words (quote it when it has spaces)
+        title: Vec<String>,
+        /// Ask the model to derive the title from the conversation
+        #[arg(long, conflicts_with = "title")]
+        auto: bool,
+    },
     /// Print the stored messages of a session
     History {
         /// Session key or name (e.g. cli:demo, demo, run, tg:42)
@@ -238,6 +251,11 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Sessions => cmd_sessions(),
         Cmd::Stats { session } => cmd_stats(session.as_deref()),
         Cmd::Reset { session } => cmd_reset(&session),
+        Cmd::Title {
+            session,
+            title,
+            auto,
+        } => cmd_title(session, title, auto).await,
         Cmd::History { session, limit } => cmd_history(&session, limit),
         Cmd::Doctor => cmd_doctor(cfg_arg).await,
         Cmd::Run { prompt, session, model, images } => {
@@ -454,21 +472,23 @@ fn cmd_sessions() -> Result<()> {
         println!("no sessions yet");
         return Ok(());
     }
-    println!("{:<28} {:<14} {:>6} {:>5} {:>10} {:>8} {:>6}  {:<16}  preview", "key", "model", "msgs", "turns", "in", "out", "cache%", "updated");
+    println!("{:<28} {:<28} {:<14} {:>6} {:>5} {:>10} {:>8} {:>6}  updated", "key", "title", "model", "msgs", "turns", "in", "out", "cache%");
     for s in rows {
         let when = chrono::DateTime::from_timestamp(s.updated, 0).map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
         let preview = store.preview(&s.id, 48).unwrap_or_default().unwrap_or_default();
+        // The title column shows the human title when set, else the preview.
+        let title = if s.title.trim().is_empty() { preview } else { s.title.clone() };
         println!(
-            "{:<28} {:<14} {:>6} {:>5} {:>10} {:>8} {:>5.0}%  {:<16}  {}",
+            "{:<28} {:<28} {:<14} {:>6} {:>5} {:>10} {:>8} {:>5.0}%  {}",
             trunc(&s.key, 28),
+            trunc(&title, 28),
             trunc(&s.model, 14),
             s.messages,
             s.turns,
             fmt_num(s.input),
             fmt_num(s.output),
             s.cache_hit_pct(),
-            when,
-            preview
+            when
         );
     }
     Ok(())
@@ -506,6 +526,45 @@ fn cmd_reset(session: &str) -> Result<()> {
     }
     let n = store.reset(&key)?;
     println!("cleared {} messages for session `{}`", n, key);
+    Ok(())
+}
+
+/// `hx title <session> [new title]` / `hx title <session> --auto` — show, set,
+/// or auto-derive a session's human title.
+async fn cmd_title(session: String, title: Vec<String>, auto: bool) -> Result<()> {
+    let mut store = Store::open(&state_db_path())?;
+    let key = store.resolve_key(&session)?;
+    if store.find(&key)?.is_none() {
+        bail!("no session `{session}` (see `hx sessions`)");
+    }
+    if auto {
+        let cfg = Config::load(None)?;
+        // Title the session with the model it was actually using.
+        let resolved = match crate::config::load_session_settings(&key) {
+            Some(s) => s.resolve(&cfg)?,
+            None => cfg.resolve(None)?,
+        };
+        let engine = Engine::new(cfg, store, None, false)
+            .with_config_path(Some(Config::path(None)));
+        let t = engine.auto_title_session(&key, &resolved).await?;
+        match t {
+            Some(t) => println!("title: {t}"),
+            None => bail!("no title derived (the session has no messages yet, or the model gave none)"),
+        }
+        return Ok(());
+    }
+    let new = title.join(" ");
+    if new.is_empty() {
+        let t = store.title(&key)?.unwrap_or_default();
+        if t.is_empty() {
+            println!("no title set (hx title {session} \"…\" to set one, or --auto to derive it)");
+        } else {
+            println!("title: {t}");
+        }
+        return Ok(());
+    }
+    store.set_title(&key, &new)?;
+    println!("title: {new}");
     Ok(())
 }
 
@@ -667,6 +726,8 @@ async fn cmd_run(
             eprintln!("[hx {} {name}] {preview}", if ok { "✓" } else { "✗" })
         }
         AgentEvent::Warning(w) => eprintln!("\n[hx] {w}"),
+        // Titles are persisted by the engine; plain CLI output stays quiet.
+        AgentEvent::Title(_) => {}
         // No renderer in plain CLI mode; the meter has nowhere to display.
         AgentEvent::ContextUpdate { .. } => {}
     };

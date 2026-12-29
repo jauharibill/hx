@@ -27,6 +27,7 @@ image_history_keep = 2              # recent images kept inline; older ones drop
 auto_compact = true                  # summarise the chat when the context gets too big
 compact_threshold = 0.8              # start compacting at 80% of context_budget
 compact_keep_recent = 6              # messages kept verbatim after a compaction
+auto_title = true                   # retitle the session when its context compacts
 
 [tools]
 enabled = ["bash", "read_file", "write_file", "edit_file", "web_fetch"]
@@ -37,8 +38,11 @@ workdir = ""                        # empty = current dir at start
 [guardrails]
 # plan = planning only (default): read/research, no writes, shell, or MCP
 # ask  = ask before every write/access
-# yolo = no approval prompts; credential + database guardrails still enforced
+# yolo = no approval prompts for normal tools; a hard guardrail hit (secrets,
+#        database writes) asks instead of auto-denying
 mode = "plan"
+ask_timeout_secs = 30               # seconds an unanswered guardrail prompt waits; 0 = hard-deny again
+ask_default = "deny"                # what to do when nobody answers: deny | allow
 
 [telegram]
 enabled = false
@@ -290,6 +294,9 @@ pub struct Limits {
     pub compact_threshold: f64,
     /// How many recent messages survive a compaction untouched.
     pub compact_keep_recent: usize,
+    /// Rename the session as part of a compaction: the model rewrites a short
+    /// human title from the conversation summary (see `/title` in the chat).
+    pub auto_title: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -301,16 +308,55 @@ pub struct ToolsSection {
     pub workdir: String,
 }
 
+/// What an unanswered guardrail prompt resolves to.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AskDefault {
+    /// Nobody answered => the guarded action stays denied (safest).
+    #[default]
+    Deny,
+    /// Nobody answered => the guarded action runs.
+    Allow,
+}
+
+impl AskDefault {
+    pub fn is_allow(self) -> bool {
+        self == AskDefault::Allow
+    }
+}
+
+impl std::str::FromStr for AskDefault {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "deny" | "no" | "block" => Ok(AskDefault::Deny),
+            "allow" | "yes" => Ok(AskDefault::Allow),
+            other => Err(format!("unknown ask_default `{other}` (use deny or allow)")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuardrailsSection {
     #[serde(deserialize_with = "crate::guard::deserialize_permission_mode")]
     pub mode: PermissionMode,
+    /// Seconds an unanswered *guardrail* prompt waits before `ask_default`
+    /// decides. Ordinary `ask`-mode prompts (plain writes/reads) ignore it.
+    /// 0 restores the old behaviour: guardrail hits are denied outright.
+    pub ask_timeout_secs: u64,
+    /// Outcome of a guardrail prompt nobody answered in time.
+    pub ask_default: AskDefault,
 }
 
 impl Default for GuardrailsSection {
     fn default() -> Self {
-        GuardrailsSection { mode: PermissionMode::Plan }
+        GuardrailsSection {
+            mode: PermissionMode::Plan,
+            ask_timeout_secs: 30,
+            ask_default: AskDefault::Deny,
+        }
     }
 }
 
@@ -476,6 +522,7 @@ impl Default for Limits {
             auto_compact: true,
             compact_threshold: 0.8,
             compact_keep_recent: 6,
+            auto_title: true,
         }
     }
 }
@@ -979,6 +1026,33 @@ mod tests {
         assert_eq!(c.limits.bash_timeout_secs, 180);
         let template: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         assert_eq!(template.limits.bash_timeout_secs, 180);
+    }
+
+    #[test]
+    fn guardrail_ask_timeout_defaults_and_overrides() {
+        // Defaults: 30 seconds, deny on no answer.
+        let c: Config = toml::from_str("[guardrails]\nmode = \"yolo\"\n").unwrap();
+        assert_eq!(c.guardrails.ask_timeout_secs, 30);
+        assert!(!c.guardrails.ask_default.is_allow());
+        // The shipped template parses and carries both keys.
+        let template: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert_eq!(template.guardrails.ask_timeout_secs, 30);
+        assert_eq!(template.guardrails.ask_default, AskDefault::Deny);
+        // Explicit values, both spellings of the default.
+        let c: Config = toml::from_str(
+            "[guardrails]\nmode = \"yolo\"\nask_timeout_secs = 5\nask_default = \"allow\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.guardrails.ask_timeout_secs, 5);
+        assert!(c.guardrails.ask_default.is_allow());
+        let c: Config = toml::from_str("[guardrails]\nask_timeout_secs = 0\n").unwrap();
+        assert_eq!(c.guardrails.ask_timeout_secs, 0);
+        assert!(toml::from_str::<Config>("[guardrails]\nask_default = \"maybe\"\n").is_err());
+        // The timeout policy the guard sees.
+        let off: Config = toml::from_str("[guardrails]\nask_timeout_secs = 0\n").unwrap();
+        let t = crate::guard::ApprovalTimeout::from_cfg(&off.guardrails);
+        assert_eq!(t.secs, 0);
+        assert!(!t.default_allow);
     }
 
     #[test]
