@@ -11,6 +11,7 @@
 
 use crate::cancel::Cancel;
 use anyhow::Result;
+use base64::Engine as _;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
@@ -33,6 +34,10 @@ const TICK: Duration = Duration::from_millis(90);
 const TYPE_TICK: Duration = Duration::from_millis(30);
 /// Rows of the slash-command popup that are visible at once.
 const POPUP_ROWS: usize = 6;
+/// Rows a list picker (`/skills`, `/mcp`, models, sessions) may use — the
+/// completion popup stays at `POPUP_ROWS`, but a real list should fill more of
+/// a tall terminal before it starts scrolling.
+const LIST_POPUP_ROWS: usize = 16;
 /// Rows reserved below the input box for the live context/model footer. The
 /// key hints live at the bottom of the side panel, the spinner in the log.
 pub const FOOTER_ROWS: usize = 1;
@@ -112,9 +117,9 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "new", args: "[name]", desc: "start a new session and clear the log" },
     SlashCommand { name: "clear", args: "", desc: "clear this session's history and the log" },
     SlashCommand { name: "image", args: "<path>", desc: "attach an image (png/jpeg/gif/webp) to the next message" },
-    SlashCommand { name: "skills", args: "", desc: "list discovered skills" },
+    SlashCommand { name: "skills", args: "", desc: "pick a skill from a searchable list (starts a turn with it)" },
     SlashCommand { name: "memory", args: "[note]", desc: "show loaded memory files, or append a note with `hx memory <note>`" },
-    SlashCommand { name: "mcp", args: "", desc: "list connected MCP servers and tools" },
+    SlashCommand { name: "mcp", args: "", desc: "pick an MCP server from a searchable list (state, error, tools)" },
     SlashCommand { name: "reload", args: "", desc: "reload config, skills, memory files and MCP servers (also automatic on change)" },
     SlashCommand { name: "stats", args: "", desc: "session token usage" },
     SlashCommand { name: "compact", args: "", desc: "summarise older messages now to free up context" },
@@ -690,6 +695,18 @@ impl Transcript {
         self.inner.lock().unwrap().busy
     }
 
+    /// The current "working" verb (Thinking…, Running…) for the agent-status
+    /// report, or `None` when idle. Reuses the same elapsed timer the live row
+    /// shows so the tab word and the on-screen word agree.
+    pub fn working_word(&self) -> Option<String> {
+        let g = self.inner.lock().unwrap();
+        if !g.busy {
+            return None;
+        }
+        let waited = g.step_since.map(|t| t.elapsed()).unwrap_or_default();
+        Some(format!("{}…", thinking_word(waited)))
+    }
+
     /// Update the side-panel facts (model + provider + permission) without
     /// touching the context meter, which is fed separately by [`Self::set_context`].
     pub fn set_status(&self, model: &str, provider: &str, mode: &str) {
@@ -943,8 +960,23 @@ impl Transcript {
         }
         // A running tool call counts its own time too.
         if let Some(since) = g.step_since {
-            for r in visible.iter_mut().filter(|r| r.live && r.running && r.elapsed.is_none()) {
-                r.elapsed = Some(since.elapsed());
+            let tagged = visible.iter_mut().any(|r| {
+                if r.live && r.running && r.elapsed.is_none() {
+                    r.elapsed = Some(since.elapsed());
+                    true
+                } else {
+                    false
+                }
+            });
+            // A long command wraps: its labelled row (the one carrying the
+            // spinner + counter) can scroll above a full window. Move the
+            // counter onto the last visible row of the tool group instead
+            // of losing the loading status entirely.
+            if !tagged && rows[..end.min(cached)].iter().any(|r| r.running) {
+                if let Some(r) = visible.iter_mut().rev().find(|r| matches!(r.scope, Scope::Tool | Scope::ToolFail)) {
+                    r.live = true;
+                    r.elapsed = Some(since.elapsed());
+                }
             }
         }
         // The placeholder and its blank margins are appended past the cached
@@ -1316,22 +1348,23 @@ fn sanitize_for_box(text: &str) -> String {
 
 /// Vertical budget of one frame: `(log box height, approval lines to show)`.
 ///
-/// The header, the log box, the approval box and the status + input lines all
+/// The log box, the approval box and the status + input lines all
 /// have to fit; the approval question is clipped before it can push the input
 /// line off a short terminal, and the log box drops to zero rows only when
-/// there is no room left for its borders.
+/// there is no room left for its borders. (The session title lives in the
+/// terminal tab, not in a header row.)
 #[cfg(test)]
 fn frame_layout(cols: usize, rows: usize, approval: Option<&str>) -> (usize, Vec<String>) {
     frame_layout_with_popup(cols, rows, approval, 0)
 }
 
 /// Rows available for the list picker in a terminal `rows` tall. The frame
-/// keeps the header, the status line and the input line (3 rows), plus at
-/// least a 2-row log box when there is room, so the picker shrinks instead of
-/// being painted off-screen.
-fn picker_rows_for(rows: usize, want: usize) -> usize {
-    // 1 header + 1 status + 1 input + 2 box borders + 2 picker borders = 7
-    let cap = rows.saturating_sub(7).min(POPUP_ROWS);
+/// keeps the status line and the input line (2 rows), plus the popup borders
+/// and the search row: 1 status + 1 input + 2 box borders + 2 picker borders
+/// + 1 search row = 7. With 178 skills to choose from, six rows would waste a
+/// 40-row terminal, so the list picker gets the taller budget.
+fn list_picker_rows_for(rows: usize, want: usize) -> usize {
+    let cap = rows.saturating_sub(7).min(LIST_POPUP_ROWS);
     want.min(cap)
 }
 
@@ -1346,10 +1379,10 @@ fn frame_layout_with_popup(
     let inner_w = cols.saturating_sub(4).max(8);
     let mut lines = approval.map(|a| wrap_line(a, inner_w)).unwrap_or_default();
     // Keep four rows for the log box when the terminal allows it.
-    let room = rows.saturating_sub(3 + 4 + popup_h).max(1);
+    let room = rows.saturating_sub(2 + 4 + popup_h).max(1);
     lines.truncate(room);
     let approval_h = if approval.is_some() { lines.len() + 2 } else { 0 };
-    let box_h = rows.saturating_sub(3 + approval_h + popup_h);
+    let box_h = rows.saturating_sub(2 + approval_h + popup_h);
     let box_h = if box_h < 2 { 0 } else { box_h };
     (box_h, lines)
 }
@@ -2054,10 +2087,10 @@ impl Picker {
         }
         if self.selected < self.offset {
             self.offset = self.selected;
-        } else if self.selected >= self.offset + POPUP_ROWS {
-            self.offset = self.selected + 1 - POPUP_ROWS;
+        } else if self.selected >= self.offset + LIST_POPUP_ROWS {
+            self.offset = self.selected + 1 - LIST_POPUP_ROWS;
         }
-        let max_offset = self.items.len().saturating_sub(POPUP_ROWS);
+        let max_offset = self.items.len().saturating_sub(LIST_POPUP_ROWS);
         if self.offset > max_offset {
             self.offset = max_offset;
         }
@@ -2214,6 +2247,23 @@ impl Drop for Screen {
     }
 }
 
+/// OSC 7501 payloads must be control-char-free text; collapse to one short
+/// line for the agent list.
+fn scrub_word(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect()
+}
+
+/// Standard base64, as the Herdr core decodes `title=` and `msg=` fields.
+fn b64(s: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
+}
+
 /// Build the terminal tab title from the header title (`hx chat · <label>`),
 /// the busy flag, and the current spinner frame.
 fn tab_title_for(header: &str, busy: bool, frame: &str) -> String {
@@ -2254,6 +2304,9 @@ pub struct Live {
     /// Last terminal tab title written (OSC 2), so it is only sent when it
     /// changes.
     last_tab: Option<String>,
+    /// Last Herdr agent-status report written (OSC 7501), so it is only sent
+    /// when the state/word changes.
+    last_report: Option<(String, String, String, String)>,
     /// Keys/mouse events seen while a turn ran that were not interrupts, kept
     /// for the next prompt instead of being swallowed.
     pending_events: VecDeque<Event>,
@@ -2276,6 +2329,7 @@ impl Live {
             last_tick: Instant::now(),
             drawn_status_rev: 0,
             last_tab: None,
+            last_report: None,
             pending_events: VecDeque::new(),
         })
     }
@@ -2327,7 +2381,7 @@ impl Live {
         // Hand the tab back: the title drops the spinner (nothing runs).
         let want = self.tab_title();
         let mut out = std::io::stdout();
-        let _ = queue!(out, Print(format!("\x1b]2;{want}\x07")));
+        let _ = queue!(out, Print(format!("\x1b]0;{want}\x07\x1b]2;{want}\x07")));
         let _ = out.flush();
     }
 
@@ -2338,13 +2392,47 @@ impl Live {
         tab_title_for(&self.title, self.transcript.is_busy(), SPINNER[self.spinner % SPINNER.len()])
     }
 
-    /// Push the tab title to the terminal (OSC 2), only when it changed.
+    /// Push the tab title to the terminal, only when it changed. OSC 0 sets
+    /// icon + title (what most terminals, incl. Helix's, actually honour);
+    /// OSC 2 follows for terminals that only implement the window title.
     fn sync_tab_title(&mut self, out: &mut Vec<u8>) {
         let want = self.tab_title();
         if self.last_tab.as_deref() != Some(want.as_str()) {
-            let _ = queue!(out, Print(format!("\x1b]2;{want}\x07")));
+            let _ = queue!(out, Print(format!("\x1b]0;{want}\x07\x1b]2;{want}\x07")));
             self.last_tab = Some(want);
         }
+    }
+
+    /// Push a Herdr agent-status report (OSC 7501) so the terminal counts as
+    /// an agent: the tab gets a working/blocked/idle dot (and a spinner), and
+    /// hx appears in the agents sidebar and mobile clients. `app=hx-agent`
+    /// avoids Herdr's built-in `hx` entry, which belongs to the Helix editor.
+    /// Sent only when the reported words actually change.
+    fn sync_agent_status(&mut self, out: &mut Vec<u8>, approval: Option<&str>) {
+        let (state, kind, msg) = match approval {
+            Some(q) => ("blocked", Some("permission"), scrub_word(q.lines().next().unwrap_or(""))),
+            None => match self.transcript.working_word() {
+                Some(w) => ("working", None, w),
+                None => ("idle", None, String::new()),
+            },
+        };
+        let title = scrub_word(self.title.strip_prefix("hx chat · ").unwrap_or(&self.title));
+        let key = (state.to_string(), kind.unwrap_or("").to_string(), msg.clone(), title.clone());
+        if self.last_report.as_ref() == Some(&key) {
+            return;
+        }
+        let mut fields = format!("state={state}:app=hx-agent");
+        if let Some(k) = kind {
+            fields.push_str(&format!(":kind={k}"));
+        }
+        if !title.is_empty() {
+            fields.push_str(&format!(":title={}", b64(&title)));
+        }
+        if !msg.is_empty() {
+            fields.push_str(&format!(":msg={}", b64(&msg)));
+        }
+        let _ = queue!(out, Print(format!("\x1b]7501;{fields}\x1b\\")));
+        self.last_report = Some(key);
     }
 
     /// Replace the header title (used when `/session` or `/new` switches session).
@@ -2370,19 +2458,21 @@ impl Live {
 
     /// Item rows the list picker can show in a terminal `rows` tall (0 when
     /// closed). Reserved in the frame layout, or the picker paints over the
-    /// status/input lines and the screen looks empty while it is open.
+    /// status/input lines and the screen looks empty while it is open. An
+    /// open picker always keeps at least one row (the no-match notice).
     fn picker_rows(&self, rows: usize) -> usize {
         match &self.picker_state {
-            Some(p) if !p.items.is_empty() => picker_rows_for(rows, p.items.len()),
-            _ => 0,
+            Some(p) => list_picker_rows_for(rows, p.items.len().max(1)),
+            None => 0,
         }
     }
 
-    /// Number of rows the picker popup needs, borders included.
+    /// Number of rows the picker popup needs: borders, the search row and
+    /// the item rows.
     fn picker_popup_h(&self, rows: usize) -> usize {
         match self.picker_rows(rows) {
             0 => 0,
-            n => n + 2,
+            n => n + 3,
         }
     }
 
@@ -2395,14 +2485,19 @@ impl Live {
         max: usize,
     ) -> Result<()> {
         let Some(picker) = &self.picker_state else { return Ok(()) };
-        if picker.items.is_empty() || max == 0 {
+        if max == 0 {
             return Ok(());
         }
-        let title = format!(
-            " select · {} of {} · ↑↓ move · Enter pick · Esc cancel ",
-            picker.selected + 1,
-            picker.items.len()
-        );
+        let title = if picker.items.is_empty() {
+            let suffix = if picker.query.is_empty() { String::new() } else { format!(" for `{}`", picker.query) };
+            format!(" no match{suffix} ")
+        } else {
+            format!(
+                " select · {} of {} · type to filter · Enter pick · Esc cancel ",
+                picker.selected + 1,
+                picker.items.len()
+            )
+        };
         let border = |label: &str| -> String {
             let inner = cols.saturating_sub(2);
             let label = truncate_display(label, inner.saturating_sub(2));
@@ -2410,9 +2505,23 @@ impl Live {
             format!("╭─{}{}╮", label, "─".repeat(dashes))
         };
         queue!(out, MoveTo(0, top), Print(self.dim(&border(&title))))?;
-        for (i, (text, selected)) in picker.visible_in(max).iter().enumerate() {
-            let y = top + 1 + i as u16;
+        // ---- search row: the filter text with a fake cursor, so typing is
+        // visible instead of happening invisibly against the list.
+        queue!(out, MoveTo(0, top + 1), Clear(ClearType::CurrentLine))?;
+        let search = format!(" ⌕ {}▏", picker.query);
+        queue!(out, MoveTo(1, top + 1), Print(self.sgr("36", &truncate_display(&search, cols.saturating_sub(3)))))?;
+        let shown: Vec<(String, bool)> = if picker.items.is_empty() {
+            vec![(format!("no entries match `{}` — keep typing, Backspace to widen, Esc to cancel", picker.query), false)]
+        } else {
+            picker.visible_in(max)
+        };
+        for (i, (text, selected)) in shown.iter().enumerate() {
+            let y = top + 2 + i as u16;
             queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
+            if picker.items.is_empty() {
+                queue!(out, MoveTo(1, y), Print(self.dim(text)))?;
+                continue;
+            }
             let marker = if *selected { "▸" } else { " " };
             let line = format!("{marker} {text}");
             let clipped = truncate_display(&line, cols.saturating_sub(3));
@@ -2427,9 +2536,8 @@ impl Live {
                 queue!(out, MoveTo(1, y), Print(&clipped))?;
             }
         }
-        let rows = picker.visible_in(max);
-        let rows = rows.len();
-        let bottom = top + rows as u16 + 1;
+        let rows = shown.len();
+        let bottom = top + rows as u16 + 2;
         queue!(
             out,
             MoveTo(0, bottom),
@@ -2485,7 +2593,7 @@ impl Live {
         Ok(())
     }
 
-    /// Repaint everything: header, log box, optional approval box, status, input.
+    /// Repaint everything: log box, optional approval box, status, input.
     fn draw(&mut self, prompt: &str, approval: Option<&str>) -> Result<()> {
         let (cols, rows) = terminal::size()?;
         let cols = cols.max(28) as usize;
@@ -2535,15 +2643,7 @@ impl Live {
 
         queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
 
-        // ---- header
-        let title = truncate_display(&format!(" {} ", self.title), main_w);
-        queue!(out, MoveTo(0, 0), Print(self.sgr("1", &title)))?;
-        let pad = main_w.saturating_sub(display_width(&title));
-        if pad > 0 {
-            queue!(out, Print(" ".repeat(pad)))?;
-        }
-
-        // ---- log box
+        // ---- log box (the session title lives in the terminal tab now)
         // Gutter + label (head_w) and the separator bar + space take the
         // left of every log row; wrap the body to what is left so nothing is
         // clipped and every row is exactly as wide as the box.
@@ -2551,6 +2651,7 @@ impl Live {
         let head_w = label_w + 2;
         let frame = SPINNER[self.spinner % SPINNER.len()];
         self.sync_tab_title(&mut out);
+        self.sync_agent_status(&mut out, approval);
         let body_w = inner_w.saturating_sub(head_w + 2);
         let snap = self.transcript.snapshot(body_w, inner_h);
         let box_title = if snap.scroll > 0 {
@@ -2565,12 +2666,12 @@ impl Live {
             format!("╭─{}{}╮", label, "─".repeat(dashes))
         };
         if box_h >= 2 {
-            queue!(out, MoveTo(0, 1), Print(self.dim(&border(&box_title))))?;
+            queue!(out, MoveTo(0, 0), Print(self.dim(&border(&box_title))))?;
             // Every row (labelled, continuation or blank) spends exactly
             // `head_w` cells before the bar, so the bar and the right border
             // stay in the same column.
             for r in 0..inner_h {
-                let y = 2 + r as u16;
+                let y = 1 + r as u16;
                 let row = snap.rows.get(r);
                 let (text, scope, cont, running, heading, live) = match row {
                     Some(row) => (row.text.as_str(), row.scope, row.continuation, row.running, row.heading, row.live),
@@ -2700,12 +2801,12 @@ impl Live {
                     Print(self.dim("│"))
                 )?;
             }
-            let bottom_y = box_h as u16;
+            let bottom_y = box_h as u16 - 1;
             queue!(out, MoveTo(0, bottom_y), Print(self.dim(&format!("╰{}╯", "─".repeat(main_w.saturating_sub(2))))))?;
         }
 
         // ---- approval box, above the status/input lines
-        let mut y = box_h as u16 + 1;
+        let mut y = box_h as u16;
         if approval.is_some() {
             queue!(out, MoveTo(0, y), Print(self.dim(&border(" approval required "))))?;
             for (i, line) in approval_lines.iter().enumerate() {
@@ -2726,8 +2827,9 @@ impl Live {
             y += self.completion_popup_h() as u16;
         }
 
-        // ---- list picker popup (model / provider selection)
-        if self.picker_state.as_ref().map(|p| !p.items.is_empty()).unwrap_or(false) {
+        // ---- list picker popup (model / provider selection). Drawn even when
+        // the filter matches nothing, so the no-match notice stays visible.
+        if self.picker_state.is_some() {
             self.draw_picker_popup(&mut out, y, main_w, self.picker_rows(rows))?;
             y += self.picker_popup_h(rows) as u16;
         }
@@ -2735,7 +2837,7 @@ impl Live {
         // ---- right-hand panel: live model, permission mode, command options.
         // Painted before the input so the terminal cursor ends up in the input.
         if panel_w > 0 {
-            self.draw_panel(&mut out, main_w as u16, panel_w, rows.saturating_sub(1))?;
+            self.draw_panel(&mut out, main_w as u16, panel_w, rows)?;
         }
 
         // ---- input box: the prompt and the wrapped buffer inside a frame, so
@@ -2819,11 +2921,11 @@ impl Live {
         );
         let bottom = format!("╰{}╯", "─".repeat(interior_w));
 
-        queue!(out, MoveTo(x, 1), Print(self.dim(&top)))?;
+        queue!(out, MoveTo(x, 0), Print(self.dim(&top)))?;
         // Every interior row gets both side borders, also the empty ones below
         // the content, so the box is closed all the way down.
         for i in 0..interior_h {
-            let y = 2 + i as u16;
+            let y = 1 + i as u16;
             let line = lines.get(i).map(String::as_str).unwrap_or("");
             let label = matches!(line, "session" | "folder" | "mcp" | "permission" | "keys");
             let painted = if label {
@@ -3375,10 +3477,10 @@ fn approval_prompt(buf: &str, deadline: Option<Instant>) -> String {
 const INPUT_MAX_ROWS: usize = 8;
 
 /// Interior rows the input box can be given on a `rows`-tall terminal: the
-/// header, the log box at its minimum height, the gap row, the box's own frame
+/// log box at its minimum height, the gap row, the box's own frame
 /// and the footer under it all have to fit alongside it.
 pub fn input_max_rows(rows: usize) -> usize {
-    rows.saturating_sub(1 + 2 + 1 + INPUT_FRAME_ROWS + FOOTER_ROWS).max(1)
+    rows.saturating_sub(2 + 1 + INPUT_FRAME_ROWS + FOOTER_ROWS).max(1)
 }
 
 /// Wrap the input at `width` cells (breaking on `\n` too) and return the rows
@@ -3965,7 +4067,7 @@ mod tests {
     #[test]
     fn frame_layout_reserves_popup_rows() {
         let (box_h, lines) = frame_layout_with_popup(80, 24, None, 8);
-        assert!(box_h + 8 + 3 <= 24, "box={box_h}");
+        assert!(box_h + 8 + 2 <= 24, "box={box_h}");
         assert!(lines.is_empty());
     }
 
@@ -3974,14 +4076,14 @@ mod tests {
         // The list picker must fit above the input line together with the log
         // box, otherwise it is painted past the bottom of the screen.
         for rows in 10..40usize {
-            for items in [1usize, 3, 6, 40] {
-                let picker_h = match picker_rows_for(rows, items) {
+            for items in [1usize, 3, 6, 40, 178] {
+                let picker_h = match list_picker_rows_for(rows, items) {
                     0 => 0,
-                    n => n + 2,
+                    n => n + 3,
                 };
                 let (box_h, _) = frame_layout_with_popup(80, rows, None, picker_h);
                 assert!(
-                    box_h + picker_h + 3 <= rows,
+                    box_h + picker_h + 2 <= rows,
                     "rows={rows} items={items} box={box_h} picker={picker_h}"
                 );
             }
@@ -3990,23 +4092,23 @@ mod tests {
 
     #[test]
     fn picker_rows_shrink_on_short_terminals() {
-        // Never more than POPUP_ROWS, never negative, and always room for the
-        // header/status/input plus a 2-row log box.
-        assert_eq!(picker_rows_for(10, 40), 3);
-        assert_eq!(picker_rows_for(24, 40), POPUP_ROWS);
-        assert_eq!(picker_rows_for(24, 2), 2);
-        assert_eq!(picker_rows_for(5, 40), 0);
+        // Never more than LIST_POPUP_ROWS, never negative, and always room for
+        // the status/input plus a 2-row log box.
+        assert_eq!(list_picker_rows_for(10, 40), 3);
+        assert_eq!(list_picker_rows_for(24, 40), LIST_POPUP_ROWS);
+        assert_eq!(list_picker_rows_for(24, 2), 2);
+        assert_eq!(list_picker_rows_for(5, 40), 0);
         // `draw` never works below 10 rows, and there the picker always gets
         // at least one item row.
         for rows in 10..60usize {
-            let n = picker_rows_for(rows, 40);
-            assert!(n <= POPUP_ROWS);
+            let n = list_picker_rows_for(rows, 40);
+            assert!(n <= LIST_POPUP_ROWS);
             assert!(n >= 1, "rows={rows} n={n}");
-            let picker_h = n + 2;
+            let picker_h = n + 3;
             let (box_h, _) = frame_layout_with_popup(80, rows, None, picker_h);
-            assert!(box_h + picker_h + 3 <= rows, "rows={rows}");
+            assert!(box_h + picker_h + 2 <= rows, "rows={rows}");
         }
-        assert_eq!(picker_rows_for(5, 40), 0);
+        assert_eq!(list_picker_rows_for(5, 40), 0);
     }
 
     #[test]
@@ -4069,13 +4171,13 @@ mod tests {
 
     #[test]
     fn frame_layout_keeps_input_on_last_row() {
-        // header(1) + log box(box_h) + approval(lines+2) + status(1) + input(1)
+        // log box(box_h) + approval(lines+2) + status(1) + input(1)
         for rows in 10..40usize {
             for question in [None, Some("one"), Some("tool: bash\nreason: rm -rf")] {
                 let (box_h, lines) = frame_layout(80, rows, question);
                 let approval_h = if question.is_some() { lines.len() + 2 } else { 0 };
                 assert!(
-                    box_h + approval_h + 3 <= rows,
+                    box_h + approval_h + 2 <= rows,
                     "rows={rows} box={box_h} approval={approval_h}"
                 );
                 if question.is_some() {
@@ -4089,8 +4191,8 @@ mod tests {
     fn frame_layout_truncates_long_questions_before_input() {
         let long = (0..40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
         let (box_h, lines) = frame_layout(40, 12, Some(&long));
-        assert!(lines.len() <= 5, "question clipped to fit a 12-row terminal");
-        assert!(box_h + lines.len() + 2 + 3 <= 12);
+        assert!(lines.len() <= 6, "question clipped to fit a 12-row terminal");
+        assert!(box_h + lines.len() + 2 + 2 <= 12);
     }
 
     #[test]
@@ -4342,6 +4444,26 @@ mod tests {
     }
 
     #[test]
+    fn running_tool_counter_survives_when_its_label_row_scrolls_away() {
+        // A long command wraps past a full box: the labelled row (spinner +
+        // counter) is trimmed off the top, but the loading status must
+        // reappear on a visible row of the same tool group.
+        let t = Transcript::new();
+        for i in 0..20 {
+            t.push(format!("line {i}"), Scope::Assistant);
+        }
+        t.set_busy(true);
+        t.tool_started("bash", &"very long command ".repeat(30));
+        let height = 4;
+        let rows = t.snapshot(40, height).rows;
+        assert!(rows.len() <= height, "never overflow the box");
+        assert!(
+            rows.iter().any(|r| r.elapsed.is_some()),
+            "the counter stays visible: {rows:?}"
+        );
+    }
+
+    #[test]
     fn tab_title_shows_session_and_a_spinner_while_busy() {
         assert_eq!(tab_title_for("hx chat · Fix the parser", false, "⠋"), "⌬ HX | Fix the parser");
         assert_eq!(tab_title_for("hx chat · Fix the parser", true, "⠹"), "⌬ HX | Fix the parser ⠹");
@@ -4434,10 +4556,10 @@ mod tests {
     fn input_frame_reserves_rows_for_its_own_borders() {
         // With the input boxed, its two border rows must come out of what is
         // left for the input itself, never off the bottom of the screen.
-        // Reserved: header 1 + log box minimum 2 + gap 1 + input frame 2 +
-        // footer 1 = 7 rows before any input interior.
-        assert_eq!(input_max_rows(100), 93);
-        assert_eq!(input_max_rows(12), 5);
+        // Reserved: log box minimum 2 + gap 1 + input frame 2 +
+        // footer 1 = 6 rows before any input interior.
+        assert_eq!(input_max_rows(100), 94);
+        assert_eq!(input_max_rows(12), 6);
         assert_eq!(input_max_rows(6), 1, "never zero, never negative");
     }
 

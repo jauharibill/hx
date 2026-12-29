@@ -714,14 +714,14 @@ impl Agent {
 /// that is implausibly far above the local estimate of the same request
 /// (system + history + tool defs + streamed reply). The provider's number is
 /// normally trusted (it beats the char/4 estimate); some proxies, however,
-/// report cumulative session totals or fold cached tokens into the prompt,
-/// and following those makes the meter jump to 100% at the end of a round
-/// and drop back when the turn resyncs. Anything more than 8x the local
-/// estimate is dropped as inflated.
+/// fold cached tokens or cumulative session totals into the prompt, and
+/// following those makes the meter jump to 100% while a tool runs and drop
+/// back when the turn resyncs. A real window is within ~2x of the local
+/// estimate plus a fixed slack; anything past that is inflated.
 fn window_or_local(base: usize, streamed: usize, specs_tokens: usize, prompt: u64, output: u64) -> usize {
     let reported = (prompt + output) as usize;
     let local = base + streamed + specs_tokens;
-    if reported > local.saturating_mul(8).saturating_add(8_192) {
+    if reported > local.saturating_mul(2).saturating_add(16_384) {
         local
     } else {
         reported
@@ -1421,6 +1421,8 @@ mod tests {
         assert_eq!(window_or_local(10_000, 500, 2_000, 12_000, 800), 12_800);
         // A cumulative session total (millions against a 17k window) is dropped.
         assert_eq!(window_or_local(17_000, 0, 0, 9_200_000, 10_000), 17_000);
+        // Cached tokens folded into the prompt (335k against a 45k window) too.
+        assert_eq!(window_or_local(45_000, 0, 0, 335_000, 0), 45_000);
     }
 
     #[tokio::test]
