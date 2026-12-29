@@ -21,6 +21,19 @@ pub fn discover_with_home(workdir: &Path, home: &Path, cfg: &SkillsSection) -> V
     if !cfg.enabled {
         return Vec::new();
     }
+    discover_roots(&roots_with_home(workdir, home, cfg))
+}
+
+/// Directories scanned for skills, lowest priority first.
+pub fn roots(workdir: &Path, cfg: &SkillsSection) -> Vec<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    roots_with_home(workdir, &home, cfg)
+}
+
+fn roots_with_home(workdir: &Path, home: &Path, cfg: &SkillsSection) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for dir in &cfg.extra_dirs {
         let p = expand_tilde(dir, home);
@@ -30,7 +43,7 @@ pub fn discover_with_home(workdir: &Path, home: &Path, cfg: &SkillsSection) -> V
     }
     roots.push(home.join(".hx").join("skills"));
     roots.push(workdir.join(".hx").join("skills"));
-    discover_roots(&roots)
+    roots
 }
 
 pub fn discover_roots(roots: &[PathBuf]) -> Vec<Skill> {

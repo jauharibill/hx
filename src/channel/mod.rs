@@ -37,11 +37,57 @@ impl Default for KeyLocks {
 
 /// Shared plumbing for channel handlers.
 pub struct ChannelKit {
-    pub engine: Arc<Engine>,
+    /// Turns take a read lock (they run concurrently); a reload takes the
+    /// write lock, so it waits for in-flight turns and never cuts one off.
+    pub engine: tokio::sync::RwLock<Engine>,
     pub locks: Arc<KeyLocks>,
+    /// `Engine::fingerprint` at the last (re)load.
+    stamp: std::sync::Mutex<u64>,
 }
 
 impl ChannelKit {
+    pub fn new(engine: Engine) -> Self {
+        let stamp = engine.fingerprint();
+        ChannelKit {
+            engine: tokio::sync::RwLock::new(engine),
+            locks: Arc::new(KeyLocks::new()),
+            stamp: std::sync::Mutex::new(stamp),
+        }
+    }
+
+    /// Before each inbound message: when config.toml, a skill or a memory file
+    /// changed on disk, reload the engine in place (no gateway restart). A
+    /// broken config keeps the running one.
+    pub async fn reload_if_changed(&self) {
+        let now = self.engine.read().await.fingerprint();
+        if now == *self.stamp.lock().unwrap() {
+            return;
+        }
+        let mut engine = self.engine.write().await;
+        // Another message may have reloaded while we waited for the lock.
+        let now = engine.fingerprint();
+        if now == *self.stamp.lock().unwrap() {
+            return;
+        }
+        match crate::config::Config::load(engine.cfg_path.as_deref()) {
+            Ok(cfg) => {
+                let r = engine.reload(cfg);
+                eprintln!(
+                    "[hx] config changed, reloaded: skills {}→{}, memory files {}→{}, presets {}, mcp {}{}",
+                    r.skills.0,
+                    r.skills.1,
+                    r.agents_files.0,
+                    r.agents_files.1,
+                    r.presets,
+                    r.mcp_servers,
+                    if r.mcp_reconnected { " (reconnecting)" } else { "" }
+                );
+            }
+            Err(e) => eprintln!("[hx] reload failed, keeping the running config: {e:#}"),
+        }
+        *self.stamp.lock().unwrap() = engine.fingerprint();
+    }
+
     /// Handle one inbound user message that carries image attachments.
     ///
     /// Used by the channels when a message includes a photo (Telegram) or a
@@ -57,10 +103,11 @@ impl ChannelKit {
         if images.is_empty() {
             return self.handle(session_key, model_name, text).await;
         }
+        self.reload_if_changed().await;
         let _guard = self.locks.lock(session_key).await;
         let mut reply = String::new();
-        let outcome = self
-            .engine
+        let engine = self.engine.read().await;
+        let outcome = engine
             .turn_with_images(session_key, model_name, text, images, &mut |ev| {
                 if let AgentEvent::TextDelta(t) = ev {
                     reply.push_str(&t);
@@ -91,10 +138,11 @@ impl ChannelKit {
 
     /// Handle one inbound user message: run the agent turn and return reply chunks.
     pub async fn handle(&self, session_key: &str, model_name: Option<&str>, text: &str) -> Vec<String> {
+        self.reload_if_changed().await;
         let _guard = self.locks.lock(session_key).await;
         let mut reply = String::new();
-        let outcome = self
-            .engine
+        let engine = self.engine.read().await;
+        let outcome = engine
             .turn(session_key, model_name, text, &mut |ev| {
                 if let AgentEvent::TextDelta(t) = ev {
                     reply.push_str(&t);

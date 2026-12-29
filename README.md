@@ -110,12 +110,14 @@ The entry owns url/key/dialect; a non-empty `base_url` or `api_key` in `[model]`
 
 ## Guardrails & permission modes
 
-`hx` enforces a permission mode and hard guardrails on every tool call. Default is `ask`. The older names `permission` (= `ask`) and `full-access` (= `yolo`) are still accepted in config and on the command line.
+`hx` enforces a permission mode and hard guardrails on every tool call. Default is `plan`. The older names `permission` (= `ask`) and `full-access` (= `yolo`) are still accepted in config and on the command line.
 
 | Mode | Behavior |
 |---|---|
 | `plan` | Planning only: `read_file` and `web_fetch` are allowed; writes, `edit_file`, `bash`, and MCP tools are denied. |
 | `ask` | Ask before every write or access (`read_file`, `write_file`, `edit_file`, `bash`, `web_fetch`, MCP tools). A denied call returns a guardrail error to the model. |
+
+Default mode: `plan` (config `[guardrails] mode`, template default, and the agent default when no config is present).
 | `yolo` | No approval prompts for normal tools. Credential and database guardrails still apply. |
 
 ```toml
@@ -124,7 +126,7 @@ mode = "ask"   # plan | ask | yolo
 ```
 
 - Override per command: `hx --mode plan run "..."` or `hx chat --mode yolo` (also works after the subcommand).
-- In chat: `/permission` (alias `/mode`) shows the current mode and options; `/mode plan`, `/mode ask`, `/mode yolo` switches; `/menu` → `m` has the same picker.
+
 - Hard guardrails (all modes, including `yolo`):
   - **Credentials:** never read, print, or exfiltrate credentials/secrets unless the user explicitly requested that credential. This covers `~/.ssh`, `~/.aws`, `.env*`, `~/.hx/config.toml`, `.netrc`, `.npmrc`, `.git-credentials`, cloud config paths, private-key files, secret env vars (`printenv`, `$..._TOKEN`, `$..._API_KEY`, etc.), and MCP inputs touching those paths. In `ask` mode you get an explicit warning prompt; in `yolo` the read is denied unless the user prompt names the credential (or asks with an explicit credential verb).
   - **Databases:** never write, update, delete, truncate, drop, or migrate a database. Database files (`.db`, `.sqlite`, `.sqlite3`, `.duckdb`, `.mdb`, …) cannot be written/edited; SQL mutations (`DROP`, `DELETE FROM`, `UPDATE ... SET`, `INSERT INTO`, `CREATE/ALTER TABLE`, `TRUNCATE`, `GRANT`, etc.), DB CLI scripts/stdin, Redis/Mongo writes, ORM migrations, and MCP database mutation tools are blocked in every mode.
@@ -168,7 +170,10 @@ credential guardrail.
 `hx chat` runs in a full-screen transcript box: a bordered log with its own
 scroll (mouse wheel, PgUp/PgDn, arrows, End — long output does not rely on
 terminal scrollback), a spinner while the agent works, and permission
-prompts answered inline just above the input line. The input box is
+prompts answered inline just above the input line. Tool calls are folded
+into one summary row per batch (`✓ 3 commands, 1 read, 1 edit`); Ctrl-O
+expands them to show each call's command or path and its output (up to 40
+lines per call), and Ctrl-O again folds them back. The input box is
 multi-line: Enter sends, Shift+Enter (terminals with the kitty keyboard
 protocol), Alt+Enter or Ctrl-J insert a line break, and pasted text keeps its
 line breaks. ←/→ move the cursor, ↑/↓ move between input lines; on the
@@ -182,18 +187,26 @@ working.
 ### Status panel
 
 When the terminal is wide enough (≥ 60 columns) a status panel is drawn on the
-right: the active **model** (with provider), a **context** meter, the
-**permission** guardrail mode, and the available **commands**. The model and
-mode update live — switch with `/model`, `/connect`, or `/mode` and the panel
-follows on the next frame. Below ~60 columns the panel is hidden so the
-transcript keeps the full width.
+right: the **session** title, the working **folder**, the MCP
+server list, and the active **permission** mode (`mode` · `shift+tab to
+switch`). The mode is coloured: **plan** yellow, **ask** blue, **yolo**
+red. The model updates live — switch with `/model` or `/connect` and the
+panel follows on the next frame. Below ~60 columns the panel is hidden so
+the transcript keeps the full width.
+
+**Shift+Tab** at the chat prompt cycles the permission mode
+(plan → ask → yolo → plan); the panel, footer and engine arm the new mode
+immediately.
+
+Below the input box, the footer shows the **context** meter, the last
+turn's **prompt-cache share** and **output speed** (`cache 82% · 41 tok/s`
+— both appear after the first turn), the active model with its provider,
+and the key hints.
 
 The context meter is a 10-cell bar plus `used / max`:
 
 ```
-context
- █████░░░░░
- 42% · 53.8k / 128k
+████████░░ 38% · 53.8k / 128k · cache 82% · 41 tok/s · gpt-4o (openai_compat)
 ```
 
 `used` is the estimate of the session's stored history (the same rough
@@ -440,6 +453,16 @@ headers = { Authorization = "Bearer ..." }
 - `inputSchema` from the server becomes the tool schema; `tools/call` results are returned as text (non-text blocks are summarized) and clipped by `[limits] tool_output_limit`.
 - `enabled_tools` is an allowlist when non-empty; `disabled_tools` always excludes matching raw tool names.
 - A failed server logs a warning and does not block the rest of `hx`. In chat, `/mcp` lists connected servers and tools.
+
+### Reloading changes
+
+Edits to `config.toml` (models, presets, providers, `[[mcp.servers]]`), new or
+changed skills (`SKILL.md`) and AGENTS.md-style memory files apply **without a
+restart**. `hx chat` checks before every turn and reloads automatically; type
+`/reload` to do it right away. `hx serve` checks before every inbound message.
+MCP servers are reconnected only when `[mcp]` changed. The session's model and
+permission mode are kept; a config that fails to parse is ignored (the running
+one stays) and the error is shown.
 - Transport details: `stdio` speaks newline-delimited JSON-RPC over stdin/stdout; `http` uses Streamable HTTP (JSON or SSE responses, `Mcp-Session-Id`); `sse` uses the legacy SSE endpoint event + POST flow.
 
 ## Sessions
@@ -506,7 +529,7 @@ hx setup [telegram|slack|channels] [--force]
 hx [--mode plan|ask|yolo] <command>
 hx run [--session S] [--model M] [--image PATH]... TEXT
                                        one-shot prompt (streams to stdout, tool log to stderr; asks in ask mode)
-hx chat [--resume S] [--model M]       REPL: /menu /model [name|pick] /models /mode [name] /image /skills /mcp /connect /stats /sessions /session [name|rename|delete] /history [n|all] /new [name] /clear /status /update /help /quit
+hx chat [--resume S] [--model M]       REPL: /menu /model [name|pick] /models /mode [name] /image /skills /mcp /reload /connect /stats /sessions /session [name|rename|delete] /history [n|all] /new [name] /clear /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?

@@ -91,9 +91,16 @@ pub async fn run(
         transcript,
         live,
         remembered: stored,
+        health: None,
+        stamp: 0,
     };
     repl.banner();
+    repl.health = spawn_mcp_health(&repl.engine, repl.transcript.clone());
+    repl.stamp = repl.engine.fingerprint();
     let res = repl.main_loop().await;
+    if let Some(h) = repl.health.take() {
+        h.abort();
+    }
     // Whatever the last command armed is what this session is resumed into.
     if let Err(e) = repl.remember() {
         tracing::warn!("could not remember the session settings: {e:#}");
@@ -128,6 +135,60 @@ pub async fn run(
     res
 }
 
+/// How often the sidebar re-checks every MCP server.
+const MCP_HEALTH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Show the configured MCP servers in the side panel and keep their status
+/// fresh: connect (through the engine's shared manager, so the first turn
+/// reuses the handles) right away, then ping every server once a minute.
+/// Returns `None` when no server is configured.
+fn spawn_mcp_health(engine: &Engine, transcript: crate::tui::Transcript) -> Option<tokio::task::JoinHandle<()>> {
+    use crate::mcp::Health;
+    use crate::tui::{McpLine, McpState};
+    let configs = engine.cfg.mcp.servers.clone();
+    if configs.is_empty() {
+        return None;
+    }
+    let pending: Vec<McpLine> = configs
+        .iter()
+        .map(|c| McpLine {
+            name: if c.name.trim().is_empty() { "<unnamed>".into() } else { c.name.trim().into() },
+            state: if c.enabled { McpState::Checking } else { McpState::Disabled },
+        })
+        .collect();
+    transcript.set_mcp(pending, "");
+    let cell = engine.mcp_cell();
+    Some(tokio::spawn(async move {
+        let manager = cell
+            .get_or_init(|| async { crate::mcp::McpManager::connect(&configs).await })
+            .await
+            .clone();
+        let mut tick = tokio::time::interval(MCP_HEALTH_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let rows = manager
+                .check(&configs)
+                .await
+                .into_iter()
+                .map(|h| McpLine {
+                    name: h.name,
+                    state: match h.health {
+                        Health::Connected => McpState::Connected,
+                        Health::Reachable => McpState::Reachable,
+                        Health::Down(e) => {
+                            tracing::debug!(target: "hx::mcp", "health check failed: {e}");
+                            McpState::Down
+                        }
+                        Health::Disabled => McpState::Disabled,
+                    },
+                })
+                .collect();
+            transcript.set_mcp(rows, &chrono::Local::now().format("%H:%M").to_string());
+        }
+    }))
+}
+
 struct Repl {
     engine: Engine,
     lines: Arc<tokio::sync::Mutex<LineReader>>,
@@ -149,9 +210,70 @@ struct Repl {
     /// Settings last written to the sidecar for this session, so no-op changes
     /// do not rewrite the file on every prompt.
     remembered: Option<SessionSettings>,
+    /// Sidebar MCP health loop; restarted when a reload changes `[mcp]`.
+    health: Option<tokio::task::JoinHandle<()>>,
+    /// `Engine::fingerprint` at the last (re)load; a change before a turn
+    /// triggers an automatic reload.
+    stamp: u64,
 }
 
 impl Repl {
+    /// `/reload` (or automatic, before a turn): re-read config.toml, skills,
+    /// AGENTS.md files and MCP servers in place. A broken config keeps the
+    /// running one and says why.
+    async fn reload(&mut self, auto: bool) {
+        let path = self.engine.cfg_path.clone();
+        let cfg = match crate::config::Config::load(path.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                self.say(format!("reload failed, keeping the running config: {e:#}"));
+                // Do not retry on every turn until the file changes again.
+                self.stamp = self.engine.fingerprint();
+                return;
+            }
+        };
+        let old_default = self.engine.cfg.model.model.clone();
+        let report = self.engine.reload(cfg);
+        // Re-resolve the active model so edited presets / keys / base URLs apply.
+        let name = self.current.name.clone();
+        let next = if self.engine.cfg.preset.iter().any(|p| p.name == name) {
+            self.engine.cfg.resolve(Some(&name)).ok()
+        } else if name == old_default {
+            self.engine.cfg.resolve(None).ok()
+        } else {
+            None
+        };
+        if let Some(r) = next {
+            self.current = r;
+        }
+        if report.mcp_reconnected {
+            if let Some(h) = self.health.take() {
+                h.abort();
+            }
+            self.transcript.set_mcp(Vec::new(), "");
+            self.health = spawn_mcp_health(&self.engine, self.transcript.clone());
+        }
+        self.stamp = self.engine.fingerprint();
+        self.sync_status();
+        let (s0, s1) = report.skills;
+        let (a0, a1) = report.agents_files;
+        self.say(format!(
+            "{} · skills {s0}→{s1} · memory files {a0}→{a1} · presets {} · mcp {}{} · model {}",
+            if auto { "config changed, reloaded" } else { "reloaded" },
+            report.presets,
+            report.mcp_servers,
+            if report.mcp_reconnected { " (reconnecting)" } else { "" },
+            self.current.describe(),
+        ));
+    }
+
+    /// Reload automatically when config/skills/memory files changed on disk.
+    async fn reload_if_changed(&mut self) {
+        if self.engine.fingerprint() != self.stamp {
+            self.reload(true).await;
+        }
+    }
+
     /// Emit one log line to the transcript (TUI) or straight to stdout (piped).
     fn say(&self, line: impl Into<String>) {
         self.say_scoped(line, Scope::System);
@@ -300,7 +422,14 @@ impl Repl {
         self.sync_status();
         self.sync_context().await;
         if let Some(live) = self.live.as_mut() {
-            return live.read_line(label, None).await;
+            let res = live.read_line(label, None).await;
+            // Shift+Tab while typing switched the mode: arm it before the
+            // line (if any) is handled, and keep the panel in sync.
+            if let Some(mode) = self.transcript.take_mode_request() {
+                self.engine.set_mode(mode);
+                self.sync_status();
+            }
+            return res;
         }
         print!("{label} ");
         std::io::stdout().flush()?;
@@ -342,6 +471,7 @@ impl Repl {
             "memory" | "memo" => self.handle_memory(arg),
             "image" | "images" | "img" => self.attach_image(arg),
             "mcp" => self.print_mcp().await?,
+            "reload" => self.reload(false).await,
             "new" => self.new_session(arg).await?,
             "clear" | "reset" => self.reset_session().await?,
             "stats" => self.show_stats().await?,
@@ -1292,6 +1422,7 @@ impl Repl {
     }
 
     async fn do_turn(&mut self, input: &str) {
+        self.reload_if_changed().await;
         let current = self.current.clone();
         // Pending `/image` attachments plus an auto-attached path pasted as text.
         let mut images = std::mem::take(&mut self.pending_images);
@@ -1337,13 +1468,13 @@ impl Repl {
                     transcript.stream_text(&t);
                 }
             }
-            AgentEvent::ToolStart { name } => {
+            AgentEvent::ToolStart { name, detail } => {
                 transcript.finish_partial();
-                transcript.tool_started(&name);
+                transcript.tool_started(&name, &detail);
             }
-            AgentEvent::ToolEnd { name, ok, preview } => {
+            AgentEvent::ToolEnd { name, ok, preview, output } => {
                 transcript.finish_partial();
-                transcript.tool_finished(&name, ok, &preview);
+                transcript.tool_finished(&name, ok, &preview, &output);
             }
             AgentEvent::Warning(w) => {
                 transcript.finish_partial();
@@ -1381,6 +1512,7 @@ impl Repl {
                     cache_pct,
                     crate::tui::compact_tokens(u.output as usize),
                 );
+                self.transcript.set_turn_stats(cache_pct, (u.output as f32 / secs) as f64);
                 self.say("");
                 self.say_scoped(footer, Scope::Done);
                 if o.truncated {
