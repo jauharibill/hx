@@ -117,7 +117,7 @@ max_file_bytes = 16384              # per file; longer files are clipped
 # models = ["round-robin"]
 # stream_usage = true
 
-# Named models: `hx run --model opus`, `/model opus` in chat.
+# Named models: `hx run --model opus`, `/models opus` in chat.
 # [[preset]]
 # name = "opus"
 # provider = "openai_compat"

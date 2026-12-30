@@ -332,7 +332,7 @@ impl Repl {
         self.say_scoped(format!("model     {}", self.current.describe()), Scope::System);
         self.say_scoped(format!("permission {}", self.engine.mode()), Scope::System);
         self.say_scoped(
-            "commands /help · /menu · /model · /permissions · /sessions · /history · /new · /image",
+            "commands /help · /menu · /models · /permissions · /sessions · /history · /new · /image",
             Scope::System,
         );
         self.say("");
@@ -530,7 +530,7 @@ impl Repl {
                     return Ok(false);
                 }
             }
-            "model" => {
+            "models" | "model" => {
                 if arg.is_empty() {
                     self.pick_model().await?;
                 } else if arg == "list" {
@@ -539,7 +539,6 @@ impl Repl {
                     self.switch_model(arg);
                 }
             }
-            "models" | "model-list" => self.pick_model().await?,
             "connect" => self.connect_provider().await?,
             "providers" | "provider" => self.pick_provider().await?,
             "permissions" | "permission" => self.handle_permission(arg).await?,
@@ -672,7 +671,7 @@ impl Repl {
         self.say("");
         self.say(format!("current : {}", self.current.describe()));
         if self.engine.cfg.preset.is_empty() {
-            self.say("presets : none (use /model to fetch models from the provider)");
+            self.say("presets : none (use /models to fetch models from the provider)");
             return;
         }
         self.print_presets();

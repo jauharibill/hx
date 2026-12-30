@@ -89,7 +89,7 @@ impl SlashCommand {
         }
     }
 
-    /// The command with no placeholder arguments: `/model`. Used when the user
+    /// The command with no placeholder arguments: `/models`. Used when the user
     /// confirms a completion with Enter, so a bare command is never submitted
     /// with its literal `[name]` placeholder.
     pub fn command(&self) -> String {
@@ -113,8 +113,7 @@ pub const SLASH_GROUPS: [&str; 5] = ["Model", "Session", "This turn", "Context",
 /// Every command the chat prompt understands. Single source of truth for the
 /// popup, `/help`, and tests.
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
-    SlashCommand { group: "Model", name: "model", args: "[name]", desc: "switch model, by preset or model id" },
-    SlashCommand { group: "Model", name: "models", args: "", desc: "pick from your presets and the models your provider offers" },
+    SlashCommand { group: "Model", name: "models", args: "[name]", desc: "pick a model, or switch by preset or model id" },
     SlashCommand { group: "Model", name: "connect", args: "", desc: "connect a provider: key, base URL, model" },
     SlashCommand { group: "Model", name: "providers", args: "", desc: "switch, inspect or delete a provider" },
     SlashCommand { group: "Model", name: "reasoning", args: "[off|low|medium|high|max|default]", desc: "set how long the model thinks in this session" },
@@ -152,8 +151,8 @@ pub fn matching_commands(input: &str) -> Vec<&'static SlashCommand> {
         return Vec::new();
     }
     let needle = rest.to_ascii_lowercase();
-    // A complete command name wins outright: typing `/model` must not highlight
-    // (and run) `/models` just because it also contains "model".
+    // A complete command name wins outright: typing `/session` must not highlight
+    // (and run) `/sessions` just because it also contains "session".
     if let Some(exact) = SLASH_COMMANDS.iter().find(|c| c.name == needle) {
         return vec![exact];
     }
@@ -3753,7 +3752,7 @@ mod tests {
         let m = matching_commands("/m");
         let names: Vec<&str> = m.iter().map(|c| c.name).collect();
         assert!(names.contains(&"menu"), "{names:?}");
-        assert!(names.contains(&"model"), "{names:?}");
+        assert!(names.contains(&"models"), "{names:?}");
         assert!(names.contains(&"mcp"), "{names:?}");
         assert!(!names.contains(&"stats"), "{names:?}");
     }
@@ -3833,17 +3832,17 @@ mod tests {
 
     #[test]
     fn completion_prefers_an_exact_command_name() {
-        // `/model` must select model, not models that also contain "model".
-        let items = matching_commands("/model");
+        // `/session` must select session, not sessions that also contain "session".
+        let items = matching_commands("/session");
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].name, "model");
+        assert_eq!(items[0].name, "session");
     }
 
     #[test]
     fn completion_actions_never_carry_placeholder_arguments() {
-        let model = SLASH_COMMANDS.iter().find(|c| c.name == "model").unwrap();
-        assert_eq!(model.command(), "/model", "Enter runs the bare command");
-        assert_eq!(model.fill(), "/model ", "Tab leaves room for the real argument");
+        let model = SLASH_COMMANDS.iter().find(|c| c.name == "models").unwrap();
+        assert_eq!(model.command(), "/models", "Enter runs the bare command");
+        assert_eq!(model.fill(), "/models ", "Tab leaves room for the real argument");
         let quit = SLASH_COMMANDS.iter().find(|c| c.name == "quit").unwrap();
         assert_eq!(quit.command(), "/quit");
         assert_eq!(quit.fill(), "/quit");
@@ -4195,7 +4194,7 @@ mod elapsed_tests {
     fn menu_moves_between_groups_and_prefers_a_prefix() {
         let mut c = Completion::default();
         c.refresh("/");
-        assert_eq!(c.current().unwrap().name, "model");
+        assert_eq!(c.current().unwrap().name, "models");
         c.move_group(1);
         assert_eq!(c.current().unwrap().group, "Session");
         c.move_group(-1);

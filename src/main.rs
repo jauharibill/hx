@@ -90,7 +90,7 @@ enum Cmd {
         #[arg(long = "image", value_name = "PATH")]
         images: Vec<PathBuf>,
     },
-    /// Interactive REPL (slash commands, /menu, /model picker)
+    /// Interactive REPL (slash commands, /menu, /models picker)
     Chat {
         /// Resume an existing session (a name, e.g. fix-bug, or a full key).
         /// Without it, `hx chat` always starts a brand-new session.
@@ -449,7 +449,7 @@ fn cmd_models(cfg_arg: Option<&std::path::Path>) -> Result<()> {
         let r = cfg.resolve(Some(&p.name))?;
         println!("preset   {}  key:{}", r.describe(), if r.api_key.is_empty() { "missing" } else { "ok" });
     }
-    println!("\nuse: hx run --model <preset|model-id> \"...\"  or  /model <name> in chat");
+    println!("\nuse: hx run --model <preset|model-id> \"...\"  or  /models <name> in chat");
     Ok(())
 }
 

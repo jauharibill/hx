@@ -94,7 +94,7 @@ hx update --check  # only report current vs latest
 | `[agents]` | AGENTS.md memory: `enabled`, `files` (injected standing instructions), `memory_file` (where `remember` writes), `max_file_bytes` |
 | `[[mcp.servers]]` | MCP servers: `name`, `transport` (`stdio` / `http` / `sse`), `command`/`args`/`env` or `url`/`headers`, `enabled_tools`, `disabled_tools`, `timeout_secs` |
 | `[[custom_providers]]` | named providers: `name`, `dialect` (`openai_compat` / `anthropic`), `base_url`, `api_key` / `api_key_env`, `models` (picker hints), `stream_usage` — reference the name from `[model].provider` or `[[preset]].provider` |
-| `[[preset]]` | named models: `hx run --model opus "..."` or `/model opus` in chat |
+| `[[preset]]` | named models: `hx run --model opus "..."` or `/models opus` in chat |
 
 Any OpenAI-compatible endpoint works: LiteLLM / aswap proxy (`http://127.0.0.1:8787/v1`, model `round-robin`), OpenRouter, DeepSeek, Groq, Ollama, etc. `anthropic` provider talks to the native Messages API (with `cache_control`).
 
@@ -450,10 +450,9 @@ Typing `/` opens a completion popup above the input line listing every chat
 command with its arguments and a short description:
 
 ```
-╭─ commands · 13 matches · ↑↓ select · Tab/Enter run · Esc close ─╮
+╭─ commands · 12 matches · ↑↓ select · Tab/Enter run · Esc close ─╮
 ▸ /menu            interactive menu (switch model, stats, update, ...)
-  /model [name]    pick a model interactively, or switch by preset/model id
-  /models          list current model and configured presets
+  /models [name]   pick a model interactively, or switch by preset/model id
   /permissions [p] show or switch the permission (plan | ask | yolo)
   /image <path>    attach an image (png/jpeg/gif/webp) to the next message
   …
@@ -638,7 +637,7 @@ hx setup [telegram|slack|channels] [--force]
 hx [--mode plan|ask|yolo] <command>
 hx run [--session S] [--model M] [--image PATH]... TEXT
                                        one-shot prompt (streams to stdout, tool log to stderr; asks when permission is ask)
-hx chat [--resume S] [--model M]       REPL: /menu /model [name|pick] /models /permissions [plan|ask|yolo] /image /skills /mcp /reload /connect /providers /stats /sessions /session [name|rename|delete] /title [auto|clear|text] /history [n|all] /new [name] /clear /status /update /help /quit
+hx chat [--resume S] [--model M]       REPL: /menu /models [name] /permissions [plan|ask|yolo] /image /skills /mcp /reload /connect /providers /stats /sessions /session [name|rename|delete] /title [auto|clear|text] /history [n|all] /new [name] /clear /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
@@ -775,7 +774,7 @@ scripts/bench-memory.py --hx target/release/hx
 
 ```
 src/main.rs        CLI (clap) — init/setup/run/chat/serve/models/sessions/stats/reset/doctor/update
-src/repl.rs        interactive REPL: slash commands, /menu, /model picker, colored prompt
+src/repl.rs        interactive REPL: slash commands, /menu, /models picker, colored prompt
 src/update.rs      GitHub release check + self-update binary installer
 src/config.rs      config.toml load/save/resolve (defaults, presets, custom providers, env keys)
 src/setup.rs       interactive wizards: hx connect (provider) and hx setup (Telegram/Slack)
