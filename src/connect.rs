@@ -504,6 +504,118 @@ pub fn filter_entries(entries: &[ModelEntry], query: &str) -> Vec<ModelEntry> {
         .collect()
 }
 
+/// One row of the `/providers` list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderRow {
+    /// Provider name as written in `[model].provider` / `[[custom_providers]]`.
+    pub name: String,
+    /// True for a `[[custom_providers]]` entry (deletable); false for the
+    /// built-in provider `[model]` is configured with.
+    pub custom: bool,
+    /// True when `[model]` uses this provider.
+    pub active: bool,
+    /// Display label (never contains key values).
+    pub label: String,
+}
+
+/// Rows for `/providers`: the built-in provider `[model]` uses (if any), then
+/// every `[[custom_providers]]` entry. Keys are only described, never shown.
+pub fn provider_rows(cfg: &Config) -> Vec<ProviderRow> {
+    let active = cfg.model.provider.trim().to_string();
+    let mut out = Vec::new();
+    if cfg.custom_provider(&active).is_none() {
+        let name = if active.is_empty() { "openai_compat".to_string() } else { active.clone() };
+        let base = if cfg.model.base_url.trim().is_empty() { "(default url)" } else { cfg.model.base_url.trim() };
+        out.push(ProviderRow {
+            label: format!("{name}  ·  built-in [model] · {base} · model {}  (active)", cfg.model.model),
+            name,
+            custom: false,
+            active: true,
+        });
+    }
+    for c in &cfg.custom_providers {
+        let is_active = c.name == active;
+        let models = match c.models.len() {
+            0 => String::new(),
+            1 => " · 1 model".to_string(),
+            n => format!(" · {n} models"),
+        };
+        out.push(ProviderRow {
+            label: format!(
+                "{}  ·  {} · {} · key: {}{models}{}",
+                c.name,
+                c.dialect,
+                c.base_url,
+                c.key_state(),
+                if is_active { "  (active)" } else { "" }
+            ),
+            name: c.name.clone(),
+            custom: true,
+            active: is_active,
+        });
+    }
+    out
+}
+
+/// What references provider `name`: `[model]` and/or presets by name.
+pub fn provider_users(cfg: &Config, name: &str) -> Vec<String> {
+    let active = cfg.model.provider.trim();
+    let mut out = Vec::new();
+    if active == name {
+        out.push("[model]".to_string());
+    }
+    for p in &cfg.preset {
+        let pn = p.provider.as_deref().unwrap_or("").trim();
+        let pn = if pn.is_empty() { active } else { pn };
+        if pn == name {
+            out.push(format!("preset \"{}\"", p.name));
+        }
+    }
+    out
+}
+
+/// Delete a custom provider for `/providers`. Refuses the one `[model]` uses
+/// (the chat would stop resolving); returns the presets left dangling.
+pub fn delete_provider(cfg: &mut Config, name: &str) -> Result<Vec<String>> {
+    if cfg.model.provider.trim() == name {
+        anyhow::bail!("`{name}` is the active provider ([model]); switch to another provider first");
+    }
+    let users: Vec<String> = provider_users(cfg, name).into_iter().filter(|u| u != "[model]").collect();
+    cfg.remove_custom_provider(name)?;
+    Ok(users)
+}
+
+/// Point `[model]` at provider `row` with `model`. Custom entries go through
+/// [`use_custom_provider`]; the built-in one only changes the model id.
+pub fn switch_provider_model(cfg: &mut Config, row: &ProviderRow, model: &str) -> Result<()> {
+    if row.custom {
+        let entry = cfg
+            .custom_provider(&row.name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no custom provider named `{}`", row.name))?;
+        use_custom_provider(cfg, &entry, model)
+    } else {
+        if model.trim().is_empty() {
+            anyhow::bail!("model id is empty");
+        }
+        cfg.model.model = model.trim().to_string();
+        Ok(())
+    }
+}
+
+/// The resolved endpoint for listing models of `row` (without changing `cfg`).
+pub fn provider_endpoint(cfg: &Config, row: &ProviderRow) -> Result<ResolvedModel> {
+    let mut tmp = cfg.clone();
+    if row.custom {
+        let entry = tmp
+            .custom_provider(&row.name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no custom provider named `{}`", row.name))?;
+        use_custom_provider(&mut tmp, &entry, "")?;
+    }
+    tmp.resolve(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,5 +846,85 @@ mod tests {
         assert!(entries[0].current);
         assert_eq!(entries[1].preset, "a");
         assert_eq!(entries[2].preset, "b");
+    }
+
+    fn two_provider_cfg() -> Config {
+        toml::from_str(
+            r#"
+[model]
+provider = "alpha"
+model = "a-1"
+
+[[custom_providers]]
+name = "alpha"
+dialect = "openai_compat"
+base_url = "http://alpha.test/v1"
+api_key = "k1"
+models = ["a-1"]
+
+[[custom_providers]]
+name = "beta"
+dialect = "anthropic"
+base_url = "http://beta.test/v1"
+api_key = "k2"
+models = ["b-1", "b-2"]
+
+[[preset]]
+name = "fast"
+provider = "beta"
+model = "b-1"
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn provider_rows_list_custom_entries_without_keys() {
+        let cfg = two_provider_cfg();
+        let rows = provider_rows(&cfg);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].active && rows[0].custom && rows[0].name == "alpha");
+        assert!(!rows[1].active && rows[1].label.contains("2 models"));
+        assert!(rows.iter().all(|r| !r.label.contains("k1") && !r.label.contains("k2")));
+    }
+
+    #[test]
+    fn provider_rows_include_builtin_model_provider() {
+        let mut cfg = two_provider_cfg();
+        cfg.model.provider = "openai_compat".into();
+        let rows = provider_rows(&cfg);
+        assert_eq!(rows.len(), 3);
+        assert!(!rows[0].custom && rows[0].active && rows[0].name == "openai_compat");
+    }
+
+    #[test]
+    fn switch_provider_model_points_model_at_entry() {
+        let mut cfg = two_provider_cfg();
+        let beta = provider_rows(&cfg).into_iter().find(|r| r.name == "beta").unwrap();
+        switch_provider_model(&mut cfg, &beta, "b-3").unwrap();
+        assert_eq!(cfg.model.provider, "beta");
+        assert_eq!(cfg.model.model, "b-3");
+        assert!(cfg.custom_provider("beta").unwrap().models.contains(&"b-3".to_string()));
+        let r = cfg.resolve(None).unwrap();
+        assert_eq!(r.provider, "anthropic");
+        assert_eq!(r.base_url, "http://beta.test/v1");
+    }
+
+    #[test]
+    fn delete_provider_refuses_active_and_reports_presets() {
+        let mut cfg = two_provider_cfg();
+        assert!(delete_provider(&mut cfg, "alpha").is_err());
+        let dangling = delete_provider(&mut cfg, "beta").unwrap();
+        assert_eq!(dangling, vec!["preset \"fast\"".to_string()]);
+        assert!(cfg.custom_provider("beta").is_none());
+    }
+
+    #[test]
+    fn provider_endpoint_does_not_change_config() {
+        let cfg = two_provider_cfg();
+        let beta = provider_rows(&cfg).into_iter().find(|r| r.name == "beta").unwrap();
+        let ep = provider_endpoint(&cfg, &beta).unwrap();
+        assert_eq!(ep.base_url, "http://beta.test/v1");
+        assert_eq!(cfg.model.provider, "alpha");
     }
 }

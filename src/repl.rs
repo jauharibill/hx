@@ -510,7 +510,8 @@ impl Repl {
                 }
             }
             "models" | "model-list" => self.pick_model().await?,
-            "connect" | "provider" => self.connect_provider().await?,
+            "connect" => self.connect_provider().await?,
+            "providers" | "provider" => self.pick_provider().await?,
             "permissions" | "permission" => self.handle_permission(arg).await?,
             "sessions" => self.pick_session().await?,
             "session" => self.handle_session(arg).await?,
@@ -1171,6 +1172,154 @@ impl Repl {
             Err(e) => {
                 self.say_scoped(format!("connect failed: {e:#}"), Scope::Error);
             }
+        }
+        Ok(())
+    }
+
+    /// `/providers` — list configured providers; pick one to switch `[model]`
+    /// to another of its models, see details, or delete it. Adding a new
+    /// provider stays with `/connect`.
+    async fn pick_provider(&mut self) -> Result<()> {
+        let rows = connect::provider_rows(&self.engine.cfg);
+        if rows.is_empty() {
+            self.say_scoped("no providers configured; use /connect to add one", Scope::System);
+            return Ok(());
+        }
+        self.say("");
+        self.say_scoped(format!("current · {}", self.current.describe()), Scope::System);
+        let labels: Vec<String> = rows.iter().map(|r| r.label.clone()).collect();
+        let Some(i) = self.choose("Provider", &labels).await? else {
+            self.say_scoped("cancelled", Scope::System);
+            return Ok(());
+        };
+        let row = rows[i].clone();
+        let mut actions = vec![("model", "use / change model  ·  pick a model and make it active".to_string())];
+        actions.push(("details", "details  ·  url, dialect, key source, presets using it".to_string()));
+        if row.custom {
+            actions.push(("delete", "delete  ·  remove this provider from config.toml".to_string()));
+        }
+        actions.push(("back", "back".to_string()));
+        let labels: Vec<String> = actions.iter().map(|(_, l)| l.clone()).collect();
+        let Some(a) = self.choose(&format!("provider {}", row.name), &labels).await? else {
+            self.say_scoped("cancelled", Scope::System);
+            return Ok(());
+        };
+        match actions[a].0 {
+            "model" => self.provider_switch_model(&row).await?,
+            "details" => self.provider_details(&row),
+            "delete" => {
+                if !self.confirm_delete(&format!("delete provider {} from config?", row.name)).await? {
+                    self.say_scoped("kept", Scope::System);
+                    return Ok(());
+                }
+                let mut cfg = self.engine.cfg.clone();
+                match connect::delete_provider(&mut cfg, &row.name) {
+                    Ok(dangling) => match crate::config::Config::save(&self.config_file(), &cfg) {
+                        Ok(()) => {
+                            self.engine.cfg = cfg;
+                            self.stamp = self.engine.fingerprint();
+                            self.say_scoped(format!("deleted provider {}", row.name), Scope::System);
+                            if !dangling.is_empty() {
+                                self.say_scoped(
+                                    format!("note: {} still point(s) at it and will fail to resolve", dangling.join(", ")),
+                                    Scope::Error,
+                                );
+                            }
+                        }
+                        Err(e) => self.say_scoped(format!("could not update config: {e:#}"), Scope::Error),
+                    },
+                    Err(e) => self.say_scoped(format!("{e:#}"), Scope::Error),
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn provider_details(&self, row: &connect::ProviderRow) {
+        let cfg = &self.engine.cfg;
+        self.say("");
+        self.say(format!("{}", self.paint("1", &row.name)));
+        if let Some(c) = cfg.custom_provider(&row.name) {
+            self.say(format!("  dialect : {}", c.dialect));
+            self.say(format!("  base url: {}", c.base_url));
+            self.say(format!("  key     : {}", c.key_state()));
+            if !c.models.is_empty() {
+                self.say(format!("  models  : {}", c.models.join(", ")));
+            }
+        } else {
+            self.say(format!("  built-in [model] · base url: {}", cfg.model.base_url));
+            self.say(format!("  model   : {}", cfg.model.model));
+        }
+        let users = connect::provider_users(cfg, &row.name);
+        self.say(format!("  used by : {}", if users.is_empty() { "nothing".to_string() } else { users.join(", ") }));
+    }
+
+    /// Pick a model of `row` (its saved models + whatever the endpoint lists)
+    /// and make it the active `[model]`, saved to config.
+    async fn provider_switch_model(&mut self, row: &connect::ProviderRow) -> Result<()> {
+        let endpoint = match connect::provider_endpoint(&self.engine.cfg, row) {
+            Ok(r) => r,
+            Err(e) => {
+                self.say_scoped(format!("{e:#}"), Scope::Error);
+                return Ok(());
+            }
+        };
+        let mut models: Vec<String> = self
+            .engine
+            .cfg
+            .custom_provider(&row.name)
+            .map(|c| c.models.clone())
+            .unwrap_or_default();
+        match setup::list_models(&endpoint.provider, &endpoint.base_url, &endpoint.api_key).await {
+            Ok(list) => {
+                for m in list {
+                    if !models.contains(&m) {
+                        models.push(m);
+                    }
+                }
+            }
+            Err(e) => self.say_scoped(format!("could not list models: {e:#}"), Scope::Error),
+        }
+        const TYPE: &str = "type a model id…";
+        let mut items: Vec<String> = models
+            .iter()
+            .map(|m| if row.active && *m == self.engine.cfg.model.model { format!("{m}  (current)") } else { m.clone() })
+            .collect();
+        items.push(TYPE.to_string());
+        let Some(i) = self.choose(&format!("Model · {}", row.name), &items).await? else {
+            self.say_scoped("cancelled", Scope::System);
+            return Ok(());
+        };
+        let model = if i < models.len() {
+            models[i].clone()
+        } else {
+            match self.prompt("model id › ").await? {
+                Some(m) if !m.trim().is_empty() => m.trim().to_string(),
+                _ => {
+                    self.say_scoped("cancelled", Scope::System);
+                    return Ok(());
+                }
+            }
+        };
+        let mut cfg = self.engine.cfg.clone();
+        if let Err(e) = connect::switch_provider_model(&mut cfg, row, &model) {
+            self.say_scoped(format!("{e:#}"), Scope::Error);
+            return Ok(());
+        }
+        if let Err(e) = crate::config::Config::save(&self.config_file(), &cfg) {
+            self.say_scoped(format!("could not update config: {e:#}"), Scope::Error);
+            return Ok(());
+        }
+        self.engine.cfg = cfg;
+        self.stamp = self.engine.fingerprint();
+        match self.engine.cfg.resolve(None) {
+            Ok(r) => {
+                self.current = r;
+                self.refresh_title();
+                self.say_scoped(format!("provider → {} · {}", row.name, self.current.describe()), Scope::System);
+            }
+            Err(e) => self.say_scoped(format!("saved, but it does not resolve: {e:#}"), Scope::Error),
         }
         Ok(())
     }
