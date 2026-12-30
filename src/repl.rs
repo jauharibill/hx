@@ -951,6 +951,27 @@ impl Repl {
             .unwrap_or_else(|| crate::config::Config::path(None))
     }
 
+    /// Snapshot of skills and loaded MCP tools for slash commands typed while a
+    /// turn runs. Never connects MCP: an unloaded manager just shows 0 tools.
+    fn busy_info(&self) -> crate::tui::BusyInfo {
+        let skills = self
+            .engine
+            .skills
+            .iter()
+            .map(|s| (s.name.clone(), one_line(&s.description), !self.skill_disabled(&s.name)))
+            .collect();
+        let mut mcp_tools: Vec<(String, Vec<String>)> = Vec::new();
+        if let Some(manager) = self.engine.mcp_cell().get() {
+            for t in manager.tools() {
+                match mcp_tools.iter_mut().find(|(s, _)| *s == t.server) {
+                    Some((_, v)) => v.push(t.raw_name.clone()),
+                    None => mcp_tools.push((t.server.clone(), vec![t.raw_name.clone()])),
+                }
+            }
+        }
+        crate::tui::BusyInfo { skills, mcp_tools }
+    }
+
     fn skill_disabled(&self, name: &str) -> bool {
         self.engine.cfg.skills.disabled.iter().any(|d| d.eq_ignore_ascii_case(name))
     }
@@ -2165,7 +2186,9 @@ impl Repl {
             }
         };
 
+        let info = self.busy_info();
         let outcome = if let Some(live) = self.live.as_mut() {
+            live.set_busy_info(info);
             live.run_turn(|approver, cancel, steer| async {
                 self.engine
                     .turn_resolved_approved_images_with_cancel(

@@ -1608,6 +1608,50 @@ pub enum BusyAction {
     Steer(String),
 }
 
+/// Read-only facts the busy input box needs to answer slash commands while a
+/// turn runs, without touching the REPL (which is awaiting the turn).
+#[derive(Clone, Debug, Default)]
+pub struct BusyInfo {
+    /// `(name, description, enabled)` for every discovered skill.
+    pub skills: Vec<(String, String, bool)>,
+    /// `(server, tool names)` for every MCP server the manager loaded.
+    pub mcp_tools: Vec<(String, Vec<String>)>,
+}
+
+/// How a slash command typed into the busy box is handled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BusySlash {
+    /// Answered on the spot from read-only state.
+    Instant { cmd: String, arg: String },
+    /// Needs the REPL (a picker, a config or session change): runs after the turn.
+    Deferred(String),
+    /// Not a slash command: queue it as a prompt.
+    NotSlash,
+}
+
+/// Commands the busy box can answer without waiting for the turn.
+pub const BUSY_INSTANT: &[&str] = &["help", "h", "?", "skills", "mcp", "queue", "steer"];
+
+/// Classify a busy-box line. A pasted absolute path (`/Users/...`) has a `/`
+/// in its name part and is not a command.
+pub fn busy_slash(line: &str) -> BusySlash {
+    let text = line.trim();
+    let Some(rest) = text.strip_prefix('/') else { return BusySlash::NotSlash };
+    let (cmd, arg) = rest
+        .split_once(char::is_whitespace)
+        .map(|(a, b)| (a, b.trim()))
+        .unwrap_or((rest, ""));
+    if cmd.is_empty() || cmd.contains('/') || cmd.contains('.') {
+        return BusySlash::NotSlash;
+    }
+    let lc = cmd.to_ascii_lowercase();
+    if BUSY_INSTANT.contains(&lc.as_str()) {
+        BusySlash::Instant { cmd: lc, arg: arg.to_string() }
+    } else {
+        BusySlash::Deferred(text.to_string())
+    }
+}
+
 /// The busy box's submit decision: trim, ignore an empty line, and route to the
 /// queue or the steering mailbox.
 pub fn busy_submission(line: &str, steer: bool) -> Option<BusyAction> {
@@ -2433,6 +2477,8 @@ pub struct Live {
     /// Mailbox of the turn currently running (`run_turn` arms it, the busy
     /// input writes Ctrl+S lines into it). Idle: an unused empty mailbox.
     turn_steer: crate::cancel::Steer,
+    /// Snapshot for slash commands answered while a turn runs.
+    busy_info: BusyInfo,
     /// The rows the last frame painted inside the log box (top to bottom), so
     /// a click can be mapped back to the transcript row under it.
     log_rows: Vec<Row>,
@@ -2470,6 +2516,7 @@ impl Live {
             last_report: None,
             pending_events: VecDeque::new(),
             turn_steer: crate::cancel::Steer::default(),
+            busy_info: BusyInfo::default(),
             log_rows: Vec::new(),
             log_top: 0,
             grid_menu: false,
@@ -2661,9 +2708,10 @@ impl Live {
             (KeyCode::Enter, m) if !m.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
                 if self.completion.is_open() {
                     if let Some(cmd) = self.completion.current() {
-                        self.transcript.push_queued(cmd.command());
+                        let line = cmd.command();
                         self.input = InputState::default();
                         self.completion = Completion::default();
+                        self.submit_busy(line, false);
                         return;
                     }
                 }
@@ -2725,6 +2773,25 @@ impl Live {
     fn submit_busy(&mut self, line: String, steer: bool) {
         let Some(action) = busy_submission(&line, steer) else { return };
         self.history.push(&line);
+        if !steer {
+            match busy_slash(&line) {
+                BusySlash::Instant { cmd, arg } => {
+                    self.transcript.flush_stream();
+                    self.busy_command(&cmd, &arg);
+                    return;
+                }
+                BusySlash::Deferred(text) => {
+                    self.transcript.flush_stream();
+                    self.transcript.push(
+                        format!("{} needs the prompt — it opens after this turn (esc stops the turn)", truncate_display(&text, 40)),
+                        Scope::System,
+                    );
+                    self.transcript.push_queued(text);
+                    return;
+                }
+                BusySlash::NotSlash => {}
+            }
+        }
         let text = match action {
             BusyAction::Steer(t) => t,
             BusyAction::Queue(t) => t,
@@ -2740,6 +2807,91 @@ impl Live {
             self.transcript.flush_stream();
             // Listed above the prompt until its own turn starts.
             self.transcript.push_queued(text);
+        }
+    }
+
+    /// Facts the busy box uses to answer `/skills`, `/mcp` while a turn runs.
+    pub fn set_busy_info(&mut self, info: BusyInfo) {
+        self.busy_info = info;
+    }
+
+    /// Answer a read-only slash command in the log without waiting for the turn.
+    fn busy_command(&mut self, cmd: &str, arg: &str) {
+        let say = |t: &Transcript, line: String| t.push(line, Scope::System);
+        let t = self.transcript.clone();
+        match cmd {
+            "help" | "h" | "?" => {
+                say(&t, "Commands (while a turn runs: /help /skills /mcp /queue /steer answer now; the rest open after it)".into());
+                for c in SLASH_COMMANDS {
+                    let sig = c.signature();
+                    let pad = 18usize.saturating_sub(display_width(&sig));
+                    say(&t, format!("  {}{}{}", sig, " ".repeat(pad), c.desc));
+                }
+            }
+            "skills" => {
+                let skills = &self.busy_info.skills;
+                if skills.is_empty() {
+                    say(&t, "no skills found".into());
+                    return;
+                }
+                let needle = arg.to_ascii_lowercase();
+                let shown: Vec<_> = skills
+                    .iter()
+                    .filter(|(n, d, _)| needle.is_empty() || n.to_ascii_lowercase().contains(&needle) || d.to_ascii_lowercase().contains(&needle))
+                    .collect();
+                say(&t, format!("{} skill(s){}:", shown.len(), if needle.is_empty() { String::new() } else { format!(" matching \"{arg}\"") }));
+                for (name, desc, on) in shown {
+                    say(&t, format!("  {}  {}  ·  {}", if *on { "●" } else { "○" }, name, truncate_display(desc, 70)));
+                }
+                say(&t, "/skills <filter> narrows it · the picker (use, enable, delete) opens with /skills when idle".into());
+            }
+            "mcp" => {
+                let status = t.status();
+                if status.mcp.is_empty() {
+                    say(&t, "no MCP servers configured".into());
+                    return;
+                }
+                for m in &status.mcp {
+                    let tools = self.busy_info.mcp_tools.iter().find(|(s, _)| *s == m.name).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
+                    say(&t, format!("  {}  ·  {}  ·  {} tool(s)", m.name, m.state.word(), tools.len()));
+                    if !arg.is_empty() && m.name.eq_ignore_ascii_case(arg) {
+                        for tool in tools {
+                            say(&t, format!("      {tool}"));
+                        }
+                    }
+                }
+                say(&t, "/mcp <server> lists its tools · connect/disconnect/delete via /mcp when idle".into());
+            }
+            "queue" => match arg.to_ascii_lowercase().as_str() {
+                "" | "show" => {
+                    let items = t.queued_list();
+                    if items.is_empty() {
+                        say(&t, "nothing queued".into());
+                    } else {
+                        say(&t, format!("{} queued:", items.len()));
+                        for (i, q) in items.iter().enumerate() {
+                            say(&t, format!("  {}. {}", i + 1, truncate_display(q, 100)));
+                        }
+                    }
+                }
+                "clear" => {
+                    let n = t.clear_queue();
+                    say(&t, if n == 0 { "nothing queued".into() } else { format!("cleared {n} queued message(s)") });
+                }
+                "drop" => match t.drop_last_queued() {
+                    Some(q) => say(&t, format!("dropped: {}", truncate_display(&q, 80))),
+                    None => say(&t, "nothing queued".into()),
+                },
+                other => t.push(format!("unknown /queue {other} (show | clear | drop)"), Scope::Error),
+            },
+            "steer" => {
+                if arg.is_empty() {
+                    say(&t, "usage: /steer <instruction>  (or Ctrl+S)".into());
+                } else {
+                    self.push_steer(arg);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4077,6 +4229,16 @@ mod tests {
         t.clear_steer_pending();
         assert_eq!(t.steer_pending(), 0);
         assert_eq!(t.status().steer_preview, "");
+    }
+
+    #[test]
+    fn busy_slash_answers_read_only_commands_and_defers_the_rest() {
+        assert_eq!(busy_slash("/skills"), BusySlash::Instant { cmd: "skills".into(), arg: "".into() });
+        assert_eq!(busy_slash(" /MCP rea "), BusySlash::Instant { cmd: "mcp".into(), arg: "rea".into() });
+        assert_eq!(busy_slash("/steer use sqlite"), BusySlash::Instant { cmd: "steer".into(), arg: "use sqlite".into() });
+        assert_eq!(busy_slash("/models"), BusySlash::Deferred("/models".into()));
+        assert_eq!(busy_slash("/Users/bill/a.png"), BusySlash::NotSlash, "a pasted path is not a command");
+        assert_eq!(busy_slash("fix the bug"), BusySlash::NotSlash);
     }
 
     #[test]
