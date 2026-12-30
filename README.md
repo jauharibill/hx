@@ -282,6 +282,20 @@ the highlighted command with Enter. Enter and Tab use the bare command name —
 the `[name]` / `<path>` placeholders are hints shown in the popup, never
 submitted as arguments.
 
+### Input editing keys
+
+| Key | Action |
+|---|---|
+| `Ctrl+U` (or `Cmd+Backspace` where the terminal passes it) | clear the whole input box |
+| `Option+←` / `Option+→` (also `Ctrl+←/→`, `Esc b` / `Esc f`) | jump to the start of the previous / end of the next word |
+| `Option+Backspace` / `Ctrl+W` | delete the word before the cursor |
+| `Option+Delete` / `Alt+D` | delete the word after the cursor |
+| `Ctrl+K` | delete to the end of the line |
+| `Ctrl+A` / `Ctrl+E`, `Home` / `End`, `Cmd+←/→` | start / end of the line |
+
+On macOS Terminal/iTerm2, Option must send Meta/Esc+ (Ghostty, kitty and
+WezTerm do by default) for the Option shortcuts to reach hx.
+
 ### Log scopes and markup
 
 Every transcript line carries a scope. The log is **one box**: rows span
