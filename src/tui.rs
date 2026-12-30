@@ -907,16 +907,13 @@ impl Transcript {
                     rows.push(Row { running, tool, ..Row::plain(text.to_string(), scope) });
                     continue;
                 }
-                let p = pretty_reply_line(text, scope, width.min(PROSE_MAX), &mut in_list);
-                // Prose stops at a readable measure; code, tables and tool
-                // output use the full width.
+                let p = pretty_reply_line(text, scope, width, &mut in_list);
                 let grid = p.text.starts_with(['┌', '│', '├', '└']);
-                let wrap_w = if matches!(scope, Scope::Assistant | Scope::User) && !grid { width.min(PROSE_MAX) } else { width };
                 // Code, tables and tool output keep every space they came with.
                 let parts = if grid || output || scope == Scope::Code {
-                    wrap_line(&p.text, wrap_w)
+                    wrap_line(&p.text, width)
                 } else {
-                    wrap_words(&p.text, wrap_w, p.hang)
+                    wrap_words(&p.text, width, p.hang)
                 };
                 for (i, part) in parts.into_iter().enumerate() {
                     rows.push(Row {
@@ -1244,9 +1241,6 @@ fn pad_prompts(rows: Vec<Row>) -> Vec<Row> {
     out
 }
 
-/// Widest a line of prose gets; longer lines are hard to read back.
-const PROSE_MAX: usize = 92;
-
 /// Cells of the verb column in the tool table.
 const TOOL_VERB: usize = 8;
 /// Rows a finished run of tool calls takes in the log; older ones fold into
@@ -1263,7 +1257,6 @@ pub struct ToolColumns {
 }
 
 pub fn tool_columns(width: usize) -> ToolColumns {
-    let width = width.min(120);
     let (time, result) = (6, if width >= 50 { 12 } else { 0 });
     let right = 2 + time + if result > 0 { result + 2 } else { 0 };
     ToolColumns { verb: TOOL_VERB, target: width.saturating_sub(TOOL_VERB + right).max(8), result, time }
@@ -1378,7 +1371,7 @@ fn tool_rows(c: &ToolCall, expanded: bool, width: usize) -> Vec<Entry> {
     };
     // A running or expanded call shows its whole command, wrapped under itself.
     let parts =
-        if running || expanded { wrap_line(&target, tool_columns(width).target) } else { vec![sanitize_for_box(&target)] };
+        if running || expanded { wrap_words(&target, tool_columns(width).target, 0) } else { vec![sanitize_for_box(&target)] };
     let mut v = Vec::new();
     for (i, part) in parts.into_iter().enumerate() {
         let cells = if i == 0 {
@@ -4160,7 +4153,7 @@ mod elapsed_tests {
     }
 
     #[test]
-    fn prompts_are_set_apart_and_prose_keeps_a_readable_measure() {
+    fn prompts_are_set_apart_and_the_log_uses_the_full_width() {
         let t = Transcript::new();
         t.push("one", Scope::User);
         t.push("two", Scope::User);
@@ -4170,7 +4163,10 @@ mod elapsed_tests {
         assert_eq!(&texts[..8], &["", "one", "", "", "", "two", "", ""], "a band row on both sides, a gap between");
         let band: Vec<bool> = rows[..8].iter().map(|r| r.scope == Scope::User).collect();
         assert_eq!(band, [true, true, true, false, true, true, true, false]);
-        assert!(texts.iter().all(|l| display_width(l) <= PROSE_MAX));
+        let widest = texts.iter().map(|l| display_width(l)).max().unwrap();
+        assert!((150..=160).contains(&widest), "prose reaches the right edge: {widest}");
+        let c = tool_columns(280);
+        assert_eq!(c.verb + c.target + 2 + c.result + 2 + c.time, 280, "so does the tool table");
     }
 
     #[test]
