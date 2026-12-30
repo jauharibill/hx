@@ -106,6 +106,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "model", args: "[name]", desc: "pick a model interactively, or switch by preset/model id" },
     SlashCommand { name: "models", args: "", desc: "pick a model interactively (presets + provider models)" },
     SlashCommand { name: "connect", args: "", desc: "connect a provider interactively (api key, base url, model)" },
+    SlashCommand { name: "providers", args: "", desc: "list providers: switch to another model, show details, or delete one" },
     SlashCommand {
         name: "permissions",
         args: "[plan|ask|yolo]",
@@ -439,6 +440,8 @@ struct Inner {
     /// Tool calls shown with their command and output (Ctrl-O) instead of
     /// folded into one summary row.
     tools_expanded: bool,
+    /// The side panel's key-hint block is open (Ctrl+P); hidden by default.
+    keys_shown: bool,
     /// Start of the current step (waiting for the model, or a tool call),
     /// for the elapsed counter on the live row.
     step_since: Option<Instant>,
@@ -553,6 +556,19 @@ impl Transcript {
 
     pub fn tools_expanded(&self) -> bool {
         self.inner.lock().unwrap().tools_expanded
+    }
+
+    /// Show or hide the side panel's key hints (Ctrl+P).
+    pub fn toggle_keys(&self) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        g.keys_shown = !g.keys_shown;
+        g.rev += 1;
+        g.status_rev += 1;
+        g.keys_shown
+    }
+
+    pub fn keys_shown(&self) -> bool {
+        self.inner.lock().unwrap().keys_shown
     }
 
     /// Feed streamed text: complete rows become log lines, the tail stays as a
@@ -948,6 +964,7 @@ impl Transcript {
                 e.live = true;
                 entries.push(e);
             }
+            let entries = render_tables(entries, width.saturating_sub(REPLY_INDENT));
             let mut prev_kind: Option<Scope> = None;
             for Entry { text, scope, continuation, running, output, live } in entries {
                 let text = text.as_str();
@@ -984,6 +1001,8 @@ impl Transcript {
                 // its spinner + counter.
                 let wrap_w = match scope {
                     Scope::Tool | Scope::ToolFail if running => width.saturating_sub(LIVE_RESERVE).max(1),
+                    // The prompt band keeps the same padding on the right.
+                    Scope::User => width.saturating_sub(USER_PAD_X + 2 * USER_MARGIN_X).max(1),
                     _ => width,
                 };
                 // The answer (and the code blocks inside it) sits a couple of
@@ -991,6 +1010,7 @@ impl Transcript {
                 // block even though the label column is gone.
                 let indent = match scope {
                     Scope::Assistant | Scope::Code => REPLY_INDENT,
+                    Scope::User => USER_PAD_X,
                     _ => 0,
                 };
                 let indented;
@@ -1018,6 +1038,7 @@ impl Transcript {
                     });
                 }
             }
+            let rows = pad_user_bands(rows);
             g.cache = Some((width, g.rev, rows));
         }
         // While a prompt runs and no tool call is in flight, a status row at
@@ -1163,6 +1184,136 @@ struct Entry {
 impl Entry {
     fn plain(text: String, scope: Scope) -> Self {
         Entry { text, scope, continuation: false, running: false, output: false, live: false }
+    }
+}
+
+/// A markdown table row: `| a | b |` (outer pipes required).
+fn table_cells(line: &str) -> Option<Vec<String>> {
+    let t = line.trim();
+    if t.len() < 2 || !t.starts_with('|') || !t.ends_with('|') {
+        return None;
+    }
+    Some(t[1..t.len() - 1].split('|').map(|c| c.trim().to_string()).collect())
+}
+
+/// `|---|:--:|` — the header separator; returns per-column right alignment.
+fn table_separator(cells: &[String]) -> Option<Vec<bool>> {
+    cells
+        .iter()
+        .map(|c| {
+            let core = c.trim_matches(':');
+            (!core.is_empty() && core.chars().all(|ch| ch == '-'))
+                .then(|| c.ends_with(':') && !c.starts_with(':'))
+        })
+        .collect()
+}
+
+/// Clip `s` to `w` cells, marking the cut with `…`.
+fn clip_cell(s: &str, w: usize) -> String {
+    if display_width(s) <= w {
+        return s.to_string();
+    }
+    let mut out = truncate_display(s, w.saturating_sub(1));
+    out.push('…');
+    out
+}
+
+/// Draw markdown tables in the reply as aligned box-drawn grids. A table is a
+/// header row, a `|---|` separator and its body rows; columns are sized to
+/// their widest cell (markdown markers stripped) and shrunk, widest first,
+/// until the grid fits `width`. The row still being streamed is left alone.
+fn render_tables(entries: Vec<Entry>, width: usize) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::with_capacity(entries.len());
+    let mut i = 0;
+    while i < entries.len() {
+        let is_row = |e: &Entry| e.scope == Scope::Assistant && !e.live && table_cells(&e.text).is_some();
+        let sep = entries
+            .get(i + 1)
+            .filter(|e| is_row(e))
+            .and_then(|e| table_separator(&table_cells(&e.text)?));
+        let (true, Some(right)) = (is_row(&entries[i]), sep) else {
+            out.push(clone_entry(&entries[i]));
+            i += 1;
+            continue;
+        };
+        let mut end = i + 2;
+        while end < entries.len() && is_row(&entries[end]) {
+            end += 1;
+        }
+        let cols = right.len();
+        let rows: Vec<Vec<String>> = std::iter::once(i)
+            .chain(i + 2..end)
+            .map(|k| {
+                let mut cells: Vec<String> = table_cells(&entries[k].text)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|c| spans_plain(&parse_spans(c)))
+                    .collect();
+                cells.resize(cols, String::new());
+                cells.truncate(cols);
+                cells
+            })
+            .collect();
+        let mut widths: Vec<usize> =
+            (0..cols).map(|c| rows.iter().map(|r| display_width(&r[c])).max().unwrap_or(0).max(1)).collect();
+        // Grid width: one border per column plus the closing one, and a space
+        // either side of every cell.
+        let grid = |w: &[usize]| w.iter().sum::<usize>() + 3 * w.len() + 1;
+        while grid(&widths) > width {
+            let (at, &max) = widths.iter().enumerate().max_by_key(|(_, w)| **w).unwrap();
+            if max <= 3 {
+                break;
+            }
+            widths[at] = max - 1;
+        }
+        let line = |l: char, m: char, r: char| {
+            let mid: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+            format!("{l}{}{r}", mid.join(&m.to_string()))
+        };
+        let cells = |r: &[String]| {
+            let parts: Vec<String> = r
+                .iter()
+                .zip(&widths)
+                .zip(&right)
+                .map(|((c, &w), &ra)| {
+                    let c = clip_cell(c, w);
+                    let pad = " ".repeat(w.saturating_sub(display_width(&c)));
+                    if ra { format!(" {pad}{c} ") } else { format!(" {c}{pad} ") }
+                })
+                .collect();
+            format!("│{}│", parts.join("│"))
+        };
+        let first = &entries[i];
+        let mut push = |text: String, cont: bool| {
+            out.push(Entry {
+                text,
+                scope: Scope::Assistant,
+                continuation: cont,
+                running: false,
+                output: false,
+                live: false,
+            });
+        };
+        push(line('┌', '┬', '┐'), first.continuation);
+        push(cells(&rows[0]), true);
+        push(line('├', '┼', '┤'), true);
+        for r in &rows[1..] {
+            push(cells(r), true);
+        }
+        push(line('└', '┴', '┘'), true);
+        i = end;
+    }
+    out
+}
+
+fn clone_entry(e: &Entry) -> Entry {
+    Entry {
+        text: e.text.clone(),
+        scope: e.scope,
+        continuation: e.continuation,
+        running: e.running,
+        output: e.output,
+        live: e.live,
     }
 }
 
@@ -1331,6 +1482,59 @@ const LIST_INDENT: usize = 2;
 /// prompt, so the two kinds of rows never read as one block.
 const REPLY_INDENT: usize = 2;
 
+/// Background band behind the user's prompt rows (#3B3B5E).
+const USER_BG: &str = "\x1b[48;2;59;59;94m";
+
+/// Cells of band padding left and right of the prompt text. A terminal row is
+/// about twice as tall as a cell is wide, so one blank band row above and
+/// below makes the vertical padding a little bigger than the horizontal one.
+const USER_PAD_X: usize = 2;
+
+/// Cells of plain margin between the log box border and the prompt band.
+const USER_MARGIN_X: usize = 2;
+
+/// Wrap every run of prompt rows in one blank band row above and below.
+fn pad_user_bands(rows: Vec<Row>) -> Vec<Row> {
+    let pad = || Row {
+        text: String::new(),
+        scope: Scope::User,
+        continuation: true,
+        running: false,
+        heading: false,
+        accent: None,
+        output: false,
+        live: false,
+        elapsed: None,
+    };
+    // Outside the band: a plain blank row, so the band never touches the
+    // text above/below it (or the live status row under the last prompt).
+    let margin = || Row { scope: Scope::System, ..pad() };
+    let blank = |r: Option<&Row>| r.is_none_or(|r| r.scope != Scope::User && r.text.trim().is_empty());
+    let mut out = Vec::with_capacity(rows.len() + 8);
+    let mut in_band = false;
+    for r in rows {
+        let user = r.scope == Scope::User;
+        if user && !in_band {
+            if !blank(out.last()) {
+                out.push(margin());
+            }
+            out.push(pad());
+        } else if !user && in_band {
+            out.push(pad());
+            if !r.text.trim().is_empty() {
+                out.push(margin());
+            }
+        }
+        in_band = user;
+        out.push(r);
+    }
+    if in_band {
+        out.push(pad());
+        out.push(margin());
+    }
+    out
+}
+
 /// Section titles in an answer cycle through this palette, so each heading
 /// stands apart from the prose and from its neighbours. The colour is picked
 /// from the title's own text: the same heading keeps the same colour, and it
@@ -1370,6 +1574,11 @@ fn pretty_reply_line(text: &str, scope: Scope, width: usize, in_list: &mut bool)
     if trimmed.is_empty() {
         *in_list = false;
         return plain(String::new());
+    }
+    // A grid drawn by `render_tables`: never bulleted, never re-styled.
+    if trimmed.starts_with(['┌', '│', '├', '└']) {
+        *in_list = false;
+        return plain(text.to_string());
     }
     let hashes = trimmed.chars().take_while(|&c| c == '#').count();
     if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
@@ -1593,7 +1802,13 @@ const NO_MCP: &str = "<no mcp connection>";
 /// `height` rows. "session", "folder" and "commands" are section labels the
 /// renderer paints dim. Live model/permission/context facts live in the footer
 /// below the input instead, so the prompt box sits a little higher.
-pub fn sidebar_lines(status: &Status, width: usize, height: usize, tools_expanded: bool) -> Vec<String> {
+pub fn sidebar_lines(
+    status: &Status,
+    width: usize,
+    height: usize,
+    tools_expanded: bool,
+    keys_shown: bool,
+) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     rows.push("session".to_string());
     for part in wrap_line(&status.session, width.saturating_sub(1).max(8)) {
@@ -1629,7 +1844,11 @@ pub fn sidebar_lines(status: &Status, width: usize, height: usize, tools_expande
     rows.push(format!(" {}", mode_label(status)));
     // Key hints pinned to the bottom of the panel, below a blank gap; dropped
     // when the panel is too short to show them under the content.
-    let keys = sidebar_keys(width, tools_expanded);
+    let keys = if keys_shown {
+        sidebar_keys(width, tools_expanded)
+    } else {
+        vec![justify_row(KEYS_HINT, "show keys", width)]
+    };
     if rows.len() + 1 + keys.len() <= height {
         rows.resize(height - keys.len(), String::new());
         rows.extend(keys);
@@ -1638,6 +1857,14 @@ pub fn sidebar_lines(status: &Status, width: usize, height: usize, tools_expande
         .map(|l| truncate_display(l, width))
         .take(height)
         .collect()
+}
+
+/// The key that opens/closes the panel's key hints.
+const KEYS_HINT: &str = " ctrl+p";
+
+/// True for the key-hint toggle (Ctrl+P).
+fn keys_key_hit(code: KeyCode, m: KeyModifiers) -> bool {
+    code == KeyCode::Char('p') && m.contains(KeyModifiers::CONTROL)
 }
 
 /// The `keys` block at the bottom of the side panel: key on the left,
@@ -1654,6 +1881,7 @@ pub fn sidebar_keys(width: usize, tools_expanded: bool) -> Vec<String> {
         (" enter".to_string(), "queue"),
         (" ctrl+s".to_string(), "steer now"),
         (" ctrl-c".to_string(), "interrupt"),
+        (KEYS_HINT.to_string(), "hide keys"),
     ] {
         rows.push(justify_row(&key, what, width));
     }
@@ -2467,7 +2695,7 @@ fn b64(s: &str) -> String {
 
 /// Build the terminal tab title from the header title (`hx chat · <label>`),
 /// the busy flag, and the current spinner frame.
-fn tab_title_for(header: &str, busy: bool, frame: &str) -> String {
+fn tab_title_for(header: &str) -> String {
     let label: String = header
         .strip_prefix("hx chat · ")
         .unwrap_or(header)
@@ -2475,11 +2703,7 @@ fn tab_title_for(header: &str, busy: bool, frame: &str) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let mut t = if label.is_empty() { "⌬ HX".to_string() } else { format!("⌬ HX | {label}") };
-    if busy {
-        t.push_str(&format!(" {frame}"));
-    }
-    t
+    if label.is_empty() { "⌬ HX".to_string() } else { format!("⌬ HX | {label}") }
 }
 
 /// Full-screen chat UI.
@@ -2590,18 +2814,16 @@ impl Live {
 
     pub fn shutdown(&mut self) {
         self.screen.leave();
-        // Hand the tab back: the title drops the spinner (nothing runs).
         let want = self.tab_title();
         let mut out = std::io::stdout();
         let _ = queue!(out, Print(format!("\x1b]0;{want}\x07\x1b]2;{want}\x07")));
         let _ = out.flush();
     }
 
-    /// The terminal tab title: `⌬ HX | <session title>`, with a spinner frame
-    /// appended while a process runs, so the tab shows which session this is
-    /// and whether hx is working.
+    /// The terminal tab title: `⌬ HX | <session title>`. No spinner: the
+    /// terminal already shows its own busy indicator (OSC 7501 status).
     fn tab_title(&self) -> String {
-        tab_title_for(&self.title, self.transcript.is_busy(), SPINNER[self.spinner % SPINNER.len()])
+        tab_title_for(&self.title)
     }
 
     /// Push the tab title to the terminal, only when it changed. OSC 0 sets
@@ -2992,12 +3214,31 @@ impl Live {
                     clipped.clone()
                 };
                 let w = display_width(&clipped);
-                queue!(
-                    out,
-                    Print(painted),
-                    Print(" ".repeat(body_w.saturating_sub(w))),
-                    Print(self.dim(" │"))
-                )?;
+                let pad = " ".repeat(body_w.saturating_sub(w));
+                if scope == Scope::User {
+                    // The prompt sits on its own background band, inset from
+                    // the box border by a plain margin, so it never blends
+                    // into hx's answer. Every span reset re-applies the band.
+                    let margin = " ".repeat(USER_MARGIN_X);
+                    let band_w = body_w.saturating_sub(2 * USER_MARGIN_X);
+                    let text_pad = " ".repeat(band_w.saturating_sub(w));
+                    let band = if self.color {
+                        let inner = painted.replace("\x1b[0m", &format!("\x1b[0m{USER_BG}"));
+                        format!("{USER_BG}{inner}{text_pad}\x1b[0m")
+                    } else {
+                        format!("{painted}{text_pad}")
+                    };
+                    let used = USER_MARGIN_X + band_w.max(w);
+                    queue!(
+                        out,
+                        Print(&margin),
+                        Print(band),
+                        Print(" ".repeat(body_w.saturating_sub(used))),
+                        Print(self.dim(" │"))
+                    )?;
+                    continue;
+                }
+                queue!(out, Print(painted), Print(pad), Print(self.dim(" │")))?;
             }
             let bottom_y = box_h as u16 - 1;
             queue!(out, MoveTo(0, bottom_y), Print(self.dim(&format!("╰{}╯", "─".repeat(main_w.saturating_sub(2))))))?;
@@ -3115,7 +3356,13 @@ impl Live {
         let interior_w = width.saturating_sub(2);
         let interior_h = height.saturating_sub(2);
         let status = self.transcript.status();
-        let lines = sidebar_lines(&status, interior_w, interior_h, self.transcript.tools_expanded());
+        let lines = sidebar_lines(
+            &status,
+            interior_w,
+            interior_h,
+            self.transcript.tools_expanded(),
+            self.transcript.keys_shown(),
+        );
         let keys_row = lines.iter().position(|l| l == "keys");
         let mode_row = lines.iter().position(|l| l == "permission").map(|i| i + 1);
         let title = truncate_display(" status ", interior_w.saturating_sub(1));
@@ -3137,7 +3384,7 @@ impl Live {
                 self.dim(line)
             } else if Some(i) == mode_row {
                 format!(" {}", self.sgr(mode_sgr(mode_label(&status)), line.trim_start()))
-            } else if keys_row.is_some_and(|k| i > k) {
+            } else if keys_row.is_some_and(|k| i > k) || line.starts_with(KEYS_HINT) {
                 self.dim(line)
             } else {
                 self.paint_mcp_row(line)
@@ -3193,6 +3440,9 @@ impl Live {
             }
             (code, m) if tools_key_hit(code, m) => {
                 self.transcript.toggle_tools_expanded();
+            }
+            (code, m) if keys_key_hit(code, m) => {
+                self.transcript.toggle_keys();
             }
             // Ctrl+C only interrupts when the draft is empty (the caller checked);
             // here it means "throw the half-written prompt away".
@@ -3402,6 +3652,10 @@ impl Live {
                                 // Cmd-O (macOS) / Ctrl-O folds tool calls in the log.
                                 (code, m) if tools_key_hit(code, m) => {
                                     self.transcript.toggle_tools_expanded();
+                                }
+                                // Ctrl+P shows/hides the panel's key hints.
+                                (code, m) if keys_key_hit(code, m) => {
+                                    self.transcript.toggle_keys();
                                 }
                                 // Shift+Enter (terminals with the kitty keyboard
                                 // protocol), Alt+Enter and Ctrl+J add a line break.
@@ -3684,6 +3938,13 @@ impl Live {
                             if *kind != KeyEventKind::Release && tools_key_hit(*code, *modifiers) =>
                         {
                             self.transcript.toggle_tools_expanded();
+                            self.draw("›", None)?;
+                            continue;
+                        }
+                        Event::Key(KeyEvent { code, modifiers, kind, .. })
+                            if *kind != KeyEventKind::Release && keys_key_hit(*code, *modifiers) =>
+                        {
+                            self.transcript.toggle_keys();
                             self.draw("›", None)?;
                             continue;
                         }
@@ -4322,6 +4583,48 @@ mod tests {
     }
 
     #[test]
+    fn markdown_tables_render_as_aligned_grids() {
+        let t = Transcript::new();
+        for l in [
+            "Hasil:",
+            "| Arah request | Parameter |",
+            "|---|---:|",
+            "| OpenAI → OpenAI | **ikut** |",
+            "| Anthropic → OpenAI | `hilang` |",
+            "",
+            "after",
+        ] {
+            t.push(l, Scope::Assistant);
+        }
+        let texts: Vec<String> = t.snapshot(60, 20).rows.iter().map(|r| r.text.clone()).collect();
+        let grid: Vec<&String> = texts.iter().filter(|r| r.trim_start().starts_with(['┌', '│', '├', '└'])).collect();
+        assert_eq!(grid.len(), 6, "{texts:?}");
+        assert!(grid.iter().all(|r| display_width(r) == display_width(grid[0])), "aligned: {texts:?}");
+        assert!(grid[1].contains("│ Arah request       │"), "{texts:?}");
+        assert!(grid[3].contains("│      ikut │"), "right-aligned, markers stripped: {texts:?}");
+        assert!(!texts.iter().any(|r| r.contains("---")), "{texts:?}");
+        // Too narrow: columns shrink and clip instead of wrapping the grid.
+        let narrow: Vec<String> = t.snapshot(24, 20).rows.iter().map(|r| r.text.clone()).collect();
+        let g: Vec<&String> = narrow.iter().filter(|r| r.trim_start().starts_with(['┌', '│'])).collect();
+        assert!(g.iter().all(|r| display_width(r) <= 24), "{narrow:?}");
+        assert!(narrow.iter().any(|r| r.contains('…')), "{narrow:?}");
+    }
+
+    #[test]
+    fn prompt_band_is_padded_on_all_sides() {
+        let t = Transcript::new();
+        t.push("ok nice", Scope::User);
+        t.push("reply", Scope::Assistant);
+        let rows = t.snapshot(40, 10).rows;
+        let view: Vec<(&str, Scope)> = rows.iter().map(|r| (r.text.as_str(), r.scope)).collect();
+        assert_eq!(view[0], ("", Scope::User), "band row above: {view:?}");
+        assert_eq!(view[1], ("  ok nice", Scope::User), "left padding: {view:?}");
+        assert_eq!(view[2], ("", Scope::User), "band row below: {view:?}");
+        assert_eq!(view[3].0, "", "spacer before the reply: {view:?}");
+        assert_eq!(view[4].0, "  reply");
+    }
+
+    #[test]
     fn headings_cycle_through_the_palette_stably() {
         assert_eq!(heading_sgr("Selesai"), heading_sgr("Selesai"), "same title, same colour");
         let colors: std::collections::HashSet<&str> = [
@@ -4675,7 +4978,7 @@ mod tests {
             ],
             ..Status::default()
         };
-        let lines = sidebar_lines(&status, 24, 40, false);
+        let lines = sidebar_lines(&status, 24, 40, false, true);
         let at = lines.iter().position(|l| l == "mcp").expect("mcp label");
         assert!(at < lines.iter().position(|l| l == "permission").unwrap());
         assert!(lines[at + 1].starts_with(" ● filesystem") && lines[at + 1].ends_with("connected"), "{lines:?}");
@@ -4690,7 +4993,7 @@ mod tests {
 
     #[test]
     fn sidebar_shows_placeholder_without_mcp_servers() {
-        let lines = sidebar_lines(&Status::default(), 24, 40, false);
+        let lines = sidebar_lines(&Status::default(), 24, 40, false, true);
         let at = lines.iter().position(|l| l == "mcp").expect("mcp label");
         assert_eq!(lines[at + 1], " <no mcp connection>");
         assert!(lines.iter().all(|l| display_width(l) <= 24));
@@ -4717,7 +5020,7 @@ mod tests {
             mode: "yolo".into(),
             ..Status::default()
         };
-        let lines = sidebar_lines(&status, 24, 30, false);
+        let lines = sidebar_lines(&status, 24, 30, false, true);
         assert!(lines.iter().any(|l| l == "session"), "session label: {lines:?}");
         assert!(lines.iter().any(|l| l.contains("knowledgebase")), "session value: {lines:?}");
         assert!(lines.iter().any(|l| l == "folder"), "folder label: {lines:?}");
@@ -4727,16 +5030,25 @@ mod tests {
         // Key hints are pinned to the bottom of the panel.
         assert_eq!(lines.len(), 30, "padded to the panel height: {lines:?}");
         let keys = lines.iter().position(|l| l == "keys").expect("keys label");
-        assert_eq!(keys, 30 - 9, "keys block ends on the last row: {lines:?}");
+        assert_eq!(keys, 30 - 10, "keys block ends on the last row: {lines:?}");
         assert!(lines[keys + 1].starts_with(" shift+tab") && lines[keys + 1].ends_with("permission"), "{lines:?}");
-        assert!(lines[29].ends_with("interrupt"), "{lines:?}");
+        assert!(lines[28].ends_with("interrupt"), "{lines:?}");
+        assert!(lines[29].starts_with(" ctrl+p") && lines[29].ends_with("hide keys"), "{lines:?}");
+        // Hidden (the default): one Ctrl+P hint row instead of the block.
+        let hidden = sidebar_lines(&status, 24, 30, false, false);
+        assert!(!hidden.iter().any(|l| l == "keys" || l.ends_with("interrupt")), "{hidden:?}");
+        assert!(hidden[29].starts_with(" ctrl+p") && hidden[29].ends_with("show keys"), "{hidden:?}");
+        let t = Transcript::new();
+        assert!(!t.keys_shown(), "hidden by default");
+        assert!(t.toggle_keys() && !t.toggle_keys());
+        assert!(keys_key_hit(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert!(lines.iter().any(|l| l.ends_with("queue")), "enter queues: {lines:?}");
         assert!(lines.iter().any(|l| l.ends_with("steer now")), "ctrl+s steers: {lines:?}");
         assert!(lines.iter().any(|l| l.ends_with("expand tools")));
-        assert!(sidebar_lines(&status, 24, 30, true).iter().any(|l| l.ends_with("collapse tools")));
+        assert!(sidebar_lines(&status, 24, 30, true, true).iter().any(|l| l.ends_with("collapse tools")));
         assert!(lines.iter().all(|l| display_width(l) <= 24));
         // Too short for content + hints: the hints are dropped, content kept.
-        let short = sidebar_lines(&status, 24, at + 3, false);
+        let short = sidebar_lines(&status, 24, at + 3, false, true);
         assert!(!short.iter().any(|l| l == "keys"), "{short:?}");
         // The command list was replaced by the permission label.
         assert!(!lines.iter().any(|l| l.contains("/help")));
@@ -4927,11 +5239,10 @@ mod tests {
 
     #[test]
     fn tab_title_shows_session_and_a_spinner_while_busy() {
-        assert_eq!(tab_title_for("hx chat · Fix the parser", false, "⠋"), "⌬ HX | Fix the parser");
-        assert_eq!(tab_title_for("hx chat · Fix the parser", true, "⠹"), "⌬ HX | Fix the parser ⠹");
-        assert_eq!(tab_title_for("hx chat · ", false, "⠋"), "⌬ HX", "no title yet");
-        assert_eq!(tab_title_for("something else", false, "⠋"), "⌬ HX | something else");
-        assert_eq!(tab_title_for("hx chat · a\u{7}b\n", false, "⠋"), "⌬ HX | a b", "control chars cannot steer the terminal");
+        assert_eq!(tab_title_for("hx chat · Fix the parser"), "⌬ HX | Fix the parser", "no spinner in the tab");
+        assert_eq!(tab_title_for("hx chat · "), "⌬ HX", "no title yet");
+        assert_eq!(tab_title_for("something else"), "⌬ HX | something else");
+        assert_eq!(tab_title_for("hx chat · a\u{7}b\n"), "⌬ HX | a b", "control chars cannot steer the terminal");
     }
 
     #[test]
@@ -5149,7 +5460,7 @@ mod tests {
             context_max: 2_000_000,
             ..Status::default()
         };
-        let lines = sidebar_lines(&status, 10, 5, false);
+        let lines = sidebar_lines(&status, 10, 5, false, true);
         assert!(lines.len() <= 5, "panel clipped to the requested height");
         for l in &lines {
             assert!(display_width(l) <= 10, "panel row {l:?} fits the interior width");

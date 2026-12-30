@@ -227,10 +227,12 @@ message can never leak into another session.
 When the terminal is wide enough (≥ 60 columns) a status panel is drawn on the
 right: the **session** title, the working **folder**, the MCP
 server list, and the active **permission**. The permission is coloured:
-**plan** yellow, **ask** blue, **yolo** red. The **keys** block is pinned to
-the bottom of the panel (`shift+tab` permission, `shift/alt+enter` newline,
+**plan** yellow, **ask** blue, **yolo** red. The **keys** block is hidden by
+default — a single `ctrl+p  show keys` row sits at the bottom of the panel and
+`Ctrl+P` toggles the full list (`shift+tab` permission, `shift/alt+enter` newline,
 `pgup/pgdn` scroll, `cmd-o` (macOS) / `ctrl-o` or clicking a tool row expand/collapse tools, `ctrl-c` interrupt); it is
-dropped when the panel is too short. The model updates live — switch with `/model` or `/connect` and the
+dropped when the panel is too short. The terminal tab title is
+`⌬ HX | <session>` with no spinner — the terminal's own busy indicator covers that. The model updates live — switch with `/model` or `/connect` and the
 panel follows on the next frame. Below ~60 columns the panel is hidden so
 the transcript keeps the full width.
 
@@ -296,6 +298,15 @@ the prompt, so the two never read as one block:
 │ 1.2s · 2 steps · in 840 (cache 0) / out 96 tokens  ← dim (system)
 ```
 
+Your prompt sits on a `#3B3B5E` background band, inset two cells from the box
+border, with two cells of padding left/right and one blank band row above and
+below.
+
+Markdown tables in an answer are drawn as aligned box grids (`┌─┬─┐`):
+columns size to their widest cell, `---:` right-aligns, `**`/backticks are
+stripped, and a table wider than the log shrinks its widest columns and clips
+cells with `…` instead of wrapping.
+
 Section titles (`## …`) in an answer drop their hashes, render bold and
 cycle through a six-colour palette picked from the title's own text — the
 same heading always gets the same colour, even after scrolling.
@@ -317,7 +328,7 @@ same heading always gets the same colour, even after scrolling.
 - On a pipe (no TTY), where colour is unavailable, the same scopes are
   printed as `label │ body`, with the markdown markers stripped.
 
-### `/connect` and `/models`
+### `/connect`, `/providers` and `/models`
 
 `/connect` opens an interactive provider wizard inside the chat:
 
@@ -345,6 +356,18 @@ same heading always gets the same colour, even after scrolling.
   ones the endpoint actually reports.
 - The result is written to `~/.hx/config.toml` as a new preset, so you can
   switch back to it later with `/models`.
+
+`/providers` manages the providers you already have (adding a new one stays
+with `/connect`). It lists the built-in provider `[model]` uses plus every
+`[[custom_providers]]` entry (keys are only described: set / from env /
+missing). Pick one, then:
+
+- **use / change model** — pick one of its saved models or the ones the endpoint
+  reports (or type an id); `[model]` is pointed at it and saved to config.
+- **details** — dialect, base url, key source and which `[model]`/presets use it.
+- **delete** — remove a custom entry from config (asks first). The active
+  provider cannot be deleted; switch away first. Presets still pointing at a
+  deleted provider are reported.
 
 `/models` is a picker, not a list: it merges your saved presets with the models
 the current provider exposes, and `↑`/`↓` moves, `Enter` picks, `Esc` cancels,
@@ -601,7 +624,7 @@ hx setup [telegram|slack|channels] [--force]
 hx [--mode plan|ask|yolo] <command>
 hx run [--session S] [--model M] [--image PATH]... TEXT
                                        one-shot prompt (streams to stdout, tool log to stderr; asks when permission is ask)
-hx chat [--resume S] [--model M]       REPL: /menu /model [name|pick] /models /permissions [plan|ask|yolo] /image /skills /mcp /reload /connect /stats /sessions /session [name|rename|delete] /title [auto|clear|text] /history [n|all] /new [name] /clear /status /update /help /quit
+hx chat [--resume S] [--model M]       REPL: /menu /model [name|pick] /models /permissions [plan|ask|yolo] /image /skills /mcp /reload /connect /providers /stats /sessions /session [name|rename|delete] /title [auto|clear|text] /history [n|all] /new [name] /clear /status /update /help /quit
 hx update [--check] [--force]          check GitHub latest release; install binary in place (--force reinstalls)
 hx serve [--channel telegram|slack|all] [--model M]
 hx models                              list default + presets, key present?
