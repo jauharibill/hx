@@ -750,6 +750,31 @@ hx service uninstall
 - **Minimal core** — small system prompt, 5 small tools, no memory/telemetry LLM calls (titles piggyback on compaction, or `/title auto`), no background agents.
 - **Lean process** — Rust single binary; SQLite (WAL) in `~/.hx/state.db`.
 
+## Memory use
+
+![Bar chart, memory use of one chat session after one reply: Helix 3.6 MB, OpenCode 329 MB, Hermes 716 MB](docs/memory.svg)
+
+| Tool | At the prompt | After one reply | Processes |
+| --- | ---: | ---: | ---: |
+| Helix 0.18.0 | 3.1 MB (3.0–3.1) | 3.6 MB (3.6–3.6) | 1 |
+| OpenCode 2.7.0 | 317 MB (281–317) | 329 MB (286–332) | 2 |
+| Hermes 1.0.1 | 619 MB (594–693) | 716 MB (700–803) | 2 |
+
+Median of 5 runs (min–max), measured 2026-12-30 on an Apple M1 with 8 GB, macOS 27.
+Linux numbers will differ. Each tool ran its interactive chat with a clean config, no
+MCP servers and a local mock model that sends a one-word reply, so long sessions and
+tool calls are not covered. The figure is the physical footprint ("Memory" in Activity
+Monitor) of every process the tool starts: OpenCode's includes its background server,
+and Hermes' includes the gateway it starts by itself (415 MB; the chat process alone
+is 301 MB).
+
+Run it yourself on a Mac with all three tools installed:
+
+```sh
+cargo build --release
+scripts/bench-memory.py --hx target/release/hx
+```
+
 ## Layout
 
 ```

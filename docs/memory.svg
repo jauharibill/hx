@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 270" role="img" aria-labelledby="t d">
+<title id="t">Memory use of one chat session after one reply</title>
+<desc id="d">Helix 0.18.0: 3.6 MB; OpenCode 2.7.0: 329 MB; Hermes 1.0.1: 716 MB. Median, lower is better.</desc>
+<style>
+text{font:14px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#14161a}
+.bg{fill:#fff}.h{font-size:18px;font-weight:600}.s,.a{fill:#50555e}.a{font-size:12px}.v{font-weight:600;stroke:#fff;stroke-width:6px;paint-order:stroke}
+.g{stroke:#dfe1e6}.hx{fill:#2a78d6}.o{fill:#858990}
+@media (prefers-color-scheme:dark){text{fill:#eceef1}.bg{fill:#14161a}.v{stroke:#14161a}.s,.a{fill:#a9afb9}.g{stroke:#383d47}.hx{fill:#3987e5}.o{fill:#8b909a}}
+</style>
+<rect class="bg" width="760" height="270" rx="6"/>
+<text class="h" x="20" y="32">Memory use of one chat session</text>
+<text class="s" x="20" y="54">MB after one reply, all processes of the tool. Lower is better.</text>
+<path class="g" d="M120.0 74V226"/><text class="a" x="120.0" y="244" text-anchor="middle">0</text>
+<path class="g" d="M260.0 74V226"/><text class="a" x="260.0" y="244" text-anchor="middle">200</text>
+<path class="g" d="M400.0 74V226"/><text class="a" x="400.0" y="244" text-anchor="middle">400</text>
+<path class="g" d="M540.0 74V226"/><text class="a" x="540.0" y="244" text-anchor="middle">600</text>
+<path class="g" d="M680.0 74V226"/><text class="a" x="680.0" y="244" text-anchor="middle">800</text>
+<text x="108" y="105" text-anchor="end">Helix</text><path class="hx" d="M120 86h1.3q1.3 0 1.3 1.3v25.5q0 1.3 -1.3 1.3h-1.3z"/><text class="v" x="130.5" y="105">3.6 MB</text>
+<text x="108" y="153" text-anchor="end">OpenCode</text><path class="o" d="M120 134h226.6q4.0 0 4.0 4.0v20.0q0 4.0 -4.0 4.0h-226.6z"/><text class="v" x="358.6" y="153">329 MB</text>
+<text x="108" y="201" text-anchor="end">Hermes</text><path class="o" d="M120 182h497.5q4.0 0 4.0 4.0v20.0q0 4.0 -4.0 4.0h-497.5z"/><text class="v" x="629.5" y="201">716 MB</text>
+</svg>
