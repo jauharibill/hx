@@ -1503,6 +1503,12 @@ const REPLY_INDENT: usize = 2;
 /// Background band behind the user's prompt rows (#3B3B5E).
 const USER_BG: &str = "\x1b[48;2;59;59;94m";
 
+/// Side panel background (#1C1D26): the panel is set apart by colour, not lines.
+const PANEL_BG: &str = "\x1b[48;2;28;29;38m";
+
+/// Input box and popup background (#2A2B3A).
+const INPUT_BG: &str = "\x1b[48;2;42;43;58m";
+
 /// Cells of band padding left and right of the prompt text. A terminal row is
 /// about twice as tall as a cell is wide, so one blank band row above and
 /// below makes the vertical padding a little bigger than the horizontal one.
@@ -2912,6 +2918,26 @@ impl Live {
         self.sgr("2", text)
     }
 
+    /// Paint `text` on a background colour that survives the SGR resets
+    /// inside it (every `\x1b[0m` re-applies the background).
+    fn on_bg(&self, bg: &str, text: &str) -> String {
+        if !self.color {
+            return text.to_string();
+        }
+        format!("{bg}{}\x1b[0m", text.replace("\x1b[0m", &format!("\x1b[0m{bg}")))
+    }
+
+    /// A borderless title row: ` label` padded with spaces to `width`.
+    fn title_row(&self, label: &str, width: usize) -> String {
+        let label = truncate_display(label.trim(), width.saturating_sub(2));
+        let pad = width.saturating_sub(display_width(&label) + 1);
+        if label.is_empty() {
+            " ".repeat(width)
+        } else {
+            format!(" {}{}", self.dim(&label), " ".repeat(pad))
+        }
+    }
+
     /// Colour the status marker and word of an MCP panel row (green =
     /// connected, yellow = checking/reachable, red = down, dim = disabled);
     /// other rows pass through untouched.
@@ -3062,13 +3088,7 @@ impl Live {
                 picker.items.len()
             )
         };
-        let border = |label: &str| -> String {
-            let inner = cols.saturating_sub(2);
-            let label = truncate_display(label, inner.saturating_sub(2));
-            let dashes = inner.saturating_sub(display_width(&label) + 1);
-            format!("╭─{}{}╮", label, "─".repeat(dashes))
-        };
-        queue!(out, MoveTo(0, top), Print(self.dim(&border(&title))))?;
+        queue!(out, MoveTo(0, top), Print(self.title_row(&title, cols)))?;
         // ---- search row: the filter text with a fake cursor, so typing is
         // visible instead of happening invisibly against the list.
         queue!(out, MoveTo(0, top + 1), Clear(ClearType::CurrentLine))?;
@@ -3105,7 +3125,7 @@ impl Live {
         queue!(
             out,
             MoveTo(0, bottom),
-            Print(self.dim(&format!("╰{}╯", "─".repeat(cols.saturating_sub(2)))))
+            Print(" ".repeat(cols))
         )?;
         Ok(())
     }
@@ -3120,13 +3140,7 @@ impl Live {
         } else {
             " commands · ↑↓ select · Tab/Enter run · Esc close ".to_string()
         };
-        let border = |label: &str| -> String {
-            let inner = cols.saturating_sub(2);
-            let label = truncate_display(label, inner.saturating_sub(2));
-            let dashes = inner.saturating_sub(display_width(&label) + 1);
-            format!("╭─{}{}╮", label, "─".repeat(dashes))
-        };
-        queue!(out, MoveTo(0, top), Print(self.dim(&border(&title))))?;
+        queue!(out, MoveTo(0, top), Print(self.title_row(&title, cols)))?;
         for (i, (cmd, selected)) in rows.iter().enumerate() {
             let y = top + 1 + i as u16;
             queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
@@ -3153,7 +3167,7 @@ impl Live {
             }
         }
         let bottom = top + rows.len() as u16 + 1;
-        queue!(out, MoveTo(0, bottom), Print(self.dim(&format!("╰{}╯", "─".repeat(cols.saturating_sub(2))))))?;
+        queue!(out, MoveTo(0, bottom), Print(" ".repeat(cols)))?;
         Ok(())
     }
 
@@ -3249,14 +3263,10 @@ impl Live {
         } else {
             " log ".to_string()
         };
-        let border = |label: &str| -> String {
-            let inner = main_w.saturating_sub(2);
-            let label = truncate_display(label, inner.saturating_sub(2));
-            let dashes = inner.saturating_sub(display_width(&label) + 1);
-            format!("╭─{}{}╮", label, "─".repeat(dashes))
-        };
         if box_h >= 2 {
-            queue!(out, MoveTo(0, 0), Print(self.dim(&border(&box_title))))?;
+            // No border: the top row only carries the scroll notice.
+            let top_label = if snap.scroll > 0 { box_title.as_str() } else { "" };
+            queue!(out, MoveTo(0, 0), Print(self.title_row(top_label, main_w)))?;
             for r in 0..inner_h {
                 let y = 1 + r as u16;
                 let row = snap.rows.get(r);
@@ -3269,7 +3279,7 @@ impl Live {
                 // `⠋ 12s` drawn beside a live step.
                 let live_tag = elapsed.map(|d| format!("{frame} {}", fmt_elapsed(d)));
                 let output_row = row.map(|r| r.output).unwrap_or(false);
-                queue!(out, MoveTo(0, y), Print(self.dim("│ ")))?;
+                queue!(out, MoveTo(0, y), Print("  "))?;
                 // A reply being streamed keeps the spinner inline with its
                 // text; without the label column there is nowhere else for it.
                 let text_owned;
@@ -3304,7 +3314,7 @@ impl Live {
                         Print(body),
                         Print(pad),
                         Print(if tag.is_empty() { String::new() } else { self.sgr("2", &tag) }),
-                        Print(self.dim(" │"))
+                        Print("  ")
                     )?;
                     continue;
                 }
@@ -3318,7 +3328,7 @@ impl Live {
                         Print(" ".repeat(REPLY_INDENT)),
                         Print(self.sgr("33", &shown)),
                         Print(" ".repeat(pad)),
-                        Print(self.dim(" │"))
+                        Print("  ")
                     )?;
                     continue;
                 }
@@ -3382,24 +3392,29 @@ impl Live {
                         Print(&margin),
                         Print(band),
                         Print(" ".repeat(body_w.saturating_sub(used))),
-                        Print(self.dim(" │"))
+                        Print("  ")
                     )?;
                     continue;
                 }
-                queue!(out, Print(painted), Print(pad), Print(self.dim(" │")))?;
+                queue!(out, Print(painted), Print(pad), Print("  "))?;
             }
             let bottom_y = box_h as u16 - 1;
-            queue!(out, MoveTo(0, bottom_y), Print(self.dim(&format!("╰{}╯", "─".repeat(main_w.saturating_sub(2))))))?;
+            queue!(out, MoveTo(0, bottom_y), Print(" ".repeat(main_w)))?;
         }
 
         // ---- approval box, above the status/input lines
         let mut y = box_h as u16;
         if approval.is_some() {
-            queue!(out, MoveTo(0, y), Print(self.dim(&border(" approval required "))))?;
+            // Same background as the input box, title in yellow.
+            let label = truncate_display("approval required", main_w.saturating_sub(2));
+            let head = format!(" {}{}", self.sgr("1;33", &label), " ".repeat(main_w.saturating_sub(display_width(&label) + 1)));
+            queue!(out, MoveTo(0, y), Print(self.on_bg(INPUT_BG, &head)))?;
             for (i, line) in approval_lines.iter().enumerate() {
-                queue!(out, MoveTo(2, y + 1 + i as u16), Print(truncate_display(line, main_w.saturating_sub(4))))?;
+                let text = truncate_display(line, main_w.saturating_sub(4));
+                let row = format!("  {text}{}", " ".repeat(main_w.saturating_sub(display_width(&text) + 2)));
+                queue!(out, MoveTo(0, y + 1 + i as u16), Print(self.on_bg(INPUT_BG, &row)))?;
             }
-            queue!(out, MoveTo(0, y + approval_lines.len() as u16 + 1), Print(self.dim(&format!("╰{}╯", "─".repeat(main_w.saturating_sub(2))))))?;
+            queue!(out, MoveTo(0, y + approval_lines.len() as u16 + 1), Print(self.on_bg(INPUT_BG, &" ".repeat(main_w))))?;
             y += approval_lines.len() as u16 + 2;
         }
 
@@ -3440,57 +3455,43 @@ impl Live {
         // ---- input box: the prompt and the wrapped buffer inside a frame, so
         // the editable area has a visible edge (grows up to INPUT_MAX_ROWS,
         // then scrolls with the cursor).
+        // Borderless: the box is a filled INPUT_BG block. The rows the frame
+        // used to take stay as padding, so the geometry (and the cursor) is
+        // unchanged.
         let box_inner = main_w.saturating_sub(2);
-        let title = " input ";
-        queue!(
-            out,
-            MoveTo(0, y),
-            Print(self.dim(&format!("╭─{}{}╮", title, "─".repeat(box_inner.saturating_sub(display_width(title) + 1)))))
-        )?;
-        // Padding rows above and below the text: empty, bordered.
+        let blank = self.on_bg(INPUT_BG, &" ".repeat(main_w));
+        queue!(out, MoveTo(0, y), Print(&blank))?;
         for p in 0..in_pad {
             for row_y in [y + 1 + p as u16, y + 1 + (in_pad + input_h + p) as u16] {
-                queue!(
-                    out,
-                    MoveTo(0, row_y),
-                    Print(self.dim("│")),
-                    Print(" ".repeat(box_inner)),
-                    Print(self.dim("│"))
-                )?;
+                queue!(out, MoveTo(0, row_y), Print(&blank))?;
             }
         }
         for r in 0..input_h {
             let row_y = y + 1 + (in_pad + r) as u16;
-            queue!(out, MoveTo(0, row_y), Print(self.dim("│")))?;
+            let mut line = String::from(" ");
             if r == 0 {
-                queue!(out, Print(self.sgr("36", &prompt_label)))?;
+                line.push_str(&self.sgr("36", &prompt_label));
             } else {
-                queue!(out, Print(" ".repeat(prompt_w)))?;
+                line.push_str(&" ".repeat(prompt_w));
             }
             let text = input_lines.get(input_top + r).map(String::as_str).unwrap_or("");
             // Empty box: a dim hint where the text will go (the cursor sits
             // on its first cell). It is never part of the buffer.
-            let text = if r == 0 && self.input.buf.is_empty() && !self.secret_input && approval.is_none() {
+            let shown = if r == 0 && self.input.buf.is_empty() && !self.secret_input && approval.is_none() {
                 let hint = truncate_display(input_hint(self.transcript.is_busy()), text_w);
-                queue!(out, Print(self.dim(&hint)))?;
+                line.push_str(&self.dim(&hint));
                 hint
             } else {
-                queue!(out, Print(text))?;
+                line.push_str(text);
                 text.to_string()
             };
-            let text = text.as_str();
-            // `text_w` already leaves one cell free for the cursor, so pad to
-            // the full interior width and the border lines up with the corners.
-            let used = prompt_w + display_width(text);
-            queue!(
-                out,
-                Print(" ".repeat(box_inner.saturating_sub(used))),
-                Print(self.dim("│"))
-            )?;
+            let used = prompt_w + display_width(&shown);
+            line.push_str(&" ".repeat(box_inner.saturating_sub(used) + 1));
+            queue!(out, MoveTo(0, row_y), Print(self.on_bg(INPUT_BG, &line)))?;
         }
         let bottom_y = y + 1 + (input_h + 2 * in_pad) as u16;
         if (bottom_y as usize) < rows {
-            queue!(out, MoveTo(0, bottom_y), Print(self.dim(&format!("╰{}╯", "─".repeat(box_inner)))))?;
+            queue!(out, MoveTo(0, bottom_y), Print(&blank))?;
         }
 
         // ---- footer under the input box: context + prompt stats on the left,
@@ -3540,17 +3541,11 @@ impl Live {
         );
         let keys_row = lines.iter().position(|l| l == "keys");
         let mode_row = lines.iter().position(|l| l == "permission").map(|i| i + 1);
-        let title = truncate_display(" status ", interior_w.saturating_sub(1));
-        let top = format!(
-            "╭─{}{}╮",
-            title,
-            "─".repeat(interior_w.saturating_sub(display_width(&title) + 1))
-        );
-        let bottom = format!("╰{}╯", "─".repeat(interior_w));
-
-        queue!(out, MoveTo(x, 0), Print(self.dim(&top)))?;
-        // Every interior row gets both side borders, also the empty ones below
-        // the content, so the box is closed all the way down.
+        // Borderless: the panel is a filled PANEL_BG column. Rows keep the
+        // positions they had inside the old frame (title row on top, content
+        // from row 1), so nothing else moves.
+        let blank = self.on_bg(PANEL_BG, &" ".repeat(width));
+        queue!(out, MoveTo(x, 0), Print(self.on_bg(PANEL_BG, &self.title_row(" status ", width))))?;
         for i in 0..interior_h {
             let y = 1 + i as u16;
             let line = lines.get(i).map(String::as_str).unwrap_or("");
@@ -3564,17 +3559,17 @@ impl Live {
             } else {
                 self.paint_mcp_row(line)
             };
-            queue!(
-                out,
-                MoveTo(x, y),
-                Print(self.dim("│")),
-                Print(" ".repeat(PANEL_PAD)),
-                Print(painted),
-                Print(" ".repeat(text_w.saturating_sub(display_width(line)) + PANEL_PAD)),
-                Print(self.dim("│"))
-            )?;
+            let row = format!(
+                "{}{}{}",
+                " ".repeat(PANEL_PAD + 1),
+                painted,
+                " ".repeat(text_w.saturating_sub(display_width(line)) + PANEL_PAD + 1)
+            );
+            queue!(out, MoveTo(x, y), Print(self.on_bg(PANEL_BG, &row)))?;
         }
-        queue!(out, MoveTo(x, height as u16), Print(self.dim(&bottom)))?;
+        for y in (1 + interior_h)..height {
+            queue!(out, MoveTo(x, y as u16), Print(&blank))?;
+        }
         Ok(())
     }
 
