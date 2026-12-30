@@ -1509,6 +1509,10 @@ const PANEL_BG: &str = "\x1b[48;2;28;29;38m";
 /// Input box and popup background (#2A2B3A).
 const INPUT_BG: &str = "\x1b[48;2;42;43;58m";
 
+/// Margin around each filled box (input, approval, side panel): one cell left
+/// and right, one row top and bottom — about 10 px in a typical terminal font.
+const BOX_MARGIN: usize = 1;
+
 /// Cells of band padding left and right of the prompt text. A terminal row is
 /// about twice as tall as a cell is wide, so one blank band row above and
 /// below makes the vertical padding a little bigger than the horizontal one.
@@ -2927,6 +2931,13 @@ impl Live {
         format!("{bg}{}\x1b[0m", text.replace("\x1b[0m", &format!("\x1b[0m{bg}")))
     }
 
+    /// `inner` painted on `bg`, with BOX_MARGIN blank cells on each side so
+    /// the filled block stands off its neighbours; `width` is the full slot.
+    fn boxed(&self, bg: &str, inner: &str, width: usize) -> String {
+        let margin = " ".repeat(BOX_MARGIN.min(width / 2));
+        format!("{margin}{}{margin}", self.on_bg(bg, inner))
+    }
+
     /// A borderless title row: ` label` padded with spaces to `width`.
     fn title_row(&self, label: &str, width: usize) -> String {
         let label = truncate_display(label.trim(), width.saturating_sub(2));
@@ -3192,7 +3203,9 @@ impl Live {
         let prompt_label = format!("{prompt} ");
         let prompt_w = display_width(&prompt_label);
         let box_inner = main_w.saturating_sub(2);
-        let text_w = box_inner.saturating_sub(prompt_w + 1).max(8);
+        // BOX_MARGIN cells left and right of the filled box, one pad cell
+        // inside it, and one free cell for the cursor.
+        let text_w = box_inner.saturating_sub(prompt_w + 2).max(8);
         let shown_input = if self.secret_input {
             // never echo a secret: show stars instead
             let n = self.input.buf.chars().count();
@@ -3406,15 +3419,16 @@ impl Live {
         let mut y = box_h as u16;
         if approval.is_some() {
             // Same background as the input box, title in yellow.
-            let label = truncate_display("approval required", main_w.saturating_sub(2));
-            let head = format!(" {}{}", self.sgr("1;33", &label), " ".repeat(main_w.saturating_sub(display_width(&label) + 1)));
-            queue!(out, MoveTo(0, y), Print(self.on_bg(INPUT_BG, &head)))?;
+            let fill_w = main_w.saturating_sub(2 * BOX_MARGIN);
+            let label = truncate_display("approval required", fill_w.saturating_sub(2));
+            let head = format!(" {}{}", self.sgr("1;33", &label), " ".repeat(fill_w.saturating_sub(display_width(&label) + 1)));
+            queue!(out, MoveTo(0, y), Print(self.boxed(INPUT_BG, &head, main_w)))?;
             for (i, line) in approval_lines.iter().enumerate() {
-                let text = truncate_display(line, main_w.saturating_sub(4));
-                let row = format!("  {text}{}", " ".repeat(main_w.saturating_sub(display_width(&text) + 2)));
-                queue!(out, MoveTo(0, y + 1 + i as u16), Print(self.on_bg(INPUT_BG, &row)))?;
+                let text = truncate_display(line, fill_w.saturating_sub(3));
+                let row = format!("  {text}{}", " ".repeat(fill_w.saturating_sub(display_width(&text) + 2)));
+                queue!(out, MoveTo(0, y + 1 + i as u16), Print(self.boxed(INPUT_BG, &row, main_w)))?;
             }
-            queue!(out, MoveTo(0, y + approval_lines.len() as u16 + 1), Print(self.on_bg(INPUT_BG, &" ".repeat(main_w))))?;
+            queue!(out, MoveTo(0, y + approval_lines.len() as u16 + 1), Print(self.boxed(INPUT_BG, &" ".repeat(fill_w), main_w)))?;
             y += approval_lines.len() as u16 + 2;
         }
 
@@ -3455,12 +3469,13 @@ impl Live {
         // ---- input box: the prompt and the wrapped buffer inside a frame, so
         // the editable area has a visible edge (grows up to INPUT_MAX_ROWS,
         // then scrolls with the cursor).
-        // Borderless: the box is a filled INPUT_BG block. The rows the frame
-        // used to take stay as padding, so the geometry (and the cursor) is
-        // unchanged.
-        let box_inner = main_w.saturating_sub(2);
-        let blank = self.on_bg(INPUT_BG, &" ".repeat(main_w));
-        queue!(out, MoveTo(0, y), Print(&blank))?;
+        // Borderless: the box is a filled INPUT_BG block with a margin of
+        // BOX_MARGIN cells left and right. The rows the old frame took are the
+        // top and bottom margin, so the geometry is unchanged.
+        let fill_w = main_w.saturating_sub(2 * BOX_MARGIN);
+        let margin_row = " ".repeat(main_w);
+        let blank = self.boxed(INPUT_BG, &" ".repeat(fill_w), main_w);
+        queue!(out, MoveTo(0, y), Print(&margin_row))?;
         for p in 0..in_pad {
             for row_y in [y + 1 + p as u16, y + 1 + (in_pad + input_h + p) as u16] {
                 queue!(out, MoveTo(0, row_y), Print(&blank))?;
@@ -3485,13 +3500,13 @@ impl Live {
                 line.push_str(text);
                 text.to_string()
             };
-            let used = prompt_w + display_width(&shown);
-            line.push_str(&" ".repeat(box_inner.saturating_sub(used) + 1));
-            queue!(out, MoveTo(0, row_y), Print(self.on_bg(INPUT_BG, &line)))?;
+            let used = 1 + prompt_w + display_width(&shown);
+            line.push_str(&" ".repeat(fill_w.saturating_sub(used)));
+            queue!(out, MoveTo(0, row_y), Print(self.boxed(INPUT_BG, &line, main_w)))?;
         }
         let bottom_y = y + 1 + (input_h + 2 * in_pad) as u16;
         if (bottom_y as usize) < rows {
-            queue!(out, MoveTo(0, bottom_y), Print(&blank))?;
+            queue!(out, MoveTo(0, bottom_y), Print(&margin_row))?;
         }
 
         // ---- footer under the input box: context + prompt stats on the left,
@@ -3509,7 +3524,7 @@ impl Live {
             queue!(out, MoveTo(0, row_y), Print(self.dim(&line)), Print(" ".repeat(pad)))?;
         }
 
-        let cx = (1 + prompt_w + cur_col).min(main_w.saturating_sub(2));
+        let cx = (BOX_MARGIN + 1 + prompt_w + cur_col).min(main_w.saturating_sub(BOX_MARGIN + 1));
         let cy = y + 1 + (in_pad + cur_row.saturating_sub(input_top)) as u16;
         queue!(out, MoveTo(cx as u16, cy), Show, terminal::EndSynchronizedUpdate)?;
 
@@ -3527,10 +3542,11 @@ impl Live {
         width: usize,
         height: usize,
     ) -> Result<()> {
-        let interior_w = width.saturating_sub(2);
-        let interior_h = height.saturating_sub(2);
-        // One cell of padding inside each border, so the text never touches it.
-        let text_w = interior_w.saturating_sub(2 * PANEL_PAD);
+        // Borderless: a filled PANEL_BG block with BOX_MARGIN cells/rows of
+        // margin on every side; the title sits on the block's first row.
+        let fill_w = width.saturating_sub(2 * BOX_MARGIN);
+        let interior_h = height.saturating_sub(2 * BOX_MARGIN + 1);
+        let text_w = fill_w.saturating_sub(2 * PANEL_PAD);
         let status = self.transcript.status();
         let lines = sidebar_lines(
             &status,
@@ -3541,13 +3557,14 @@ impl Live {
         );
         let keys_row = lines.iter().position(|l| l == "keys");
         let mode_row = lines.iter().position(|l| l == "permission").map(|i| i + 1);
-        // Borderless: the panel is a filled PANEL_BG column. Rows keep the
-        // positions they had inside the old frame (title row on top, content
-        // from row 1), so nothing else moves.
-        let blank = self.on_bg(PANEL_BG, &" ".repeat(width));
-        queue!(out, MoveTo(x, 0), Print(self.on_bg(PANEL_BG, &self.title_row(" status ", width))))?;
+        let margin_row = " ".repeat(width);
+        for y in 0..BOX_MARGIN.min(height) {
+            queue!(out, MoveTo(x, y as u16), Print(&margin_row))?;
+        }
+        let top = BOX_MARGIN as u16;
+        queue!(out, MoveTo(x, top), Print(self.boxed(PANEL_BG, &self.title_row(" status ", fill_w), width)))?;
         for i in 0..interior_h {
-            let y = 1 + i as u16;
+            let y = top + 1 + i as u16;
             let line = lines.get(i).map(String::as_str).unwrap_or("");
             let label = matches!(line, "session" | "folder" | "mcp" | "permission" | "keys");
             let painted = if label {
@@ -3561,14 +3578,14 @@ impl Live {
             };
             let row = format!(
                 "{}{}{}",
-                " ".repeat(PANEL_PAD + 1),
+                " ".repeat(PANEL_PAD),
                 painted,
-                " ".repeat(text_w.saturating_sub(display_width(line)) + PANEL_PAD + 1)
+                " ".repeat(fill_w.saturating_sub(display_width(line) + PANEL_PAD))
             );
-            queue!(out, MoveTo(x, y), Print(self.on_bg(PANEL_BG, &row)))?;
+            queue!(out, MoveTo(x, y), Print(self.boxed(PANEL_BG, &row, width)))?;
         }
-        for y in (1 + interior_h)..height {
-            queue!(out, MoveTo(x, y as u16), Print(&blank))?;
+        for y in (top as usize + 1 + interior_h)..height {
+            queue!(out, MoveTo(x, y as u16), Print(&margin_row))?;
         }
         Ok(())
     }
