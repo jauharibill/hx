@@ -26,16 +26,14 @@ sudo apt update && sudo apt install hx
 sudo apt install --only-upgrade hx   # later, to update
 ```
 
-Shared hosting or any Linux x86_64 account without root (needs SSH access):
+Linux x86_64 (shared hosting and small VPSes too) or macOS, no root needed:
 
 ```sh
-mkdir -p ~/bin
-curl -fL https://github.com/jauharibill/hx/releases/latest/download/hx-linux-x86_64 -o ~/bin/hx
-chmod +x ~/bin/hx
-~/bin/hx connect
-~/bin/hx update   # later, to update
+curl -fsSL https://helix.bill.web.id/install.sh | sh
 ```
 
+It checks the SHA-256 and installs to `~/.local/bin` (set `HX_BIN_DIR` to change
+that). Update later with `hx update`. On shared hosting you need SSH access.
 The Linux binary is statically linked, so it does not depend on the server's
 glibc version.
 
