@@ -14,7 +14,7 @@ use crate::diff::{FileDiff, Kind};
 use crate::guard::ApprovalRequest;
 use crate::tui::{
     compact_tokens, display_width, input_max_rows, input_pad_rows, input_rows, input_window_start,
-    list_picker_rows_for, mode_label, parse_spans, sanitize_for_box, tools_key_label, trim_spans,
+    list_picker_rows_for, mode_label, sanitize_for_box, tools_key_label, 
     truncate_display, wrap_line, Completion, InputState, McpState, Picker, Row, Scope, Span, Status,
     Transcript, SLASH_COMMANDS, SLASH_GROUPS,
 };
@@ -52,6 +52,8 @@ pub struct Theme {
     /// Text that is there but does not match what was typed.
     faint: String,
     pub band: String,
+    /// Inline code: names, paths, commands.
+    code: String,
     pub ask: String,
     pub yolo: String,
     pub plan: String,
@@ -92,6 +94,7 @@ impl Theme {
                 line: s("2"),
                 faint: s("2"),
                 band: s("1"),
+                code: s(if light { "34" } else { "36" }),
                 ask: s("34"),
                 yolo: s("31"),
                 plan: s("33"),
@@ -134,7 +137,8 @@ impl Theme {
             steel: fg(steel),
             line: fg(line),
             faint: fg(if light { (112, 117, 126) } else { (118, 123, 132) }),
-            band: format!("1;{}", on(text, band)),
+            band: on(text, band),
+            code: fg(ask),
             ask: fg(ask),
             yolo: fg(yolo),
             plan: fg(plan),
@@ -581,19 +585,13 @@ fn log_line(row: &Row, th: &Theme, width: usize) -> String {
         Scope::Tool => &th.ok,
         _ => &th.dim,
     };
-    let (lead, label, text) = match row.accent {
-        Some((start, len)) => {
-            let at = |n: usize| row.text.char_indices().nth(n).map_or(row.text.len(), |(i, _)| i);
-            let (a, b) = (at(start), at(start + len));
-            (&row.text[..a], &row.text[a..b], &row.text[b..])
-        }
-        None => ("", "", row.text.as_str()),
-    };
-    let mut ln = Ln::of("", lead).add("1", label);
-    let room = width.saturating_sub(ln.width());
-    let spans = if row.scope == Scope::Code { vec![Span::Plain(text.to_string())] } else { parse_spans(text) };
-    for s in trim_spans(&spans, room.max(1)) {
-        ln = ln.add(if s.is_bold() { "1" } else { code }, s.text());
+    let mut ln = Ln::new();
+    for s in &row.spans {
+        ln = match s {
+            Span::Plain(s) => ln.add(code, s),
+            Span::Bold(s) => ln.add("1", s),
+            Span::Code(s) => ln.add(&th.code, s),
+        };
     }
     format!("{margin}{}{margin}", ln.clip(width).pad(width).paint(th))
 }

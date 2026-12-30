@@ -329,15 +329,14 @@ Section titles (`## …`) in an answer drop their hashes and render bold.
 
 | Row | Look |
 |---|---|
-| your prompt | bold, on a band |
+| your prompt | on a band |
 | answer | default |
 | tool call | yellow while it runs, green if it may have changed something, grey if it only read, red if it failed |
 | code block | grey |
 | system note | dim |
 | error | red |
 
-- `**bold**`, `*italic*` and `` `code` `` from the model are rendered as real
-  styling; fenced blocks (```` ``` ````) get their own scope. Markers that
+- `**bold**` and `*italic*` from the model render bold, `` `code` `` in blue; fenced blocks (```` ``` ````) get their own scope. Markers that
   have no partner stay literal, so `2 * 3 = 6` is never mangled.
 - On a pipe (no TTY), where colour is unavailable, the same scopes are
   printed as `label │ body`, with the markdown markers stripped.
