@@ -1,6 +1,6 @@
 [package]
 name = "hx"
-version = "0.15.5"
+version = "0.16.0"
 edition = "2021"
 description = "Helix — a Hermes alternative built in Rust (hx: CLI + chat channels)"
 
