@@ -63,6 +63,16 @@ fn interrupt_action(already_interrupting: bool) -> InterruptAction {
 /// Rows the input box's own frame costs: its top and bottom border.
 pub const INPUT_FRAME_ROWS: usize = 2;
 
+/// Blank rows inside the input box above and below the text, so the prompt
+/// breathes. Dropped on short terminals (see [`input_pad_rows`]).
+const INPUT_PAD_ROWS: usize = 1;
+
+/// Padding rows actually used on a `rows`-tall terminal: none below 24 rows,
+/// where every line goes to the log.
+fn input_pad_rows(rows: usize) -> usize {
+    if rows >= 24 { INPUT_PAD_ROWS } else { 0 }
+}
+
 /// One slash command, shown in `/help` and in the completion popup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlashCommand {
@@ -1005,7 +1015,10 @@ impl Transcript {
                 // Tool rows are plain text now; a running one leaves room for
                 // its spinner + counter.
                 let wrap_w = match scope {
-                    Scope::Tool | Scope::ToolFail if running => width.saturating_sub(LIVE_RESERVE).max(1),
+                    Scope::Tool | Scope::ToolFail if running => {
+                        width.saturating_sub(LIVE_RESERVE + REPLY_INDENT).max(1)
+                    }
+                    Scope::Tool | Scope::ToolFail => width.saturating_sub(REPLY_INDENT).max(1),
                     // The prompt band keeps the same padding on the right.
                     Scope::User => width.saturating_sub(USER_PAD_X + 2 * USER_MARGIN_X).max(1),
                     _ => width,
@@ -1760,11 +1773,23 @@ fn frame_layout_with_popup(
 
 /// Width reserved for the right-hand status panel (0 when the terminal is too
 /// narrow to share the frame with it).
+/// Placeholder shown in the empty input box.
+fn input_hint(busy: bool) -> &'static str {
+    if busy {
+        "Queue a follow-up… (enter queues, ctrl+s steers now)"
+    } else {
+        "Ask anything… \"What is the tech stack of this project?\""
+    }
+}
+
+/// Cells of padding between the status panel's borders and its text.
+const PANEL_PAD: usize = 1;
+
 pub fn panel_width(cols: usize) -> usize {
-    if cols >= 72 {
-        26
+    if cols >= 80 {
+        30
     } else if cols >= 60 {
-        22
+        24
     } else {
         0
     }
@@ -1881,6 +1906,8 @@ pub fn sidebar_keys(width: usize, tools_expanded: bool) -> Vec<String> {
         (" shift+tab".to_string(), "permission"),
         (" shift/alt+enter".to_string(), "newline"),
         (" pgup/pgdn".to_string(), "scroll"),
+        (" opt+←/→".to_string(), "jump word"),
+        (" ctrl+u".to_string(), "clear input"),
         (format!(" {}", tools_key_label()), tools),
         (" click tool".to_string(), tools),
         (" enter".to_string(), "queue"),
@@ -2394,6 +2421,89 @@ impl InputState {
     fn kill_to_start(&mut self) {
         self.buf.drain(..self.cursor);
         self.cursor = 0;
+    }
+
+    /// Byte offset of the start of the word before the cursor (skipping
+    /// any whitespace first), like Option+Left in a macOS text field.
+    fn word_left_at(&self) -> usize {
+        let before = &self.buf[..self.cursor];
+        let trimmed = before.trim_end_matches(char::is_whitespace);
+        trimmed
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0)
+    }
+
+    /// Byte offset just past the end of the word after the cursor.
+    fn word_right_at(&self) -> usize {
+        let after = &self.buf[self.cursor..];
+        let lead = after.len() - after.trim_start_matches(char::is_whitespace).len();
+        let rest = &after[lead..];
+        let word = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        self.cursor + lead + word
+    }
+
+    fn word_left(&mut self) {
+        self.cursor = self.word_left_at();
+    }
+
+    fn word_right(&mut self) {
+        self.cursor = self.word_right_at();
+    }
+
+    /// Delete the word before the cursor (Option+Backspace / Ctrl+W).
+    fn delete_word_left(&mut self) {
+        let at = self.word_left_at();
+        self.buf.replace_range(at..self.cursor, "");
+        self.cursor = at;
+    }
+
+    /// Delete the word after the cursor (Option+Delete / Alt+D).
+    fn delete_word_right(&mut self) {
+        let at = self.word_right_at();
+        self.buf.replace_range(self.cursor..at, "");
+    }
+
+    /// Delete from the cursor to the end of its line (Ctrl+K).
+    fn kill_to_end(&mut self) {
+        let end = self.line_bounds(self.cursor).1;
+        self.buf.replace_range(self.cursor..end, "");
+    }
+
+    /// Empty the whole box, every line (Ctrl+U / Cmd+Backspace).
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.cursor = 0;
+    }
+
+    /// Editing shortcuts shared by the idle and busy input boxes. Returns
+    /// true when the key was one of them. Covers both encodings terminals
+    /// use for Option/Alt: modified arrows (`ESC[1;3D`) and Meta letters
+    /// (`ESC b`), and Cmd+arrows/backspace where the terminal passes them.
+    fn edit_key(&mut self, code: KeyCode, m: KeyModifiers) -> bool {
+        let alt = m.intersects(KeyModifiers::ALT | KeyModifiers::META);
+        let ctrl = m.contains(KeyModifiers::CONTROL);
+        let cmd = m.contains(KeyModifiers::SUPER);
+        match code {
+            KeyCode::Left if cmd => self.line_start(),
+            KeyCode::Right if cmd => self.line_end(),
+            KeyCode::Left if alt || ctrl => self.word_left(),
+            KeyCode::Right if alt || ctrl => self.word_right(),
+            KeyCode::Char('b') if alt => self.word_left(),
+            KeyCode::Char('f') if alt => self.word_right(),
+            KeyCode::Backspace if cmd => self.clear(),
+            KeyCode::Backspace if alt || ctrl => self.delete_word_left(),
+            KeyCode::Char('w') if ctrl => self.delete_word_left(),
+            KeyCode::Char('h') if ctrl && alt => self.delete_word_left(),
+            KeyCode::Delete if alt || ctrl => self.delete_word_right(),
+            KeyCode::Char('d') if alt => self.delete_word_right(),
+            KeyCode::Char('u') if ctrl => self.clear(),
+            KeyCode::Char('k') if ctrl => self.kill_to_end(),
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -3065,6 +3175,7 @@ impl Live {
         let (input_lines, cur_row, cur_col) = input_rows(&shown_input, text_w);
         let input_h = input_lines.len().min(INPUT_MAX_ROWS).min(input_max_rows(rows));
         let input_top = input_window_start(input_lines.len(), cur_row, input_h);
+        let in_pad = input_pad_rows(rows);
 
         // While a turn runs and messages are waiting, one strip row above the
         // box says so (`⌛ 2 queued · 1 to steer`).
@@ -3083,6 +3194,7 @@ impl Live {
                 + self.picker_popup_h(rows)
                 + strip_h
                 + (input_h - 1)
+                + 2 * in_pad
                 + INPUT_FRAME_ROWS
                 + FOOTER_ROWS,
         );
@@ -3147,7 +3259,9 @@ impl Live {
                     let code = if running { "33" } else { scope.body_sgr() };
                     let tag = live_tag.as_deref().map(|t| format!("  {t}")).unwrap_or_default();
                     let tag_w = display_width(&tag);
-                    let text_w = body_w.saturating_sub(tag_w);
+                    // The ✓/✗ icon lines up with the answer text above it.
+                    queue!(out, Print(" ".repeat(REPLY_INDENT)))?;
+                    let text_w = body_w.saturating_sub(tag_w + REPLY_INDENT);
                     let spans = parse_spans(text);
                     let trimmed = trim_spans(&spans, text_w.max(1));
                     let body = if self.color {
@@ -3169,10 +3283,11 @@ impl Live {
                 // The waiting row: `⠋ Pondering…  12s`, all in the live colour.
                 if live_tag.is_some() && scope == Scope::Assistant {
                     let d = fmt_elapsed(elapsed.unwrap_or_default());
-                    let shown = truncate_display(&format!("{frame} {text}  {d}"), body_w);
-                    let pad = body_w.saturating_sub(display_width(&shown));
+                    let shown = truncate_display(&format!("{frame} {text}  {d}"), body_w.saturating_sub(REPLY_INDENT));
+                    let pad = body_w.saturating_sub(display_width(&shown) + REPLY_INDENT);
                     queue!(
                         out,
+                        Print(" ".repeat(REPLY_INDENT)),
                         Print(self.sgr("33", &shown)),
                         Print(" ".repeat(pad)),
                         Print(self.dim(" │"))
@@ -3301,8 +3416,20 @@ impl Live {
             MoveTo(0, y),
             Print(self.dim(&format!("╭─{}{}╮", title, "─".repeat(box_inner.saturating_sub(display_width(title) + 1)))))
         )?;
+        // Padding rows above and below the text: empty, bordered.
+        for p in 0..in_pad {
+            for row_y in [y + 1 + p as u16, y + 1 + (in_pad + input_h + p) as u16] {
+                queue!(
+                    out,
+                    MoveTo(0, row_y),
+                    Print(self.dim("│")),
+                    Print(" ".repeat(box_inner)),
+                    Print(self.dim("│"))
+                )?;
+            }
+        }
         for r in 0..input_h {
-            let row_y = y + 1 + r as u16;
+            let row_y = y + 1 + (in_pad + r) as u16;
             queue!(out, MoveTo(0, row_y), Print(self.dim("│")))?;
             if r == 0 {
                 queue!(out, Print(self.sgr("36", &prompt_label)))?;
@@ -3310,7 +3437,17 @@ impl Live {
                 queue!(out, Print(" ".repeat(prompt_w)))?;
             }
             let text = input_lines.get(input_top + r).map(String::as_str).unwrap_or("");
-            queue!(out, Print(text))?;
+            // Empty box: a dim hint where the text will go (the cursor sits
+            // on its first cell). It is never part of the buffer.
+            let text = if r == 0 && self.input.buf.is_empty() && !self.secret_input && approval.is_none() {
+                let hint = truncate_display(input_hint(self.transcript.is_busy()), text_w);
+                queue!(out, Print(self.dim(&hint)))?;
+                hint
+            } else {
+                queue!(out, Print(text))?;
+                text.to_string()
+            };
+            let text = text.as_str();
             // `text_w` already leaves one cell free for the cursor, so pad to
             // the full interior width and the border lines up with the corners.
             let used = prompt_w + display_width(text);
@@ -3320,7 +3457,7 @@ impl Live {
                 Print(self.dim("│"))
             )?;
         }
-        let bottom_y = y + 1 + input_h as u16;
+        let bottom_y = y + 1 + (input_h + 2 * in_pad) as u16;
         if (bottom_y as usize) < rows {
             queue!(out, MoveTo(0, bottom_y), Print(self.dim(&format!("╰{}╯", "─".repeat(box_inner)))))?;
         }
@@ -3341,7 +3478,7 @@ impl Live {
         }
 
         let cx = (1 + prompt_w + cur_col).min(main_w.saturating_sub(2));
-        let cy = y + 1 + cur_row.saturating_sub(input_top) as u16;
+        let cy = y + 1 + (in_pad + cur_row.saturating_sub(input_top)) as u16;
         queue!(out, MoveTo(cx as u16, cy), Show, terminal::EndSynchronizedUpdate)?;
 
         let mut stdout = std::io::stdout().lock();
@@ -3360,10 +3497,12 @@ impl Live {
     ) -> Result<()> {
         let interior_w = width.saturating_sub(2);
         let interior_h = height.saturating_sub(2);
+        // One cell of padding inside each border, so the text never touches it.
+        let text_w = interior_w.saturating_sub(2 * PANEL_PAD);
         let status = self.transcript.status();
         let lines = sidebar_lines(
             &status,
-            interior_w,
+            text_w,
             interior_h,
             self.transcript.tools_expanded(),
             self.transcript.keys_shown(),
@@ -3398,8 +3537,9 @@ impl Live {
                 out,
                 MoveTo(x, y),
                 Print(self.dim("│")),
+                Print(" ".repeat(PANEL_PAD)),
                 Print(painted),
-                Print(" ".repeat(interior_w.saturating_sub(display_width(line)))),
+                Print(" ".repeat(text_w.saturating_sub(display_width(line)) + PANEL_PAD)),
                 Print(self.dim("│"))
             )?;
         }
@@ -3437,6 +3577,10 @@ impl Live {
                 }
                 _ => {}
             }
+        }
+        if self.input.edit_key(code, modifiers) {
+            self.completion.refresh(&self.input.buf);
+            return;
         }
         match (code, modifiers) {
             // Shift+Tab cycles permission even mid-turn; it lands when armed.
@@ -3640,6 +3784,11 @@ impl Live {
                                     }
                                     _ => {}
                                 }
+                            }
+                            if self.input.edit_key(code, modifiers) {
+                                self.completion.refresh(&self.input.buf);
+                                self.draw(prompt, approval)?;
+                                continue;
                             }
                             match (code, modifiers) {
                                 (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
@@ -4156,7 +4305,7 @@ const INPUT_MAX_ROWS: usize = 8;
 /// log box at its minimum height, the gap row, the box's own frame
 /// and the footer under it all have to fit alongside it.
 pub fn input_max_rows(rows: usize) -> usize {
-    rows.saturating_sub(2 + 1 + INPUT_FRAME_ROWS + FOOTER_ROWS).max(1)
+    rows.saturating_sub(2 + 1 + INPUT_FRAME_ROWS + 2 * input_pad_rows(rows) + FOOTER_ROWS).max(1)
 }
 
 /// Wrap the input at `width` cells (breaking on `\n` too) and return the rows
@@ -4964,11 +5113,53 @@ mod tests {
     }
 
     #[test]
+    fn word_jumps_and_word_deletes_follow_macos_text_fields() {
+        let mut i = InputState { buf: "fix the  parser now".into(), cursor: 0 };
+        let alt = KeyModifiers::ALT;
+        i.cursor = i.buf.len();
+        assert!(i.edit_key(KeyCode::Left, alt));
+        assert_eq!(&i.buf[i.cursor..], "now");
+        assert!(i.edit_key(KeyCode::Left, alt));
+        assert_eq!(&i.buf[i.cursor..], "parser now", "skips the double space");
+        assert!(i.edit_key(KeyCode::Char('b'), alt), "Meta-b encoding works too");
+        assert_eq!(&i.buf[i.cursor..], "the  parser now");
+        assert!(i.edit_key(KeyCode::Right, alt));
+        assert_eq!(&i.buf[..i.cursor], "fix the");
+        assert!(i.edit_key(KeyCode::Char('f'), alt));
+        assert_eq!(&i.buf[..i.cursor], "fix the  parser");
+        // Option+Backspace drops one word, Ctrl+K the rest of the line.
+        assert!(i.edit_key(KeyCode::Backspace, alt));
+        assert_eq!((i.buf.as_str(), &i.buf[..i.cursor]), ("fix the   now", "fix the  "));
+        assert!(i.edit_key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(i.buf, "fix the  ");
+        assert!(i.edit_key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(i.buf, "fix ");
+        // Ctrl+U resets the whole box, every line, wherever the cursor is.
+        let mut j = InputState { buf: "one\ntwo three".into(), cursor: 2 };
+        assert!(j.edit_key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!((j.buf.as_str(), j.cursor), ("", 0));
+        assert!(!j.edit_key(KeyCode::Char('x'), KeyModifiers::NONE), "plain keys are not edits");
+        assert!(!j.edit_key(KeyCode::Left, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn input_padding_only_on_tall_terminals() {
+        assert_eq!(input_pad_rows(40), 1);
+        assert_eq!(input_pad_rows(23), 0, "short terminals keep every row for the log");
+    }
+
+    #[test]
+    fn input_hint_changes_while_a_turn_runs() {
+        assert!(input_hint(false).starts_with("Ask anything…"));
+        assert!(input_hint(true).contains("ctrl+s"));
+    }
+
+    #[test]
     fn panel_width_shrinks_then_hides() {
         assert_eq!(panel_width(40), 0, "narrow terminal hides the panel");
-        assert_eq!(panel_width(60), 22);
-        assert_eq!(panel_width(71), 22);
-        assert_eq!(panel_width(72), 26, "wide terminal gets the wider panel");
+        assert_eq!(panel_width(60), 24);
+        assert_eq!(panel_width(79), 24);
+        assert_eq!(panel_width(80), 30, "wide terminal gets the wider panel");
     }
 
     #[test]
@@ -5035,7 +5226,7 @@ mod tests {
         // Key hints are pinned to the bottom of the panel.
         assert_eq!(lines.len(), 30, "padded to the panel height: {lines:?}");
         let keys = lines.iter().position(|l| l == "keys").expect("keys label");
-        assert_eq!(keys, 30 - 10, "keys block ends on the last row: {lines:?}");
+        assert_eq!(keys, 30 - 12, "keys block ends on the last row: {lines:?}");
         assert!(lines[keys + 1].starts_with(" shift+tab") && lines[keys + 1].ends_with("permission"), "{lines:?}");
         assert!(lines[28].ends_with("interrupt"), "{lines:?}");
         assert!(lines[29].starts_with(" ctrl+p") && lines[29].ends_with("hide keys"), "{lines:?}");
@@ -5337,8 +5528,9 @@ mod tests {
         // With the input boxed, its two border rows must come out of what is
         // left for the input itself, never off the bottom of the screen.
         // Reserved: log box minimum 2 + gap 1 + input frame 2 +
-        // footer 1 = 6 rows before any input interior.
-        assert_eq!(input_max_rows(100), 94);
+        // footer 1 = 6 rows before any input interior, plus the two padding
+        // rows on a tall terminal.
+        assert_eq!(input_max_rows(100), 92);
         assert_eq!(input_max_rows(12), 6);
         assert_eq!(input_max_rows(6), 1, "never zero, never negative");
     }
