@@ -1500,97 +1500,18 @@ const LIST_INDENT: usize = 2;
 /// prompt, so the two kinds of rows never read as one block.
 const REPLY_INDENT: usize = 2;
 
-// Colours follow the Monokai theme (the same values as opencode's `monokai`):
-// a warm, low-contrast dark background instead of the terminal's own black.
+/// Background band behind the user's prompt rows (#3B3B5E).
+const USER_BG: &str = "\x1b[48;2;59;59;94m";
 
-/// Screen background (#272822) and default text (#F8F8F2).
-const SCREEN_BG: &str = "48;2;39;40;34";
-const SCREEN_FG: &str = "38;2;248;248;242";
+/// Side panel background (#1C1D26): the panel is set apart by colour, not lines.
+const PANEL_BG: &str = "\x1b[48;2;28;29;38m";
 
-/// Background band behind the user's prompt rows (#3E3D32).
-const USER_BG: &str = "\x1b[48;2;62;61;50m";
+/// Input box and popup background (#2A2B3A).
+const INPUT_BG: &str = "\x1b[48;2;42;43;58m";
 
-/// Side panel background (#1E1F1C): the panel is set apart by colour, not lines.
-const PANEL_BG: &str = "\x1b[48;2;30;31;28m";
-
-/// Input box and approval box background (#3E3D32).
-const INPUT_BG: &str = "\x1b[48;2;62;61;50m";
-
-/// Cells between the main column's edges and its boxes (opencode: 2).
-const MAIN_PAD_X: usize = 2;
-
-/// Inner padding of the input box, right of its accent bar and at its right
-/// edge (opencode: 2).
-const INPUT_PAD_X: usize = 2;
-
-/// Remap one SGR parameter list to the Monokai palette. Plain ANSI colours
-/// become their Monokai truecolour, dim becomes the muted comment colour (so
-/// it reads the same on every terminal), and every reset falls back to the
-/// Monokai screen colours instead of the terminal's own.
-fn monokai_sgr(params: &str) -> String {
-    let parts: Vec<&str> = if params.is_empty() { vec!["0"] } else { params.split(';').collect() };
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < parts.len() {
-        let p = parts[i];
-        match p {
-            // extended colour: pass `38;2;r;g;b` / `38;5;n` through untouched
-            "38" | "48" => {
-                let n = match parts.get(i + 1) {
-                    Some(&"2") => 5,
-                    Some(&"5") => 3,
-                    _ => 1,
-                };
-                out.extend(parts[i..(i + n).min(parts.len())].iter().map(|s| s.to_string()));
-                i += n;
-                continue;
-            }
-            "" | "0" => out.push(format!("0;{SCREEN_FG};{SCREEN_BG}")),
-            "2" => out.push("38;2;117;113;94".into()),
-            "22" => out.push(format!("22;{SCREEN_FG}")),
-            "39" => out.push(SCREEN_FG.into()),
-            "49" => out.push(SCREEN_BG.into()),
-            "30" | "90" => out.push("38;2;117;113;94".into()),
-            "31" | "91" => out.push("38;2;249;38;114".into()),
-            "32" | "92" => out.push("38;2;166;226;46".into()),
-            "33" | "93" => out.push("38;2;230;219;116".into()),
-            "34" | "94" => out.push("38;2;102;217;239".into()),
-            "35" | "95" => out.push("38;2;174;129;255".into()),
-            "36" | "96" => out.push("38;2;102;217;239".into()),
-            "37" | "97" => out.push(SCREEN_FG.into()),
-            _ => out.push(p.to_string()),
-        }
-        i += 1;
-    }
-    out.join(";")
-}
-
-/// Rewrite every SGR sequence of a composed frame through [`monokai_sgr`] and
-/// start the frame on the Monokai screen colours, so blank cells, cleared
-/// rows and text after a reset all sit on the theme background.
-fn monokai_frame(frame: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(frame.len() + frame.len() / 4 + 32);
-    out.extend_from_slice(format!("\x1b[0;{SCREEN_FG};{SCREEN_BG}m").as_bytes());
-    let mut i = 0;
-    while i < frame.len() {
-        if frame[i] == 0x1b && frame.get(i + 1) == Some(&b'[') {
-            let start = i + 2;
-            let mut j = start;
-            while j < frame.len() && (frame[j].is_ascii_digit() || frame[j] == b';') {
-                j += 1;
-            }
-            if frame.get(j) == Some(&b'm') {
-                let params = std::str::from_utf8(&frame[start..j]).unwrap_or("");
-                out.extend_from_slice(format!("\x1b[{}m", monokai_sgr(params)).as_bytes());
-                i = j + 1;
-                continue;
-            }
-        }
-        out.push(frame[i]);
-        i += 1;
-    }
-    out
-}
+/// Margin around each filled box (input, approval, side panel): one cell left
+/// and right, one row top and bottom — about 10 px in a typical terminal font.
+const BOX_MARGIN: usize = 1;
 
 /// Cells of band padding left and right of the prompt text. A terminal row is
 /// about twice as tall as a cell is wide, so one blank band row above and
@@ -1871,16 +1792,11 @@ fn input_hint(busy: bool) -> &'static str {
     }
 }
 
-/// Cells of padding between the status panel's edges and its text
-/// (opencode: 2 left/right, 1 top/bottom).
-const PANEL_PAD: usize = 2;
+/// Cells of padding between the status panel's borders and its text.
+const PANEL_PAD: usize = 1;
 
 pub fn panel_width(cols: usize) -> usize {
-    // opencode's session sidebar is 42 cells; it docks once the chat keeps
-    // its preferred 64 cells beside it.
-    if cols >= 42 + 64 {
-        42
-    } else if cols >= 80 {
+    if cols >= 80 {
         30
     } else if cols >= 60 {
         24
@@ -3015,10 +2931,10 @@ impl Live {
         format!("{bg}{}\x1b[0m", text.replace("\x1b[0m", &format!("\x1b[0m{bg}")))
     }
 
-    /// `inner` painted on `bg`, with MAIN_PAD_X blank cells on each side so
+    /// `inner` painted on `bg`, with BOX_MARGIN blank cells on each side so
     /// the filled block stands off its neighbours; `width` is the full slot.
     fn boxed(&self, bg: &str, inner: &str, width: usize) -> String {
-        let margin = " ".repeat(MAIN_PAD_X.min(width / 2));
+        let margin = " ".repeat(BOX_MARGIN.min(width / 2));
         format!("{margin}{}{margin}", self.on_bg(bg, inner))
     }
 
@@ -3287,12 +3203,9 @@ impl Live {
         let prompt_label = format!("{prompt} ");
         let prompt_w = display_width(&prompt_label);
         let box_inner = main_w.saturating_sub(2);
-        // MAIN_PAD_X margin each side, the accent bar, INPUT_PAD_X inside on
-        // each side, and one free cell for the cursor.
-        let _ = box_inner;
-        let text_w = main_w
-            .saturating_sub(2 * MAIN_PAD_X + 1 + 2 * INPUT_PAD_X + prompt_w + 1)
-            .max(8);
+        // BOX_MARGIN cells left and right of the filled box, one pad cell
+        // inside it, and one free cell for the cursor.
+        let text_w = box_inner.saturating_sub(prompt_w + 2).max(8);
         let shown_input = if self.secret_input {
             // never echo a secret: show stars instead
             let n = self.input.buf.chars().count();
@@ -3506,14 +3419,13 @@ impl Live {
         let mut y = box_h as u16;
         if approval.is_some() {
             // Same background as the input box, title in yellow.
-            let fill_w = main_w.saturating_sub(2 * MAIN_PAD_X);
-            let pad = " ".repeat(INPUT_PAD_X);
-            let label = truncate_display("approval required", fill_w.saturating_sub(2 * INPUT_PAD_X));
-            let head = format!("{pad}{}{}", self.sgr("1;33", &label), " ".repeat(fill_w.saturating_sub(display_width(&label) + INPUT_PAD_X)));
+            let fill_w = main_w.saturating_sub(2 * BOX_MARGIN);
+            let label = truncate_display("approval required", fill_w.saturating_sub(2));
+            let head = format!(" {}{}", self.sgr("1;33", &label), " ".repeat(fill_w.saturating_sub(display_width(&label) + 1)));
             queue!(out, MoveTo(0, y), Print(self.boxed(INPUT_BG, &head, main_w)))?;
             for (i, line) in approval_lines.iter().enumerate() {
-                let text = truncate_display(line, fill_w.saturating_sub(2 * INPUT_PAD_X));
-                let row = format!("{pad}{text}{}", " ".repeat(fill_w.saturating_sub(display_width(&text) + INPUT_PAD_X)));
+                let text = truncate_display(line, fill_w.saturating_sub(3));
+                let row = format!("  {text}{}", " ".repeat(fill_w.saturating_sub(display_width(&text) + 2)));
                 queue!(out, MoveTo(0, y + 1 + i as u16), Print(self.boxed(INPUT_BG, &row, main_w)))?;
             }
             queue!(out, MoveTo(0, y + approval_lines.len() as u16 + 1), Print(self.boxed(INPUT_BG, &" ".repeat(fill_w), main_w)))?;
@@ -3557,14 +3469,12 @@ impl Live {
         // ---- input box: the prompt and the wrapped buffer inside a frame, so
         // the editable area has a visible edge (grows up to INPUT_MAX_ROWS,
         // then scrolls with the cursor).
-        // Borderless, like opencode's prompt: a filled INPUT_BG block with a
-        // cyan accent bar on its left edge, INPUT_PAD_X cells of padding inside
-        // and MAIN_PAD_X cells of margin outside. The rows the old frame took
-        // are the top and bottom margin, so the geometry is unchanged.
-        let fill_w = main_w.saturating_sub(2 * MAIN_PAD_X);
+        // Borderless: the box is a filled INPUT_BG block with a margin of
+        // BOX_MARGIN cells left and right. The rows the old frame took are the
+        // top and bottom margin, so the geometry is unchanged.
+        let fill_w = main_w.saturating_sub(2 * BOX_MARGIN);
         let margin_row = " ".repeat(main_w);
-        let bar = self.sgr("36", "┃");
-        let blank = self.boxed(INPUT_BG, &format!("{bar}{}", " ".repeat(fill_w.saturating_sub(1))), main_w);
+        let blank = self.boxed(INPUT_BG, &" ".repeat(fill_w), main_w);
         queue!(out, MoveTo(0, y), Print(&margin_row))?;
         for p in 0..in_pad {
             for row_y in [y + 1 + p as u16, y + 1 + (in_pad + input_h + p) as u16] {
@@ -3573,7 +3483,7 @@ impl Live {
         }
         for r in 0..input_h {
             let row_y = y + 1 + (in_pad + r) as u16;
-            let mut line = format!("{bar}{}", " ".repeat(INPUT_PAD_X));
+            let mut line = String::from(" ");
             if r == 0 {
                 line.push_str(&self.sgr("36", &prompt_label));
             } else {
@@ -3590,7 +3500,7 @@ impl Live {
                 line.push_str(text);
                 text.to_string()
             };
-            let used = 1 + INPUT_PAD_X + prompt_w + display_width(&shown);
+            let used = 1 + prompt_w + display_width(&shown);
             line.push_str(&" ".repeat(fill_w.saturating_sub(used)));
             queue!(out, MoveTo(0, row_y), Print(self.boxed(INPUT_BG, &line, main_w)))?;
         }
@@ -3609,28 +3519,15 @@ impl Live {
             }
             // Clear only the main column: a full-line clear would also wipe
             // the status panel's borders on the right.
-            let line = truncate_display(line, main_w.saturating_sub(2 * MAIN_PAD_X));
-            let pad = main_w.saturating_sub(display_width(&line) + MAIN_PAD_X);
-            queue!(
-                out,
-                MoveTo(0, row_y),
-                Print(" ".repeat(MAIN_PAD_X)),
-                Print(self.dim(&line)),
-                Print(" ".repeat(pad))
-            )?;
+            let line = truncate_display(line, main_w);
+            let pad = main_w.saturating_sub(display_width(&line));
+            queue!(out, MoveTo(0, row_y), Print(self.dim(&line)), Print(" ".repeat(pad)))?;
         }
 
-        // Rows left under the footer: paint them so they carry the theme
-        // background (some terminals clear to their own default colour).
-        for row_y in (bottom_y as usize + 1 + footer_rows.len())..rows {
-            queue!(out, MoveTo(0, row_y as u16), Print(" ".repeat(main_w)))?;
-        }
-
-        let cx = (MAIN_PAD_X + 1 + INPUT_PAD_X + prompt_w + cur_col).min(main_w.saturating_sub(MAIN_PAD_X + 1));
+        let cx = (BOX_MARGIN + 1 + prompt_w + cur_col).min(main_w.saturating_sub(BOX_MARGIN + 1));
         let cy = y + 1 + (in_pad + cur_row.saturating_sub(input_top)) as u16;
         queue!(out, MoveTo(cx as u16, cy), Show, terminal::EndSynchronizedUpdate)?;
 
-        let out = if self.color { monokai_frame(&out) } else { out };
         let mut stdout = std::io::stdout().lock();
         stdout.write_all(&out)?;
         stdout.flush()?;
@@ -3645,11 +3542,11 @@ impl Live {
         width: usize,
         height: usize,
     ) -> Result<()> {
-        // Like opencode's sidebar: a full-height PANEL_BG column against the
-        // right edge, PANEL_PAD cells of padding left and right, one row top
-        // and bottom. The title sits on the first content row.
-        let text_w = width.saturating_sub(2 * PANEL_PAD);
-        let interior_h = height.saturating_sub(3);
+        // Borderless: a filled PANEL_BG block with BOX_MARGIN cells/rows of
+        // margin on every side; the title sits on the block's first row.
+        let fill_w = width.saturating_sub(2 * BOX_MARGIN);
+        let interior_h = height.saturating_sub(2 * BOX_MARGIN + 1);
+        let text_w = fill_w.saturating_sub(2 * PANEL_PAD);
         let status = self.transcript.status();
         let lines = sidebar_lines(
             &status,
@@ -3660,19 +3557,14 @@ impl Live {
         );
         let keys_row = lines.iter().position(|l| l == "keys");
         let mode_row = lines.iter().position(|l| l == "permission").map(|i| i + 1);
-        let pad = " ".repeat(PANEL_PAD);
-        let blank = self.on_bg(PANEL_BG, &" ".repeat(width));
-        let row_of = |painted: String, shown_w: usize| -> String {
-            self.on_bg(PANEL_BG, &format!("{pad}{painted}{}", " ".repeat(width.saturating_sub(PANEL_PAD + shown_w))))
-        };
-        queue!(out, MoveTo(x, 0), Print(&blank))?;
-        if height > 1 {
-            let title = truncate_display("status", text_w);
-            let w = display_width(&title);
-            queue!(out, MoveTo(x, 1), Print(row_of(self.sgr("1", &title), w)))?;
+        let margin_row = " ".repeat(width);
+        for y in 0..BOX_MARGIN.min(height) {
+            queue!(out, MoveTo(x, y as u16), Print(&margin_row))?;
         }
+        let top = BOX_MARGIN as u16;
+        queue!(out, MoveTo(x, top), Print(self.boxed(PANEL_BG, &self.title_row(" status ", fill_w), width)))?;
         for i in 0..interior_h {
-            let y = 2 + i as u16;
+            let y = top + 1 + i as u16;
             let line = lines.get(i).map(String::as_str).unwrap_or("");
             let label = matches!(line, "session" | "folder" | "mcp" | "permission" | "keys");
             let painted = if label {
@@ -3684,10 +3576,16 @@ impl Live {
             } else {
                 self.paint_mcp_row(line)
             };
-            queue!(out, MoveTo(x, y), Print(row_of(painted, display_width(line))))?;
+            let row = format!(
+                "{}{}{}",
+                " ".repeat(PANEL_PAD),
+                painted,
+                " ".repeat(fill_w.saturating_sub(display_width(line) + PANEL_PAD))
+            );
+            queue!(out, MoveTo(x, y), Print(self.boxed(PANEL_BG, &row, width)))?;
         }
-        for y in (2 + interior_h)..height {
-            queue!(out, MoveTo(x, y as u16), Print(&blank))?;
+        for y in (top as usize + 1 + interior_h)..height {
+            queue!(out, MoveTo(x, y as u16), Print(&margin_row))?;
         }
         Ok(())
     }
@@ -5305,7 +5203,6 @@ mod tests {
         assert_eq!(panel_width(60), 24);
         assert_eq!(panel_width(79), 24);
         assert_eq!(panel_width(80), 30, "wide terminal gets the wider panel");
-        assert_eq!(panel_width(106), 42, "room for opencode's 42-cell sidebar");
     }
 
     #[test]
@@ -5851,16 +5748,5 @@ mod elapsed_tests {
         for f in &folds {
             assert!(f.contains("1s"), "fold lost its duration: {f}");
         }
-    }
-
-    #[test]
-    fn monokai_remaps_resets_dim_and_ansi_colours() {
-        let got = String::from_utf8(monokai_frame(b"a\x1b[0mb\x1b[2mc\x1b[1;31md\x1b[48;2;1;2;3me\x1b[2K")).unwrap();
-        assert!(got.starts_with("\x1b[0;38;2;248;248;242;48;2;39;40;34m"), "{got:?}");
-        assert!(got.contains("a\x1b[0;38;2;248;248;242;48;2;39;40;34mb"), "reset keeps the theme bg: {got:?}");
-        assert!(got.contains("\x1b[38;2;117;113;94mc"), "dim is the muted colour: {got:?}");
-        assert!(got.contains("\x1b[1;38;2;249;38;114md"), "red is Monokai pink-red: {got:?}");
-        assert!(got.contains("\x1b[48;2;1;2;3me"), "truecolour passes through: {got:?}");
-        assert!(got.ends_with("\x1b[2K"), "non-SGR sequences are untouched: {got:?}");
     }
 }
