@@ -33,6 +33,10 @@ use unicode_width::UnicodeWidthChar;
 const TICK: Duration = Duration::from_millis(90);
 /// Frame interval while streamed text is being typed out.
 const TYPE_TICK: Duration = Duration::from_millis(30);
+/// Frames a tool call's command may take to type out (~6 s at [`TYPE_TICK`]):
+/// an ordinary command reads one character a frame, and a very long one
+/// speeds up instead of keeping the turn waiting.
+const TOOL_TYPE_FRAMES: usize = 200;
 /// Rows of the slash-command popup that are visible at once.
 const POPUP_ROWS: usize = crate::frame::LIST_ROWS;
 /// Rows a list picker (`/skills`, `/mcp`, models, sessions) may use — the
@@ -252,6 +256,9 @@ pub struct ToolCall {
     /// When the call started / finished, for the elapsed counter.
     pub started: Instant,
     pub ended: Option<Instant>,
+    /// Characters of `detail` the typing animation has revealed so far
+    /// (`detail.chars().count()` means the whole command is shown).
+    pub revealed: usize,
 }
 
 impl LogLine {
@@ -459,6 +466,8 @@ impl Transcript {
                 output: String::new(),
                 started: Instant::now(),
                 ended: None,
+                // The command types out from nothing: the tick loop reveals it.
+                revealed: 0,
             }),
         });
         g.rev += 1;
@@ -506,6 +515,7 @@ impl Transcript {
             output: output.to_string(),
             started: Instant::now(),
             ended: Some(Instant::now()),
+            revealed: 0,
         });
         g.lines.push(line);
         g.rev += 1;
@@ -585,6 +595,35 @@ impl Transcript {
     /// Reveal all queued text at once.
     pub fn flush_stream(&self) {
         flush_pending(&mut self.inner.lock().unwrap());
+    }
+
+    /// True while any tool call's command is still typing out.
+    pub fn has_pending_tools(&self) -> bool {
+        self.inner.lock().unwrap().lines.iter().any(|l| l.tool.as_ref().is_some_and(|c| c.revealed < c.detail.chars().count()))
+    }
+
+    /// Reveal the next characters of every tool command still typing out, so
+    /// a run reads as it happens. Returns true if any row changed, so the
+    /// tick that called this knows to repaint.
+    pub fn advance_tools(&self) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let mut changed = false;
+        for line in g.lines.iter_mut() {
+            let Some(c) = line.tool.as_mut() else { continue };
+            let total = c.detail.chars().count();
+            if c.revealed >= total {
+                continue;
+            }
+            // An ordinary command types one character a frame; a very long
+            // one speeds up so it never outlasts [`TOOL_TYPE_FRAMES`].
+            let step = total.div_ceil(TOOL_TYPE_FRAMES).max(1);
+            c.revealed = (c.revealed + step).min(total);
+            changed = true;
+        }
+        if changed {
+            g.rev += 1;
+        }
+        changed
     }
 }
 
@@ -1397,7 +1436,14 @@ fn tool_entries(lines: &[LogLine], expanded: bool, width: usize) -> Vec<Entry> {
 fn tool_rows(c: &ToolCall, expanded: bool, width: usize) -> Vec<Entry> {
     let running = c.ok.is_none();
     let scope = if c.ok == Some(false) { Scope::ToolFail } else { Scope::Tool };
-    let (verb, target) = tool_verb(c);
+    let (verb, target_full) = tool_verb(c);
+    // The typing animation: only what `revealed` has seen of the command.
+    // A finished call keeps typing until the whole command has read out.
+    let target = if c.revealed < target_full.chars().count() {
+        target_full.chars().take(c.revealed).collect()
+    } else {
+        target_full
+    };
     let cells = ToolCells {
         verb,
         target: target.clone(),
@@ -3004,6 +3050,9 @@ impl Live {
         self.draw(prompt, None)?;
         self.last_tick = Instant::now();
         loop {
+            // Faster frames while a command is still typing out, so it reads
+            // at the same pace as during a turn.
+            let tick = if self.transcript.has_pending_tools() { TYPE_TICK } else { TICK };
             tokio::select! {
                 ev = self.next_event() => {
                     let Some(ev) = ev else { return Ok(PromptResult::Eof) };
@@ -3182,10 +3231,12 @@ impl Live {
                 // Idle prompt: no spinner is running, so repainting on every
                 // tick only burned CPU and made typing feel laggy in long
                 // sessions. Key/mouse/resize events already trigger a draw;
-                // a background status update (MCP health) repaints once.
-                _ = tokio::time::sleep(TICK) => {
+                // a background status update (MCP health) repaints once; a
+                // command still typing out repaints as it reads on.
+                _ = tokio::time::sleep(tick) => {
                     let rev = self.transcript.status_rev();
-                    if rev != self.drawn_status_rev {
+                    let typed = self.transcript.advance_tools();
+                    if rev != self.drawn_status_rev || typed {
                         self.drawn_status_rev = rev;
                         self.draw(prompt, None)?;
                     }
@@ -3323,7 +3374,7 @@ impl Live {
         self.stopping = false;
         let mut fut = Box::pin(turn(approver, cancel.clone(), steer.clone()));
         loop {
-            let tick = if self.transcript.has_pending() { TYPE_TICK } else { TICK };
+            let tick = if self.transcript.has_pending() || self.transcript.has_pending_tools() { TYPE_TICK } else { TICK };
             tokio::select! {
                 // The input box stays live while the turn runs: editing keys
                 // drive `qinput`, Enter queues a follow-up prompt, Ctrl+S
@@ -3420,12 +3471,15 @@ impl Live {
                 }
                 _ = tokio::time::sleep(tick) => {
                     self.transcript.advance();
+                    self.transcript.advance_tools();
                 }
             }
-            // Finish typing out the reply before handing back to the caller,
-            // unless the turn was interrupted (then return promptly).
+            // Finish typing out the reply and the commands still reading out
+            // before handing back to the caller, unless the turn was
+            // interrupted (then return promptly).
             if result.is_some()
-                && (!self.transcript.has_pending() || cancel.is_cancelled())
+                && ((!self.transcript.has_pending() && !self.transcript.has_pending_tools())
+                    || cancel.is_cancelled())
             {
                 self.transcript.set_busy(false);
                 // Anything queued with Ctrl+S that no round got to read is not
@@ -3495,7 +3549,11 @@ impl Live {
                         _ => {}
                     }
                 }
-                _ = tokio::time::sleep(TICK) => self.spinner += 1,
+                _ = tokio::time::sleep(TICK) => {
+                    self.spinner += 1;
+                    // A command from the previous step may still be typing out.
+                    self.transcript.advance_tools();
+                },
             }
             if ask.deadline.is_some_and(|(at, _)| Instant::now() >= at) {
                 // Nobody answered in time: the configured default wins.
@@ -3813,6 +3871,7 @@ mod tests {
         // A tool row flushes the rest first, so the reply stays above it.
         t.tool_started("bash", "ls");
         assert!(!t.has_pending());
+        while t.advance_tools() {}
         let rows: Vec<String> = t.snapshot(80, 5).rows.iter().map(|r| r.text.clone()).collect();
         assert_eq!(rows[0], "alpha beta gamma delta epsilon");
         assert_eq!(rows.last().unwrap(), "bash  ls  running");
@@ -4311,10 +4370,41 @@ mod elapsed_tests {
 
 
     #[test]
+    fn a_command_is_typed_out_over_frames_like_the_reply() {
+        let t = Transcript::new();
+        let cmd = "cd ~/Project/hx && git status";
+        t.tool_started("bash", cmd);
+        assert!(t.has_pending_tools(), "nothing has been read out yet");
+        let target = |t: &Transcript| t.snapshot(80, 9).rows.last().unwrap().tool.clone().unwrap().target;
+        assert_eq!(target(&t), "", "the first frame is still empty");
+        assert!(t.advance_tools());
+        assert_eq!(target(&t), "c", "one character a frame for an ordinary command");
+        // A finished call does not skip the rest: the typing reads on.
+        t.tool_finished("bash", true, "ok", "ok");
+        while t.advance_tools() {}
+        assert!(!t.has_pending_tools());
+        assert!(!t.advance_tools(), "nothing left to type");
+        assert_eq!(target(&t), cmd, "the row ends with the whole command");
+    }
+
+    #[test]
+    fn a_very_long_command_types_out_within_the_frame_cap() {
+        let t = Transcript::new();
+        let cmd = "x".repeat(1000);
+        t.tool_started("bash", &cmd);
+        let mut frames = 0;
+        while t.advance_tools() {
+            frames += 1;
+        }
+        assert_eq!(frames, TOOL_TYPE_FRAMES, "capped, not one char a frame: {frames}");
+    }
+
+    #[test]
     fn each_call_is_a_row_and_a_long_run_folds_its_oldest() {
         let t = Transcript::new();
         t.push("reply", Scope::Assistant);
         t.tool_started("read_file", "a.txt");
+        while t.advance_tools() {}
         let row = t.snapshot(80, 9).rows.last().unwrap().clone();
         assert!(row.running && row.text.contains("a.txt"));
         t.tool_finished("read_file", true, "x y", "x\ny\n");
@@ -4341,6 +4431,7 @@ mod elapsed_tests {
         let long: String = (0..100).map(|i| format!("line {i}\n")).collect();
         let cmd = "cd ~/Project/aswap && go test ./... 2>&1 | tail -20 ".repeat(3);
         t.tool_started("bash", &cmd);
+        while t.advance_tools() {}
         let joined: String = t.snapshot(70, 30).rows.iter().map(|r| r.text.clone()).collect();
         assert_eq!(joined.matches("tail -20").count(), 3, "a running command is never clipped");
         t.tool_finished("bash", true, "", &long);

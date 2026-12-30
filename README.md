@@ -194,10 +194,13 @@ a start screen: the armed permission, the state of each MCP server, and the
 last session you can resume.
 
 Every tool call is one row: what ran, on what, the result and the time. A
-running call shows its full command, wrapped. A run of more than five calls
-folds its oldest into `12 earlier steps`. Clicking a tool row, or pressing
-Cmd+O on macOS (Ctrl+O elsewhere), shows every call with its output (up to 40
-lines each); do it again to fold.
+running call shows its full command, wrapped, and the command types itself out
+one character per frame — it keeps reading out after the call finishes, so a
+run is visible as it happens (a very long command speeds up instead of taking
+more than a few seconds). A run of more than five calls folds its oldest into
+`12 earlier steps`. Clicking a tool row, or pressing Cmd+O on macOS (Ctrl+O
+elsewhere), shows every call with its output (up to 40 lines each); do it
+again to fold.
 
 An approval takes **one key**: `y` allows, `n` or Esc denies, Enter alone
 denies. File writes show their diff first, and a long command or diff scrolls
