@@ -104,6 +104,10 @@ enum Cmd {
         /// Reasoning level: off | low | medium | high | max
         #[arg(long, value_name = "LEVEL")]
         reasoning: Option<String>,
+        /// Print to the normal terminal (selectable, copyable, in scrollback)
+        /// instead of the full-screen UI. Also: HX_PLAIN=1
+        #[arg(long)]
+        plain: bool,
     },
     /// Check for and install the latest release from GitHub
     Update {
@@ -295,9 +299,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             let reasoning = parse_reasoning_flag(reasoning)?;
             cmd_run(cfg_arg, prompt.join(" "), session, model, reasoning, images, mode).await
         }
-        Cmd::Chat { resume, session, model, reasoning } => {
+        Cmd::Chat { resume, session, model, reasoning, plain } => {
             let reasoning = parse_reasoning_flag(reasoning)?;
-            cmd_chat(cfg_arg, resume.or(session), model, reasoning, mode).await
+            cmd_chat(cfg_arg, resume.or(session), model, reasoning, mode, plain).await
         }
         Cmd::Update { check, force } => update::run(check, force).await,
         Cmd::Serve { status: true, .. } => {
@@ -848,10 +852,11 @@ async fn cmd_chat(
     model: Option<String>,
     reasoning: Option<crate::reasoning::Level>,
     mode: Option<PermissionMode>,
+    plain: bool,
 ) -> Result<()> {
     let allow_shell = Config::load(cfg_arg)?.tools.allow_shell;
     let engine = load_engine(cfg_arg, allow_shell, mode)?;
-    repl::run(engine, session, model, reasoning, mode).await
+    repl::run(engine, session, model, reasoning, mode, plain).await
 }
 
 async fn cmd_serve(

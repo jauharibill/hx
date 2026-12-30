@@ -39,7 +39,10 @@ pub async fn run(
     model: Option<String>,
     cli_reasoning: Option<crate::reasoning::Level>,
     cli_mode: Option<PermissionMode>,
+    plain: bool,
 ) -> Result<()> {
+    let plain = plain
+        || std::env::var("HX_PLAIN").map(|v| !v.is_empty() && v != "0").unwrap_or(false);
     let (key, fresh) = match resume.as_deref() {
         Some(name) => {
             let name = name.trim();
@@ -108,7 +111,7 @@ pub async fn run(
         store.title(&repl0.key).ok().flatten()
     };
     let repl = Repl { title, ..repl0 };
-    let live = if std::io::stdout().is_terminal() {
+    let live = if std::io::stdout().is_terminal() && !plain {
         crate::herdr::install_icon();
         Some(
             crate::tui::Live::start(
@@ -2161,14 +2164,28 @@ impl Repl {
             }
             AgentEvent::ToolStart { name, detail } => {
                 transcript.finish_partial();
+                if piped {
+                    let d: String = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let d: String = d.chars().take(120).collect();
+                    println!();
+                    println!("{}", crate::tui::scope_prefix(Scope::Tool, &format!("→ {name}  {d}")));
+                }
                 transcript.tool_started(&name, &detail);
             }
             AgentEvent::ToolEnd { name, ok, preview, output } => {
                 transcript.finish_partial();
+                if piped {
+                    let mark = if ok { "✓" } else { "✗" };
+                    let scope = if ok { Scope::Tool } else { Scope::ToolFail };
+                    println!("{}", crate::tui::scope_prefix(scope, &format!("{mark} {name}  {preview}")));
+                }
                 transcript.tool_finished(&name, ok, &preview, &output);
             }
             AgentEvent::Warning(w) => {
                 transcript.finish_partial();
+                if piped {
+                    println!("{}", crate::tui::scope_prefix(Scope::Error, &w));
+                }
                 transcript.push(w, Scope::Error);
             }
             // Realtime context meter: the estimate grows while the answer and
