@@ -112,6 +112,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         args: "[plan|ask|yolo]",
         desc: "show or switch the permission (plan | ask | yolo)",
     },
+    SlashCommand {
+        name: "reasoning",
+        args: "[off|low|medium|high|max|default]",
+        desc: "show or set the reasoning (thinking) level for this session",
+    },
     SlashCommand { name: "sessions", args: "", desc: "list sessions and resume one" },
     SlashCommand { name: "session", args: "[name|rename <new>|delete [name]]", desc: "show, switch, rename or delete a session" },
     SlashCommand { name: "history", args: "[n|all]", desc: "show the stored history of this session" },

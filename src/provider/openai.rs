@@ -224,6 +224,9 @@ fn build_body(req: &Request, stream_usage: bool) -> Value {
     if stream_usage {
         body["stream_options"] = json!({"include_usage": true});
     }
+    if let Some((level, style)) = req.reasoning {
+        crate::reasoning::apply_openai(&mut body, style, level);
+    }
     if !req.tools.is_empty() {
         body["tools"] = json!(req
             .tools
@@ -257,6 +260,7 @@ mod tests {
             )],
             tools: Vec::new(),
             max_tokens: 100,
+            reasoning: None,
         };
         let v = build_body(&req, false);
         let msgs = v["messages"].as_array().unwrap();
@@ -276,6 +280,7 @@ mod tests {
             messages: vec![Message::user_text("plain")],
             tools: Vec::new(),
             max_tokens: 100,
+            reasoning: None,
         };
         let v = build_body(&req, false);
         assert_eq!(v["messages"][1]["content"], "plain");
@@ -292,6 +297,7 @@ mod tests {
             ],
             tools: spec(),
             max_tokens: 100,
+            reasoning: None,
         };
         let v = build_body(&req, false);
         let msgs = v["messages"].as_array().unwrap();
@@ -305,4 +311,20 @@ mod tests {
         assert_eq!(msgs[3]["tool_calls"][0]["function"]["name"], "bash");
         assert_eq!(v["tools"][0]["type"], "function");
     }
+
+    #[test]
+    fn build_body_carries_reasoning_for_the_detected_family() {
+        let req = Request {
+            model: "deepseek-v4-flash".into(),
+            system: "s".into(),
+            messages: vec![Message::user_text("hi")],
+            tools: vec![],
+            max_tokens: 100,
+            reasoning: Some((crate::reasoning::Level::High, crate::reasoning::Style::DeepSeek)),
+        };
+        let b = build_body(&req, false);
+        assert_eq!(b["thinking"]["type"], "enabled");
+        assert_eq!(b["reasoning_effort"], "high");
+    }
+
 }

@@ -99,6 +99,8 @@ pub struct Request {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
+    /// Reasoning level and its wire encoding; `None` sends nothing.
+    pub reasoning: Option<(crate::reasoning::Level, crate::reasoning::Style)>,
 }
 
 /// Rough token cost of one inline image (vision models bill roughly this).

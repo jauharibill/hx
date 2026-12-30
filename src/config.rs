@@ -14,6 +14,8 @@ base_url = "http://127.0.0.1:8787/v1"
 api_key = ""
 api_key_env = "HX_API_KEY"
 stream_usage = true                 # send stream_options.include_usage
+reasoning = ""                      # off | low | medium | high | max; empty = provider default
+reasoning_style = "auto"            # auto | openai | deepseek | qwen | zai | generic
 
 [limits]
 context_budget = 80000              # tokens; older tool output is pruned locally
@@ -169,6 +171,10 @@ pub struct ModelSection {
     pub api_key: String,
     pub api_key_env: String,
     pub stream_usage: bool,
+    /// Reasoning level: off | low | medium | high | max. Empty = provider default.
+    pub reasoning: String,
+    /// How the level is encoded on the wire; `auto` detects from the model id.
+    pub reasoning_style: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -180,6 +186,8 @@ pub struct Preset {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
+    pub reasoning: Option<String>,
+    pub reasoning_style: Option<String>,
 }
 
 /// Built-in provider names; `[model].provider` and `[[preset]].provider` may
@@ -495,6 +503,8 @@ impl Default for ModelSection {
             api_key: String::new(),
             api_key_env: "HX_API_KEY".into(),
             stream_usage: true,
+            reasoning: String::new(),
+            reasoning_style: String::new(),
         }
     }
 }
@@ -668,6 +678,8 @@ impl Config {
             api_key: self.model.api_key.clone(),
             api_key_env: self.model.api_key_env.clone(),
             stream_usage: self.model.stream_usage,
+            reasoning: crate::reasoning::parse_opt(&self.model.reasoning).map_err(|e| anyhow!("[model] {e}"))?,
+            reasoning_style: self.model.reasoning_style.clone(),
         };
         if let Some(want) = name {
             if let Some(p) = self.preset.iter().find(|p| p.name == want) {
@@ -693,6 +705,13 @@ impl Config {
                 }
                 if let Some(v) = &p.api_key_env {
                     base.api_key_env = v.clone();
+                }
+                if let Some(v) = &p.reasoning {
+                    base.reasoning =
+                        crate::reasoning::parse_opt(v).map_err(|e| anyhow!("preset `{}`: {e}", p.name))?;
+                }
+                if let Some(v) = &p.reasoning_style {
+                    base.reasoning_style = v.clone();
                 }
             } else if want.contains('/') || !want.is_empty() {
                 base.name = want.to_string();
@@ -786,6 +805,10 @@ pub struct ResolvedModel {
     pub api_key: String,
     pub api_key_env: String,
     pub stream_usage: bool,
+    /// Requested reasoning level; `None` sends nothing (provider default).
+    pub reasoning: Option<crate::reasoning::Level>,
+    /// Raw `reasoning_style` from the config (`auto`/empty = detect).
+    pub reasoning_style: String,
 }
 
 impl ResolvedModel {
@@ -842,6 +865,19 @@ impl ResolvedModel {
             "OPENAI_API_KEY".to_string()
         };
         std::env::var(env).unwrap_or_default()
+    }
+
+    /// The wire encoding used for this model's reasoning level.
+    pub fn reasoning_style(&self) -> crate::reasoning::Style {
+        crate::reasoning::Style::resolve(&self.reasoning_style, &self.model)
+    }
+
+    /// Short label like `high (deepseek)` or `default`.
+    pub fn reasoning_label(&self) -> String {
+        match self.reasoning {
+            Some(l) => format!("{l} ({})", self.reasoning_style().as_str()),
+            None => "default".into(),
+        }
     }
 
     pub fn describe(&self) -> String {
@@ -924,6 +960,9 @@ pub struct SessionSettings {
     /// Permission mode label: `plan` / `ask` / `yolo`.
     #[serde(default)]
     pub mode: String,
+    /// Reasoning level picked with `/reasoning` (empty = config default).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
 }
 
 impl SessionSettings {
@@ -934,6 +973,7 @@ impl SessionSettings {
             provider: model.provider.clone(),
             base_url: model.base_url.clone(),
             mode: mode.to_string(),
+            reasoning: model.reasoning.map(|l| l.to_string()).unwrap_or_default(),
         }
     }
 
@@ -961,6 +1001,9 @@ impl SessionSettings {
             base
         };
         base.api_key = base.key();
+        if let Ok(Some(l)) = crate::reasoning::parse_opt(&self.reasoning) {
+            base.reasoning = Some(l);
+        }
         Ok(base)
     }
 
@@ -1207,6 +1250,7 @@ enabled = false
             base_url: Some("http://other/v1".into()),
             api_key: None,
             api_key_env: Some("HX_TEST_PRESET_KEY".into()),
+            ..Default::default()
         });
         std::env::set_var("HX_TEST_PRESET_KEY", "preset-secret");
         let r = c.resolve(Some("other")).unwrap();
@@ -1295,6 +1339,7 @@ enabled = false
             base_url: Some("https://api.openai.com/v1".into()),
             api_key: None,
             api_key_env: Some("OPENAI_API_KEY".into()),
+            ..Default::default()
         });
         let path = std::env::temp_dir().join(format!("hx-save-{}.toml", uuid::Uuid::new_v4()));
         Config::save(&path, &c).unwrap();
@@ -1494,4 +1539,16 @@ base_url = "http://z"
         // removing a missing custom provider is rejected
         assert!(c.remove_custom_provider("ghost").is_err());
     }
+
+    #[test]
+    fn preset_reasoning_overrides_model_section() {
+        let mut c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        c.model.reasoning = "low".into();
+        c.preset.push(Preset { name: "deep".into(), reasoning: Some("max".into()), ..Default::default() });
+        assert_eq!(c.resolve(None).unwrap().reasoning, Some(crate::reasoning::Level::Low));
+        assert_eq!(c.resolve(Some("deep")).unwrap().reasoning, Some(crate::reasoning::Level::Max));
+        c.preset.push(Preset { name: "bad".into(), reasoning: Some("turbo".into()), ..Default::default() });
+        assert!(c.resolve(Some("bad")).is_err());
+    }
+
 }
