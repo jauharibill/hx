@@ -753,6 +753,21 @@ hx service install --channel telegram   # refresh after changing env vars or the
 hx service uninstall
 ```
 
+Without a service manager the same gateway can run in the background; the log
+goes to `~/.hx/logs/serve.log` and the pid/argv to `~/.hx/serve.daemon`:
+
+```sh
+hx serve daemon                         # start in background (foreground `hx serve` is unchanged)
+hx serve status                         # exit 1 when nothing is running
+hx serve restart                        # re-read config.toml: models, presets, providers, tokens
+hx serve stop
+```
+
+`hx serve restart` works for both: a service-managed gateway is kickstarted,
+a background one is restarted with the same argv. Env vars and the binary path
+are baked into the service file, so after changing those use
+`hx service install` instead.
+
 ## How it saves tokens & time
 
 - **Stable prompt prefix** — system prompt is fixed per workdir; tools come after system, history after tools. Anthropic gets explicit `cache_control` breakpoints (system, last tool, last message); OpenAI-compatible providers cache automatically. `hx stats` shows the cache hit rate.

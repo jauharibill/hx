@@ -231,6 +231,176 @@ pub fn uninstall() -> Result<bool> {
     Ok(false)
 }
 
+/// Where `hx serve daemon` records the background gateway (pid + argv),
+/// so `restart` can relaunch it with exactly the same arguments.
+fn daemon_state_path() -> PathBuf {
+    config::hx_dir().join("serve.daemon")
+}
+
+/// Serialise a daemon record: first line pid, then one argv entry per line.
+pub fn encode_daemon_state(pid: u32, argv: &[String]) -> String {
+    let mut s = format!("{pid}\n");
+    for a in argv {
+        s.push_str(a);
+        s.push('\n');
+    }
+    s
+}
+
+pub fn decode_daemon_state(text: &str) -> Option<(u32, Vec<String>)> {
+    let mut lines = text.lines();
+    let pid = lines.next()?.trim().parse().ok()?;
+    let argv: Vec<String> = lines.map(str::to_string).collect();
+    (!argv.is_empty()).then_some((pid, argv))
+}
+
+fn read_daemon_state() -> Option<(u32, Vec<String>)> {
+    decode_daemon_state(&std::fs::read_to_string(daemon_state_path()).ok()?)
+}
+
+/// Is the launchd/systemd service installed and loaded?
+fn service_loaded() -> bool {
+    if cfg!(target_os = "macos") {
+        return plist_path().exists()
+            && run("launchctl", &["print", &format!("gui/{}/{LABEL}", uid())]).is_ok_and(|o| o.status.success());
+    }
+    if cfg!(target_os = "linux") {
+        return unit_path().exists()
+            && run("systemctl", &["--user", "is-enabled", UNIT]).is_ok_and(|o| o.status.success());
+    }
+    false
+}
+
+fn alive(pid: u32) -> bool {
+    run("kill", &["-0", &pid.to_string()]).is_ok_and(|o| o.status.success())
+}
+
+/// SIGTERM, wait up to 5s, then SIGKILL.
+fn terminate(pid: u32) {
+    let p = pid.to_string();
+    let _ = run("kill", &["-TERM", &p]);
+    for _ in 0..50 {
+        if !alive(pid) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = run("kill", &["-KILL", &p]);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+}
+
+/// Spawn `argv` detached (own session/process group), output appended to the log.
+fn spawn_detached(argv: &[String]) -> Result<u32> {
+    let log = log_path();
+    std::fs::create_dir_all(log.parent().unwrap()).context("create ~/.hx/logs")?;
+    let out = std::fs::OpenOptions::new().create(true).append(true).open(&log)
+        .with_context(|| format!("open {}", log.display()))?;
+    let err = out.try_clone()?;
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn().with_context(|| format!("spawn {}", argv[0]))?;
+    let pid = child.id();
+    // Catch an immediate crash (bad config, missing token) instead of reporting success.
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    if !alive(pid) {
+        bail!("gateway exited right after start - see {}", log.display());
+    }
+    write_private(&daemon_state_path(), &encode_daemon_state(pid, argv))?;
+    Ok(pid)
+}
+
+/// `hx serve daemon`: run the gateway in the background.
+pub fn daemon(cfg_arg: Option<&Path>, channel: &str, extra: &[String]) -> Result<String> {
+    Config::load(cfg_arg).context("config is invalid; not starting")?;
+    if service_loaded() {
+        bail!("the gateway runs as a service ({status}); use `hx serve restart` instead", status = status());
+    }
+    if let Some(p) = serve_processes().first() {
+        bail!("a gateway is already running (pid {}) - use `hx serve restart`", p.pid);
+    }
+    let mut argv = serve_args(cfg_arg, channel)?;
+    // Global flags (--mode/--model) go after `serve --channel X`; clap accepts both.
+    argv.extend(extra.iter().cloned());
+    let pid = spawn_detached(&argv)?;
+    Ok(format!("gateway started in background (pid {pid})\nlog : {}", log_path().display()))
+}
+
+/// `hx serve stop`: stop the service-managed or background gateway.
+pub fn stop() -> Result<String> {
+    let mut lines = Vec::new();
+    if service_loaded() {
+        if cfg!(target_os = "macos") {
+            let _ = run("launchctl", &["bootout", &format!("gui/{}/{LABEL}", uid())]);
+            lines.push("service unloaded (starts again at next login; `hx service install` to load now)".to_string());
+        } else {
+            let _ = run("systemctl", &["--user", "stop", UNIT]);
+            lines.push("service stopped (starts again at next boot/login)".to_string());
+        }
+    }
+    for p in serve_processes() {
+        terminate(p.pid);
+        lines.push(format!("stopped pid {}", p.pid));
+    }
+    let _ = std::fs::remove_file(daemon_state_path());
+    if lines.is_empty() {
+        return Ok("no gateway running".into());
+    }
+    Ok(lines.join("\n"))
+}
+
+/// `hx serve restart`: restart the gateway so it re-reads config.toml
+/// (models, presets, providers, channels).
+/// Service-managed gateway: env vars / binary path are baked into the
+/// launchd plist or systemd unit at `hx service install` time — no CLI
+/// validation needed; just kick it.
+pub fn restart(_cfg_arg: Option<&Path>) -> Result<String> {
+    if service_loaded() {
+        if cfg!(target_os = "macos") {
+            let out = run("launchctl", &["kickstart", "-k", &format!("gui/{}/{LABEL}", uid())])?;
+            if !out.status.success() {
+                bail!("launchctl kickstart failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+        } else {
+            let out = run("systemctl", &["--user", "restart", UNIT])?;
+            if !out.status.success() {
+                bail!("systemctl restart failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        return Ok(format!(
+            "service restarted - {}\nnote: env vars/binary path are baked into the service file; after changing those run `hx service install`",
+            status()
+        ));
+    }
+    let procs = serve_processes();
+    if procs.is_empty() {
+        bail!("no gateway running - start one with `hx serve daemon`");
+    }
+    let state = read_daemon_state();
+    // Prefer the recorded argv (exact, survives spaces); fall back to ps args.
+    let argv: Vec<String> = match &state {
+        Some((pid, argv)) if procs.iter().any(|p| p.pid == *pid) => argv.clone(),
+        _ => procs[0].args.split_whitespace().map(str::to_string).collect(),
+    };
+    for p in &procs {
+        terminate(p.pid);
+    }
+    let pid = spawn_detached(&argv)?;
+    let mut msg = format!("gateway restarted in background (pid {pid})\nlog : {}", log_path().display());
+    if state.is_none() {
+        msg.push_str("\nnote: the old gateway was started by hand; it now runs in the background");
+    }
+    Ok(msg)
+}
+
 /// A running `hx serve` process found in the process table.
 #[derive(Debug, PartialEq)]
 pub struct ServeProc {
@@ -336,6 +506,15 @@ mod tests {
         let got = parse_serve_procs(ps, 4000);
         assert_eq!(got.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![2912, 3000]);
         assert_eq!(got[0].args, "/Users/b/.local/bin/hx serve --channel telegram");
+    }
+
+    #[test]
+    fn daemon_state_roundtrip() {
+        let argv = ["/opt/my hx", "serve", "--channel", "all"].map(String::from).to_vec();
+        let text = encode_daemon_state(42, &argv);
+        assert_eq!(decode_daemon_state(&text), Some((42, argv)));
+        assert_eq!(decode_daemon_state("x\n/opt/hx\n"), None);
+        assert_eq!(decode_daemon_state("7\n"), None);
     }
 
     #[test]

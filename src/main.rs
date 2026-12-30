@@ -126,6 +126,8 @@ enum Cmd {
         /// Show whether a gateway is running (service or manual) and exit; exit code 1 if not
         #[arg(long)]
         status: bool,
+        #[command(subcommand)]
+        action: Option<ServeAction>,
     },
     /// Run `hx serve` as a login/boot service (launchd on macOS, systemd on Linux)
     Service {
@@ -191,6 +193,24 @@ enum ServiceAction {
     },
     /// Stop the service and remove it
     Uninstall,
+}
+
+/// `hx serve` actions. Without one, `hx serve` runs the gateway in the foreground.
+#[derive(Clone, Debug, clap::Subcommand)]
+enum ServeAction {
+    /// Start the gateway in the background (log: ~/.hx/logs/serve.log)
+    Daemon {
+        #[arg(long, default_value = "all")]
+        channel: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Restart the running gateway so config changes (models, presets, tokens…) apply
+    Restart,
+    /// Stop the running gateway (service or background process)
+    Stop,
+    /// Show whether a gateway is running; exit code 1 if not
+    Status,
 }
 
 /// `hx providers` actions.
@@ -305,6 +325,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             cmd_chat(cfg_arg, resume.or(session), model, reasoning, mode, plain).await
         }
         Cmd::Update { check, force } => update::run(check, force).await,
+        Cmd::Serve { action: Some(action), .. } => cmd_serve_action(cfg_arg, action, mode),
         Cmd::Serve { status: true, .. } => {
             let (report, running) = service::status_report();
             println!("{report}");
@@ -316,6 +337,34 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Serve { channel, model, .. } => cmd_serve(cfg_arg, &channel, model, mode).await,
         Cmd::Service { action } => cmd_service(cfg_arg, action.unwrap_or(ServiceAction::Status)),
     }
+}
+
+fn cmd_serve_action(cfg_arg: Option<&std::path::Path>, action: ServeAction, mode: Option<PermissionMode>) -> Result<()> {
+    use clap::ValueEnum;
+    match action {
+        ServeAction::Status => {
+            let (report, running) = service::status_report();
+            println!("{report}");
+            if !running {
+                std::process::exit(1);
+            }
+        }
+        ServeAction::Daemon { channel, model } => {
+            let mut extra: Vec<String> = Vec::new();
+            if let Some(m) = mode {
+                extra.push("--mode".into());
+                extra.push(m.to_possible_value().map(|v| v.get_name().to_string()).unwrap_or_default());
+            }
+            if let Some(m) = model {
+                extra.push("--model".into());
+                extra.push(m);
+            }
+            println!("{}", service::daemon(cfg_arg, &channel, &extra)?);
+        }
+        ServeAction::Restart => println!("{}", service::restart(cfg_arg)?),
+        ServeAction::Stop => println!("{}", service::stop()?),
+    }
+    Ok(())
 }
 
 fn cmd_service(cfg_arg: Option<&std::path::Path>, action: ServiceAction) -> Result<()> {
