@@ -14,6 +14,7 @@ mod provider;
 mod reasoning;
 mod repl;
 mod session;
+mod service;
 mod setup;
 mod skills;
 mod tools;
@@ -116,6 +117,11 @@ enum Cmd {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Run `hx serve` as a login/boot service (launchd on macOS, systemd on Linux)
+    Service {
+        #[command(subcommand)]
+        action: Option<ServiceAction>,
+    },
     /// List configured models / presets
     Models,
     /// List discovered skills
@@ -161,6 +167,20 @@ enum Cmd {
     },
     /// Check config, provider reachability, and state
     Doctor,
+}
+
+/// `hx service` actions.
+#[derive(Clone, Debug, clap::Subcommand)]
+enum ServiceAction {
+    /// Show whether the gateway service is installed and running
+    Status,
+    /// Install (or refresh) the service and start it now
+    Install {
+        #[arg(long, default_value = "all")]
+        channel: String,
+    },
+    /// Stop the service and remove it
+    Uninstall,
 }
 
 /// `hx providers` actions.
@@ -276,7 +296,31 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Cmd::Update { check, force } => update::run(check, force).await,
         Cmd::Serve { channel, model } => cmd_serve(cfg_arg, &channel, model, mode).await,
+        Cmd::Service { action } => cmd_service(cfg_arg, action.unwrap_or(ServiceAction::Status)),
     }
+}
+
+fn cmd_service(cfg_arg: Option<&std::path::Path>, action: ServiceAction) -> Result<()> {
+    match action {
+        ServiceAction::Status => println!("service : {}", service::status()),
+        ServiceAction::Install { channel } => {
+            let cfg = Config::load(cfg_arg)?;
+            let svc = service::install(cfg_arg, &cfg, &channel)?;
+            println!("installed {}: {}", svc.kind, svc.file.display());
+            println!("log : {}", service::log_path().display());
+            if let Some(note) = svc.note {
+                println!("note: {note}");
+            }
+        }
+        ServiceAction::Uninstall => {
+            if service::uninstall()? {
+                println!("service stopped and removed");
+            } else {
+                println!("no service installed");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_reasoning_flag(raw: Option<String>) -> Result<Option<crate::reasoning::Level>> {
@@ -664,6 +708,7 @@ async fn cmd_doctor(cfg_arg: Option<&std::path::Path>) -> Result<()> {
     println!("guardrail: credentials + database writes/drops blocked unless explicitly requested");
     println!("telegram : {}", if cfg.telegram.enabled { "enabled" } else { "disabled" });
     println!("slack    : {}", if cfg.slack.enabled { "enabled" } else { "disabled" });
+    println!("service  : {}", service::status());
     println!("skills   : {}", if cfg.skills.enabled { "enabled" } else { "disabled" });
     let mcp_enabled = cfg.mcp.servers.iter().filter(|s| s.enabled).count();
     println!("mcp      : {} enabled server(s)", mcp_enabled);

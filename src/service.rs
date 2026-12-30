@@ -1,0 +1,294 @@
+//! `hx serve` as an OS service: a launchd LaunchAgent on macOS, a systemd
+//! user unit on Linux. Both start at boot/login and restart the gateway when
+//! it exits, so the Telegram/Slack bot survives a reboot.
+
+use crate::config::{self, Config};
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const LABEL: &str = "id.web.bill.helix.serve";
+const UNIT: &str = "hx-serve.service";
+
+pub fn log_path() -> PathBuf {
+    config::hx_dir().join("logs").join("serve.log")
+}
+
+/// What `install` did, for the setup summary.
+pub struct Installed {
+    pub kind: &'static str,
+    pub file: PathBuf,
+    pub note: Option<String>,
+}
+
+/// Env vars the gateway needs that a service manager will not inherit from
+/// the user's shell: PATH (tools, MCP servers) plus every key/token env var
+/// the config points at that is set right now.
+fn service_env(cfg: &Config) -> Vec<(String, String)> {
+    let mut names: Vec<String> = vec!["PATH".into(), "HX_CONFIG".into()];
+    names.push(cfg.model.api_key_env.clone());
+    names.extend(cfg.preset.iter().filter_map(|p| p.api_key_env.clone()));
+    names.extend(cfg.custom_providers.iter().map(|c| c.api_key_env.clone()));
+    names.push(cfg.telegram.bot_token_env.clone());
+    names.push(cfg.slack.bot_token_env.clone());
+    names.push(cfg.slack.app_token_env.clone());
+    names.extend(["HX_TELEGRAM_TOKEN", "HX_SLACK_BOT_TOKEN", "HX_SLACK_APP_TOKEN", "HX_API_KEY"].map(String::from));
+    let mut out: Vec<(String, String)> = Vec::new();
+    for n in names {
+        let n = n.trim().to_string();
+        if n.is_empty() || out.iter().any(|(k, _)| *k == n) {
+            continue;
+        }
+        if let Ok(v) = std::env::var(&n) {
+            if !v.is_empty() {
+                out.push((n, v));
+            }
+        }
+    }
+    out
+}
+
+fn serve_args(cfg_arg: Option<&Path>, channel: &str) -> Result<Vec<String>> {
+    let exe = std::env::current_exe().context("locate hx binary")?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let mut args = vec![exe.display().to_string()];
+    if let Some(p) = cfg_arg {
+        let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        args.push("--config".into());
+        args.push(p.display().to_string());
+    }
+    args.extend(["serve".into(), "--channel".into(), channel.into()]);
+    Ok(args)
+}
+
+fn write_private(path: &Path, body: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    std::fs::write(path, body).with_context(|| format!("write {}", path.display()))?;
+    // It can carry API keys from the environment.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn run(cmd: &str, args: &[&str]) -> Result<std::process::Output> {
+    Command::new(cmd).args(args).output().with_context(|| format!("run {cmd}"))
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+pub fn launchd_plist(args: &[String], env: &[(String, String)], log: &Path, workdir: &Path) -> String {
+    let mut s = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n",
+    );
+    s.push_str(&format!("  <key>Label</key><string>{LABEL}</string>\n"));
+    s.push_str("  <key>ProgramArguments</key>\n  <array>\n");
+    for a in args {
+        s.push_str(&format!("    <string>{}</string>\n", xml_escape(a)));
+    }
+    s.push_str("  </array>\n");
+    if !env.is_empty() {
+        s.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
+        for (k, v) in env {
+            s.push_str(&format!("    <key>{}</key><string>{}</string>\n", xml_escape(k), xml_escape(v)));
+        }
+        s.push_str("  </dict>\n");
+    }
+    let log = xml_escape(&log.display().to_string());
+    s.push_str(&format!("  <key>WorkingDirectory</key><string>{}</string>\n", xml_escape(&workdir.display().to_string())));
+    s.push_str("  <key>RunAtLoad</key><true/>\n");
+    s.push_str("  <key>KeepAlive</key><true/>\n");
+    // Back off a bad token instead of restarting it in a tight loop.
+    s.push_str("  <key>ThrottleInterval</key><integer>10</integer>\n");
+    s.push_str("  <key>ProcessType</key><string>Background</string>\n");
+    s.push_str(&format!("  <key>StandardOutPath</key><string>{log}</string>\n"));
+    s.push_str(&format!("  <key>StandardErrorPath</key><string>{log}</string>\n"));
+    s.push_str("</dict>\n</plist>\n");
+    s
+}
+
+fn systemd_quote(s: &str) -> String {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:=@+,".contains(c)) {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"))
+    }
+}
+
+pub fn systemd_unit(args: &[String], env: &[(String, String)], log: &Path, workdir: &Path) -> String {
+    let exec = args.iter().map(|a| systemd_quote(a)).collect::<Vec<_>>().join(" ");
+    let mut s = String::from(
+        "[Unit]\nDescription=Helix chat gateway (hx serve)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\n",
+    );
+    s.push_str(&format!("ExecStart={exec}\n"));
+    s.push_str(&format!("WorkingDirectory={}\n", systemd_quote(&workdir.display().to_string())));
+    for (k, v) in env {
+        s.push_str(&format!("Environment={}\n", systemd_quote(&format!("{k}={v}"))));
+    }
+    s.push_str("Restart=always\nRestartSec=10\n");
+    let log = log.display().to_string();
+    s.push_str(&format!("StandardOutput=append:{log}\nStandardError=append:{log}\n"));
+    s.push_str("\n[Install]\nWantedBy=default.target\n");
+    s
+}
+
+fn plist_path() -> PathBuf {
+    dirs::home_dir().unwrap_or_default().join("Library/LaunchAgents").join(format!("{LABEL}.plist"))
+}
+
+fn unit_path() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config")).join("systemd/user").join(UNIT)
+}
+
+fn uid() -> String {
+    run("id", &["-u"]).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+/// Install (or replace) the service and start it now.
+pub fn install(cfg_arg: Option<&Path>, cfg: &Config, channel: &str) -> Result<Installed> {
+    let args = serve_args(cfg_arg, channel)?;
+    let env = service_env(cfg);
+    let log = log_path();
+    std::fs::create_dir_all(log.parent().unwrap()).context("create ~/.hx/logs")?;
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let workdir = if cfg.tools.workdir.is_empty() { home } else { PathBuf::from(&cfg.tools.workdir) };
+
+    if cfg!(target_os = "macos") {
+        let path = plist_path();
+        write_private(&path, &launchd_plist(&args, &env, &log, &workdir))?;
+        let domain = format!("gui/{}", uid());
+        let target = format!("{domain}/{LABEL}");
+        // Replace a loaded copy so the new arguments/tokens apply.
+        let _ = run("launchctl", &["bootout", &target]);
+        let p = path.display().to_string();
+        let mut out = run("launchctl", &["bootstrap", &domain, &p])?;
+        if !out.status.success() {
+            // bootout is asynchronous; one retry covers the race.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            out = run("launchctl", &["bootstrap", &domain, &p])?;
+        }
+        if !out.status.success() {
+            bail!("launchctl bootstrap failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        return Ok(Installed { kind: "launchd LaunchAgent", file: path, note: None });
+    }
+
+    if cfg!(target_os = "linux") {
+        let path = unit_path();
+        write_private(&path, &systemd_unit(&args, &env, &log, &workdir))?;
+        for step in [&["--user", "daemon-reload"][..], &["--user", "enable", UNIT], &["--user", "restart", UNIT]] {
+            let out = run("systemctl", step)?;
+            if !out.status.success() {
+                bail!("systemctl {} failed: {}", step.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+            }
+        }
+        // Without lingering a user unit only runs while the user is logged in;
+        // with it, it starts at boot (a headless server).
+        let user = std::env::var("USER").unwrap_or_default();
+        let lingering = run("loginctl", &["show-user", &user, "--property=Linger"])
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("Linger=yes"))
+            .unwrap_or(false);
+        let note = if lingering || run("loginctl", &["enable-linger", &user]).map(|o| o.status.success()).unwrap_or(false) {
+            None
+        } else {
+            Some(format!("to start at boot without logging in, run: sudo loginctl enable-linger {user}"))
+        };
+        return Ok(Installed { kind: "systemd user service", file: path, note });
+    }
+
+    bail!("autostart is supported on macOS (launchd) and Linux (systemd)")
+}
+
+/// Stop the service and remove its file. Ok(false) when none was installed.
+pub fn uninstall() -> Result<bool> {
+    if cfg!(target_os = "macos") {
+        let path = plist_path();
+        let _ = run("launchctl", &["bootout", &format!("gui/{}/{LABEL}", uid())]);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if cfg!(target_os = "linux") {
+        let path = unit_path();
+        let _ = run("systemctl", &["--user", "disable", "--now", UNIT]);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+            let _ = run("systemctl", &["--user", "daemon-reload"]);
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    Ok(false)
+}
+
+/// One-line state for `hx service status` / `hx doctor`.
+pub fn status() -> String {
+    if cfg!(target_os = "macos") {
+        if !plist_path().exists() {
+            return "not installed".into();
+        }
+        let out = run("launchctl", &["print", &format!("gui/{}/{LABEL}", uid())]);
+        return match out {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let pid = text.lines().find_map(|l| l.trim().strip_prefix("pid = ").map(str::to_string));
+                match pid {
+                    Some(p) => format!("running (pid {p}) — {}", plist_path().display()),
+                    None => format!("installed, not running — {}", plist_path().display()),
+                }
+            }
+            _ => format!("installed, not loaded — {}", plist_path().display()),
+        };
+    }
+    if cfg!(target_os = "linux") {
+        if !unit_path().exists() {
+            return "not installed".into();
+        }
+        let active = run("systemctl", &["--user", "is-active", UNIT])
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        return format!("{active} — {}", unit_path().display());
+    }
+    "unsupported on this OS".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args() -> Vec<String> {
+        ["/opt/hx", "serve", "--channel", "telegram"].map(String::from).to_vec()
+    }
+
+    #[test]
+    fn plist_restarts_at_login_and_escapes_values() {
+        let env = vec![("HX_API_KEY".to_string(), "a&b<c".to_string())];
+        let p = launchd_plist(&args(), &env, Path::new("/h/.hx/logs/serve.log"), Path::new("/h"));
+        assert!(p.contains("<key>RunAtLoad</key><true/>"));
+        assert!(p.contains("<key>KeepAlive</key><true/>"));
+        assert!(p.contains("<string>--channel</string>\n    <string>telegram</string>"));
+        assert!(p.contains("<string>a&amp;b&lt;c</string>"));
+        assert!(p.contains(&format!("<string>{LABEL}</string>")));
+    }
+
+    #[test]
+    fn unit_restarts_and_quotes() {
+        let env = vec![("PATH".to_string(), "/usr/bin:/my dir".to_string())];
+        let u = systemd_unit(&args(), &env, Path::new("/h/.hx/logs/serve.log"), Path::new("/h"));
+        assert!(u.contains("ExecStart=/opt/hx serve --channel telegram\n"));
+        assert!(u.contains("Environment=\"PATH=/usr/bin:/my dir\"\n"));
+        assert!(u.contains("Restart=always"));
+        assert!(u.contains("WantedBy=default.target"));
+        assert_eq!(systemd_quote("50%"), "\"50%%\"");
+    }
+}
