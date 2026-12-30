@@ -316,6 +316,7 @@ pub async fn run_connect(
             base_url: if is_custom { None } else { Some(canonical.clone()) },
             api_key: if is_custom { None } else { Some(typed_key.clone().unwrap_or_default()) },
             api_key_env: if is_custom { None } else { Some(String::new()) },
+            ..Default::default()
         };
         match cfg.preset.iter_mut().find(|x| x.name == *preset) {
             Some(slot) => *slot = entry,
@@ -832,6 +833,7 @@ mod tests {
             base_url: Some("u".into()),
             api_key: Some("k".into()),
             api_key_env: Some(String::new()),
+            ..Default::default()
         });
         cfg.preset.push(Preset {
             name: "a".into(),
@@ -840,6 +842,7 @@ mod tests {
             base_url: Some("u".into()),
             api_key: Some("k".into()),
             api_key_env: Some(String::new()),
+            ..Default::default()
         });
         let cur = cfg.resolve(None).unwrap();
         let entries = model_entries(&cfg, &cur);

@@ -10,6 +10,7 @@ mod image;
 mod mcp;
 mod model;
 mod provider;
+mod reasoning;
 mod repl;
 mod session;
 mod setup;
@@ -78,6 +79,9 @@ enum Cmd {
         session: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Reasoning level: off | low | medium | high | max
+        #[arg(long, value_name = "LEVEL")]
+        reasoning: Option<String>,
         /// Attach an image file (png/jpeg/gif/webp); repeatable
         #[arg(long = "image", value_name = "PATH")]
         images: Vec<PathBuf>,
@@ -93,6 +97,9 @@ enum Cmd {
         session: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Reasoning level: off | low | medium | high | max
+        #[arg(long, value_name = "LEVEL")]
+        reasoning: Option<String>,
     },
     /// Check for and install the latest release from GitHub
     Update {
@@ -258,14 +265,23 @@ async fn async_main(cli: Cli) -> Result<()> {
         } => cmd_title(session, title, auto).await,
         Cmd::History { session, limit } => cmd_history(&session, limit),
         Cmd::Doctor => cmd_doctor(cfg_arg).await,
-        Cmd::Run { prompt, session, model, images } => {
-            cmd_run(cfg_arg, prompt.join(" "), session, model, images, mode).await
+        Cmd::Run { prompt, session, model, reasoning, images } => {
+            let reasoning = parse_reasoning_flag(reasoning)?;
+            cmd_run(cfg_arg, prompt.join(" "), session, model, reasoning, images, mode).await
         }
-        Cmd::Chat { resume, session, model } => {
-            cmd_chat(cfg_arg, resume.or(session), model, mode).await
+        Cmd::Chat { resume, session, model, reasoning } => {
+            let reasoning = parse_reasoning_flag(reasoning)?;
+            cmd_chat(cfg_arg, resume.or(session), model, reasoning, mode).await
         }
         Cmd::Update { check, force } => update::run(check, force).await,
         Cmd::Serve { channel, model } => cmd_serve(cfg_arg, &channel, model, mode).await,
+    }
+}
+
+fn parse_reasoning_flag(raw: Option<String>) -> Result<Option<crate::reasoning::Level>> {
+    match raw {
+        None => Ok(None),
+        Some(s) => s.parse().map(Some).map_err(|e: String| anyhow::anyhow!("--reasoning: {e}")),
     }
 }
 
@@ -678,6 +694,7 @@ async fn cmd_run(
     prompt: String,
     session: Option<String>,
     model: Option<String>,
+    reasoning: Option<crate::reasoning::Level>,
     image_paths: Vec<PathBuf>,
     mode: Option<PermissionMode>,
 ) -> Result<()> {
@@ -697,7 +714,8 @@ async fn cmd_run(
         let path = guard::resolve_path(&workdir, &raw.to_string_lossy());
         images.push(crate::image::load(&path, max_bytes)?);
     }
-    let engine = load_engine(cfg_arg, allow_shell, mode)?;
+    let mut engine = load_engine(cfg_arg, allow_shell, mode)?;
+    engine.reasoning_override = reasoning;
     let prompt = if prompt.trim().is_empty() {
         "Describe the attached image and act on what it shows.".to_string()
     } else {
@@ -769,11 +787,12 @@ async fn cmd_chat(
     cfg_arg: Option<&std::path::Path>,
     session: Option<String>,
     model: Option<String>,
+    reasoning: Option<crate::reasoning::Level>,
     mode: Option<PermissionMode>,
 ) -> Result<()> {
     let allow_shell = Config::load(cfg_arg)?.tools.allow_shell;
     let engine = load_engine(cfg_arg, allow_shell, mode)?;
-    repl::run(engine, session, model, mode).await
+    repl::run(engine, session, model, reasoning, mode).await
 }
 
 async fn cmd_serve(

@@ -20,6 +20,7 @@ pub struct Agent {
     guard_timeout: guard::ApprovalTimeout,
     max_steps: usize,
     max_tokens: u32,
+    reasoning: Option<(crate::reasoning::Level, crate::reasoning::Style)>,
     context_budget: usize,
     image_history_keep: usize,
     /// Summarise the history instead of dropping it when it grows too big.
@@ -134,6 +135,7 @@ impl Agent {
             guard_timeout: guard::ApprovalTimeout::default(),
             max_steps,
             max_tokens,
+            reasoning: None,
             context_budget,
             image_history_keep: 2,
             auto_compact: true,
@@ -150,6 +152,12 @@ impl Agent {
     pub fn with_cancel(mut self, cancel: Cancel) -> Self {
         self.cancel = cancel.clone();
         self.tools.set_cancel(cancel);
+        self
+    }
+
+    /// Ask the provider for this reasoning level on the main turn rounds.
+    pub fn with_reasoning(mut self, r: Option<(crate::reasoning::Level, crate::reasoning::Style)>) -> Self {
+        self.reasoning = r;
         self
     }
 
@@ -422,6 +430,7 @@ impl Agent {
             messages: vec![Message::user_text(transcript)],
             tools: Vec::new(),
             max_tokens: self.max_tokens.min(2048),
+            reasoning: None,
         };
         let mut stream = self.provider.stream(req);
         let mut buf = String::new();
@@ -465,6 +474,7 @@ impl Agent {
             messages: vec![Message::user_text(transcript)],
             tools: Vec::new(),
             max_tokens: 64,
+            reasoning: None,
         };
         let mut stream = self.provider.stream(req);
         let mut buf = String::new();
@@ -726,6 +736,7 @@ impl Agent {
             messages: repair_tool_pairs(history),
             tools: tool_specs,
             max_tokens: self.max_tokens,
+            reasoning: self.reasoning,
         };
         let mut stream = self.provider.stream(req);
         let mut assistant_parts: Vec<Part> = Vec::new();

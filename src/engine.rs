@@ -53,6 +53,8 @@ pub struct Engine {
     /// Path of the config file, when it came from disk (used by `/connect`).
     pub cfg_path: Option<PathBuf>,
     mode: PermissionMode,
+    /// `--reasoning` from the command line; beats the config on every turn.
+    pub reasoning_override: Option<crate::reasoning::Level>,
     providers: Mutex<HashMap<String, Arc<dyn Provider>>>,
     mcp: Arc<OnceCell<Arc<McpManager>>>,
 }
@@ -72,6 +74,7 @@ impl Engine {
             agents_files,
             cfg_path: None,
             mode,
+            reasoning_override: None,
             providers: Mutex::new(HashMap::new()),
             mcp: Arc::new(OnceCell::new()),
         }
@@ -253,6 +256,24 @@ impl Engine {
             .clone()
     }
 
+    /// Reasoning to request for this turn. Anthropic thinking needs signed
+    /// thinking blocks echoed back with tool results, which hx does not keep
+    /// yet, so it is skipped there with a warning.
+    fn reasoning_for(
+        &self,
+        resolved: &ResolvedModel,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Option<(crate::reasoning::Level, crate::reasoning::Style)> {
+        let level = resolved.reasoning?;
+        if resolved.provider == "anthropic" {
+            emit(AgentEvent::Warning(format!(
+                "reasoning `{level}` is not supported on the anthropic dialect yet; sending without it"
+            )));
+            return None;
+        }
+        Some((level, resolved.reasoning_style()))
+    }
+
     pub fn provider(&self, m: &ResolvedModel) -> Result<Arc<dyn Provider>> {
         let key = format!("{}|{}|{}|{}", m.provider, m.base_url, m.api_key, m.stream_usage);
         if let Some(p) = self.providers.lock().unwrap().get(&key) {
@@ -324,7 +345,10 @@ impl Engine {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         approver: Option<Approver>,
     ) -> Result<TurnOutcome> {
-        let resolved = self.cfg.resolve(model_name)?;
+        let mut resolved = self.cfg.resolve(model_name)?;
+        if self.reasoning_override.is_some() {
+            resolved.reasoning = self.reasoning_override;
+        }
         self.turn_resolved_inner(
             session_key,
             &resolved,
@@ -483,6 +507,7 @@ impl Engine {
         .with_mode(mode)
         .with_cancel(cancel)
         .with_steer(steer)
+        .with_reasoning(self.reasoning_for(resolved, emit))
         .with_guard_timeout(guard_timeout)
         .with_image_history_keep(self.cfg.limits.image_history_keep)
         .with_auto_compact(

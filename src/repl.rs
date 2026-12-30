@@ -37,6 +37,7 @@ pub async fn run(
     mut engine: Engine,
     resume: Option<String>,
     model: Option<String>,
+    cli_reasoning: Option<crate::reasoning::Level>,
     cli_mode: Option<PermissionMode>,
 ) -> Result<()> {
     let (key, fresh) = match resume.as_deref() {
@@ -64,13 +65,16 @@ pub async fn run(
     // a credential). A resumed session comes back exactly as it was left; an
     // explicit `--model` / `--mode` always wins over what was remembered.
     let stored = crate::config::load_session_settings(&key);
-    let current = match model.as_deref() {
+    let mut current = match model.as_deref() {
         Some(flag) => engine.cfg.resolve(Some(flag.trim()))?,
         None => match stored.as_ref().and_then(|s| s.resolve(&engine.cfg).ok()) {
             Some(r) => r,
             None => engine.cfg.resolve(None)?,
         },
     };
+    if cli_reasoning.is_some() {
+        current.reasoning = cli_reasoning;
+    }
     if cli_mode.is_none() {
         if let Some(m) = stored.as_ref().map(|s| s.mode.trim()).and_then(|m| m.parse().ok()) {
             engine.set_mode(m);
@@ -513,6 +517,7 @@ impl Repl {
             "connect" => self.connect_provider().await?,
             "providers" | "provider" => self.pick_provider().await?,
             "permissions" | "permission" => self.handle_permission(arg).await?,
+            "reasoning" | "think" | "effort" => self.handle_reasoning(arg),
             "sessions" => self.pick_session().await?,
             "session" => self.handle_session(arg).await?,
             "history" | "hist" => self.show_history(arg).await?,
@@ -745,6 +750,38 @@ impl Repl {
             Err(e) => self.say(format!("{e}")),
         }
         Ok(())
+    }
+
+    /// `/reasoning [off|low|medium|high|max|default]`.
+    fn handle_reasoning(&mut self, arg: &str) {
+        let arg = arg.trim();
+        let style = self.current.reasoning_style();
+        if arg.is_empty() {
+            self.say(format!("reasoning · {}", self.current.reasoning_label()));
+            let levels = style.levels().iter().map(|l| l.as_str()).collect::<Vec<_>>().join(" | ");
+            self.say(format!("levels for {} ({}): {levels} | default", self.current.model, style.as_str()));
+            if self.current.provider == "anthropic" {
+                self.say("note: not sent on the anthropic dialect yet");
+            }
+            return;
+        }
+        if matches!(arg, "default" | "reset" | "auto") {
+            self.current.reasoning = None;
+        } else {
+            match arg.parse::<crate::reasoning::Level>() {
+                Ok(l) => {
+                    if !style.levels().contains(&l) {
+                        self.say(format!("note: {} has no `{l}` level; it is rounded to the nearest one", style.as_str()));
+                    }
+                    self.current.reasoning = Some(l);
+                }
+                Err(e) => {
+                    self.say(e);
+                    return;
+                }
+            }
+        }
+        self.say(format!("reasoning → {}", self.current.reasoning_label()));
     }
 
     /// Apply a permission and report it.
@@ -1124,6 +1161,7 @@ impl Repl {
         self.say(format!("name     : {}", self.current.name));
         self.say(format!("api key  : {}", if self.current.api_key.is_empty() { "missing" } else { "set" }));
         self.say(format!("permission: {}", self.engine.mode()));
+        self.say(format!("reasoning: {}", self.current.reasoning_label()));
         self.say(format!("context  : {} ({}, limit {} tokens)", summary, fmt_count(used as i64), fmt_count(limit as i64)));
         self.say(format!("presets  : {}", self.engine.cfg.preset.len()));
     }
@@ -1144,6 +1182,10 @@ impl Repl {
         } else {
             self.current.with_model(arg)
         };
+        let mut next = next;
+        if next.reasoning.is_none() {
+            next.reasoning = self.current.reasoning;
+        }
         self.current = next;
         self.refresh_title();
         self.say(format!("model → {}", self.current.describe()));
