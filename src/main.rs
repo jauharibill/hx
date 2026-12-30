@@ -6,6 +6,7 @@ mod config;
 mod connect;
 mod engine;
 mod guard;
+mod herdr;
 mod image;
 mod mcp;
 mod model;

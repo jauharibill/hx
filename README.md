@@ -232,7 +232,11 @@ default — a single `ctrl+p  show keys` row sits at the bottom of the panel and
 `Ctrl+P` toggles the full list (`shift+tab` permission, `shift/alt+enter` newline,
 `pgup/pgdn` scroll, `cmd-o` (macOS) / `ctrl-o` or clicking a tool row expand/collapse tools, `ctrl-c` interrupt); it is
 dropped when the panel is too short. The terminal tab title is
-`⌬ HX | <session>` with no spinner — the terminal's own busy indicator covers that. The model updates live — switch with `/model` or `/connect` and the
+`⌬ HX | <session>` with no spinner — the terminal's own busy indicator covers that. In the [Herdr](https://herdr.dev) desktop app the tab and agent list
+also show the Helix logo: the glyph is built into the binary and, when
+`~/.config/herdr-app` (or `$HERDR_APP_HOME`) exists, `hx chat` writes it to
+`hx/helix.svg` there and adds an `hx-agent` entry to `programs.json` (an entry
+you already wrote is kept). The model updates live — switch with `/model` or `/connect` and the
 panel follows on the next frame. Below ~60 columns the panel is hidden so
 the transcript keeps the full width.
 
