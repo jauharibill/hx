@@ -31,19 +31,19 @@ pub async fn run(
             Ok(r) => match r.json().await {
                 Ok(v) => v,
                 Err(e) => {
-                    tracing::warn!("telegram: bad json: {e}");
+                    tracing::warn!("telegram: bad json: {}", scrub(&e.to_string(), &token));
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
             },
             Err(e) => {
-                tracing::warn!("telegram: getUpdates failed: {e}");
+                tracing::warn!("telegram: getUpdates failed: {}", scrub(&e.to_string(), &token));
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
         };
         if !body["ok"].as_bool().unwrap_or(false) {
-            tracing::warn!("telegram: api error: {}", body["description"].as_str().unwrap_or("unknown"));
+            tracing::warn!("telegram: api error: {}", scrub(body["description"].as_str().unwrap_or("unknown"), &token));
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         }
@@ -73,7 +73,7 @@ pub async fn run(
                 match download_image(&client, &base, &file_id, max_image_bytes).await {
                     Ok(part) => images.push(part),
                     Err(e) => {
-                        tracing::warn!("telegram: image download failed: {e:#}");
+                        tracing::warn!("telegram: image download failed: {}", scrub(&format!("{e:#}"), &token));
                         if text.is_empty() {
                             text = "(the attached image could not be downloaded)".into();
                         }
@@ -92,18 +92,28 @@ pub async fn run(
             let client = client.clone();
             let base = base.clone();
             let model = model.clone();
+            let token = token.clone();
             tokio::spawn(async move {
                 let _ = typing(&client, &base, chat_id).await;
                 let chunks = kit.handle_with_images(&key, model.as_deref(), &text, images).await;
                 for chunk in chunks {
                     if let Err(e) = send_message(&client, &base, chat_id, &chunk).await {
-                        tracing::warn!("telegram: send failed: {e:#}");
+                        tracing::warn!("telegram: send failed: {}", scrub(&format!("{e:#}"), &token));
                         break;
                     }
                 }
             });
         }
     }
+}
+
+/// Remove the bot secret from text bound for the log. Request errors carry the
+/// full URL (`.../bot<secret>/getUpdates`), which would leak it.
+fn scrub(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return text.to_string();
+    }
+    text.replace(secret, "<redacted>")
 }
 
 /// The telegram file id of an attached photo or image document.
@@ -184,6 +194,15 @@ async fn send_message(client: &reqwest::Client, base: &str, chat_id: i64, text: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_removes_the_secret_from_urls() {
+        let msg = "error sending request for url (https://api.telegram.org/bot123:ABCdef/getUpdates?timeout=30)";
+        let out = scrub(msg, "123:ABCdef");
+        assert!(!out.contains("ABCdef"));
+        assert!(out.contains("/bot<redacted>/getUpdates"));
+        assert_eq!(scrub("plain", ""), "plain");
+    }
 
     #[test]
     fn photo_file_id_picks_the_largest_photo() {
