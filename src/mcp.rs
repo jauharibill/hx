@@ -251,17 +251,23 @@ async fn connect_server(
                 if !schema.is_object() {
                     schema = json!({"type": "object", "properties": {}});
                 }
+                let variants = flatten_top_level_combinators(&mut schema);
                 let description = raw
                     .get("description")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let description = if description.is_empty() {
+                let mut description = if description.is_empty() {
                     format!("MCP tool `{raw_name}` from server `{name}`")
                 } else {
                     description
                 };
+                if variants > 1 {
+                    description.push_str(&format!(
+                        "\n\nInput accepts {variants} alternative shapes; supply only the fields of one of them."
+                    ));
+                }
                 let mut registered = registered_tool_name(&name, raw_name);
                 let ident = format!("{name}/{raw_name}");
                 if let Some(prev) = used.get(&registered) {
@@ -289,6 +295,87 @@ async fn connect_server(
         }
     }
     Ok((ServerHandle { name, transport, timeout }, tools))
+}
+
+/// Anthropic (and some OpenAI-compatible gateways) reject tool input schemas
+/// with `oneOf`/`anyOf`/`allOf` at the top level. Merge those branches into a
+/// single object schema: properties are unioned (first definition wins),
+/// `allOf` requirements are unioned, `anyOf`/`oneOf` keep only the fields every
+/// branch requires. Returns the number of alternative branches folded in
+/// (0 when the schema was already flat).
+fn flatten_top_level_combinators(schema: &mut Value) -> usize {
+    let Some(obj) = schema.as_object_mut() else {
+        return 0;
+    };
+    let mut properties = match obj.remove("properties") {
+        Some(Value::Object(p)) => p,
+        _ => serde_json::Map::new(),
+    };
+    let mut required: Vec<String> = obj
+        .remove("required")
+        .and_then(|r| serde_json::from_value(r).ok())
+        .unwrap_or_default();
+    let mut variants = 0;
+
+    if let Some(Value::Array(branches)) = obj.remove("allOf") {
+        for mut b in branches {
+            flatten_top_level_combinators(&mut b);
+            let (props, req) = branch_parts(&b);
+            merge_props(&mut properties, props);
+            for r in req {
+                if !required.contains(&r) {
+                    required.push(r);
+                }
+            }
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        let Some(Value::Array(branches)) = obj.remove(key) else {
+            continue;
+        };
+        let mut common: Option<Vec<String>> = None;
+        for mut b in branches {
+            let nested = flatten_top_level_combinators(&mut b);
+            variants += nested.max(1);
+            let (props, req) = branch_parts(&b);
+            merge_props(&mut properties, props);
+            common = Some(match common {
+                None => req,
+                Some(c) => c.into_iter().filter(|r| req.contains(r)).collect(),
+            });
+        }
+        for r in common.unwrap_or_default() {
+            if !required.contains(&r) {
+                required.push(r);
+            }
+        }
+    }
+
+    obj.insert("type".into(), json!("object"));
+    obj.insert("properties".into(), Value::Object(properties));
+    if !required.is_empty() {
+        obj.insert("required".into(), json!(required));
+    }
+    variants
+}
+
+fn branch_parts(b: &Value) -> (serde_json::Map<String, Value>, Vec<String>) {
+    let props = b
+        .get("properties")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let req = b
+        .get("required")
+        .and_then(|r| serde_json::from_value(r.clone()).ok())
+        .unwrap_or_default();
+    (props, req)
+}
+
+fn merge_props(into: &mut serde_json::Map<String, Value>, from: serde_json::Map<String, Value>) {
+    for (k, v) in from {
+        into.entry(k).or_insert(v);
+    }
 }
 
 fn transport_kind(cfg: &McpServerConfig) -> &str {
@@ -983,6 +1070,46 @@ impl SseParser {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn top_level_any_of_is_flattened() {
+        let mut s = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "anyOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}, "shared": {"type": "integer"}}, "required": ["a", "shared"]},
+                {"type": "object", "properties": {"b": {"type": "string"}, "shared": {"type": "number"}}, "required": ["b", "shared"]}
+            ]
+        });
+        assert_eq!(flatten_top_level_combinators(&mut s), 2);
+        assert!(s.get("anyOf").is_none());
+        assert_eq!(s["type"], "object");
+        assert_eq!(s["properties"]["a"]["type"], "string");
+        assert_eq!(s["properties"]["b"]["type"], "string");
+        assert_eq!(s["properties"]["shared"]["type"], "integer");
+        assert_eq!(s["required"], json!(["shared"]));
+        assert_eq!(s["$schema"], "http://json-schema.org/draft-07/schema#");
+    }
+
+    #[test]
+    fn top_level_all_of_unions_required() {
+        let mut s = json!({
+            "allOf": [
+                {"properties": {"a": {"type": "string"}}, "required": ["a"]},
+                {"properties": {"b": {"type": "string"}}, "required": ["b"]}
+            ]
+        });
+        assert_eq!(flatten_top_level_combinators(&mut s), 0);
+        assert!(s.get("allOf").is_none());
+        assert_eq!(s["required"], json!(["a", "b"]));
+    }
+
+    #[test]
+    fn flat_schema_is_untouched() {
+        let orig = json!({"type": "object", "properties": {"x": {"anyOf": [{"type": "string"}, {"type": "null"}]}}, "required": ["x"]});
+        let mut s = orig.clone();
+        assert_eq!(flatten_top_level_combinators(&mut s), 0);
+        assert_eq!(s, orig);
+    }
 
     #[test]
     fn tool_name_is_sanitized_and_bounded() {
