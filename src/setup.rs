@@ -88,22 +88,164 @@ async fn run_sections(cfg_arg: Option<&Path>, sections: Vec<Section>, force: boo
     println!("saved {}", path.display());
     if has_provider && !has_channels {
         println!("next: `hx doctor` then `hx run \"say hi\"`");
-    } else {
-        let hint = if cfg.telegram.enabled && cfg.slack.enabled {
-            "all"
-        } else if cfg.slack.enabled {
-            "slack"
-        } else {
-            "telegram"
-        };
-        println!("next: `hx doctor`, then `hx serve --channel {hint}`");
-        if cfg.guardrails.mode == crate::guard::PermissionMode::Permission {
-            println!("note: `hx serve` has no interactive approval prompt; the `ask` permission denies tool asks.");
-            println!("      use `hx --mode plan serve ...` (read-only) or `hx --mode yolo serve ...` (tools allowed).");
+        return Ok(());
+    }
+    // Serve exactly the channels this run set up, so a half-configured
+    // channel elsewhere in the file cannot take the gateway down.
+    let channel = serve_channel(&sections);
+    if cfg.guardrails.mode == crate::guard::PermissionMode::Permission {
+        println!("note: `hx serve` has no interactive approval prompt; the `ask` permission denies tool asks.");
+        println!("      set `[guardrails] mode` to `plan` (read-only) or `yolo` (tools allowed) for channels.");
+    }
+    // A gateway an earlier setup started by hand would poll the same bot.
+    stop_detached_serve().await;
+    match crate::service::install(cfg_arg, &cfg, channel) {
+        Ok(svc) => {
+            println!("started: `hx serve --channel {channel}` as a {} (starts at login/boot, restarts if it exits)", svc.kind);
+            println!("service: {}", svc.file.display());
+            println!("log    : {}", crate::service::log_path().display());
+            println!("stop   : `hx service uninstall`");
+            if let Some(note) = svc.note {
+                println!("note   : {note}");
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            println!("status : {}", crate::service::status());
+            return Ok(());
+        }
+        Err(e) => println!("could not install the autostart service: {e:#}"),
+    }
+    match start_background_serve(cfg_arg, channel).await {
+        Ok(started) => {
+            println!("{}: `hx serve --channel {channel}` (pid {}, not restarted after reboot)", started.verb, started.pid);
+            println!("log : {}", started.log.display());
+            println!("stop: kill {}", started.pid);
+        }
+        Err(e) => {
+            println!("could not start the gateway in the background: {e:#}");
+            println!("run it yourself: `hx serve --channel {channel}`");
         }
     }
     Ok(())
 }
+
+/// Stop a gateway an earlier setup spawned directly (pid in ~/.hx/serve.pid).
+async fn stop_detached_serve() {
+    let pid_path = serve_pid_path();
+    if let Some(old) = std::fs::read_to_string(&pid_path).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+        if process_alive(old) {
+            terminate(old);
+            for _ in 0..30 {
+                if !process_alive(old) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&pid_path);
+}
+
+fn serve_channel(sections: &[Section]) -> &'static str {
+    let tg = sections.contains(&Section::Telegram);
+    let slack = sections.contains(&Section::Slack);
+    match (tg, slack) {
+        (true, true) => "all",
+        (false, true) => "slack",
+        _ => "telegram",
+    }
+}
+
+struct Started {
+    pid: u32,
+    log: std::path::PathBuf,
+    verb: &'static str,
+}
+
+fn serve_pid_path() -> std::path::PathBuf {
+    config::hx_dir().join("serve.pid")
+}
+
+/// Start `hx serve --channel <channel>` detached from this terminal, replacing
+/// a gateway an earlier setup started so it picks up the new tokens.
+async fn start_background_serve(cfg_arg: Option<&Path>, channel: &str) -> Result<Started> {
+    let dir = config::hx_dir();
+    std::fs::create_dir_all(dir.join("logs")).context("create ~/.hx/logs")?;
+    let log = dir.join("logs").join("serve.log");
+    let pid_path = serve_pid_path();
+
+    let mut verb = "started";
+    if let Some(old) = std::fs::read_to_string(&pid_path).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+        if process_alive(old) {
+            terminate(old);
+            for _ in 0..30 {
+                if !process_alive(old) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            verb = "restarted";
+        }
+    }
+
+    let exe = std::env::current_exe().context("locate hx binary")?;
+    let out = std::fs::OpenOptions::new().create(true).append(true).open(&log).context("open serve log")?;
+    let err = out.try_clone()?;
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(p) = cfg_arg {
+        cmd.arg("--config").arg(p);
+    }
+    cmd.args(["serve", "--channel", channel])
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group: ctrl-c in this terminal must not reach the gateway.
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().context("spawn hx serve")?;
+    let pid = child.id();
+
+    // A bad token or config fails fast; report it instead of a dead pid.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if let Some(status) = child.try_wait()? {
+        let _ = std::fs::remove_file(&pid_path);
+        let tail = std::fs::read_to_string(&log).unwrap_or_default();
+        let tail: Vec<&str> = tail.lines().rev().take(5).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        bail!("hx serve exited ({status}):\n{}", tail.join("\n"));
+    }
+    std::fs::write(&pid_path, pid.to_string()).context("write serve.pid")?;
+    Ok(Started { pid, log, verb })
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    pid > 0 && pid <= i32::MAX as u32 && unsafe { kill(pid as i32, 0) } == 0
+}
+
+#[cfg(unix)]
+fn terminate(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        unsafe {
+            kill(pid as i32, 15);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+fn terminate(_pid: u32) {}
 
 fn choose_setup_target() -> Result<Option<SetupTarget>> {
     println!("hx setup — Telegram / Slack channel setup\n");
@@ -856,6 +998,13 @@ mod tests {
         assert!(is_http_url("https://api.openai.com/v1"));
         assert!(!is_http_url("api.openai.com"));
         assert!(!is_http_url(""));
+    }
+
+    #[test]
+    fn serve_targets_only_the_channels_just_set_up() {
+        assert_eq!(serve_channel(&[Section::Telegram]), "telegram");
+        assert_eq!(serve_channel(&[Section::Slack]), "slack");
+        assert_eq!(serve_channel(&[Section::Telegram, Section::Slack]), "all");
     }
 
     #[test]

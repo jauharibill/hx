@@ -109,6 +109,7 @@ pub async fn run(
     };
     let repl = Repl { title, ..repl0 };
     let live = if std::io::stdout().is_terminal() {
+        crate::herdr::install_icon();
         Some(
             crate::tui::Live::start(
                 repl.transcript.clone(),

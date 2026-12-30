@@ -232,7 +232,11 @@ default — a single `ctrl+p  show keys` row sits at the bottom of the panel and
 `Ctrl+P` toggles the full list (`shift+tab` permission, `shift/alt+enter` newline,
 `pgup/pgdn` scroll, `cmd-o` (macOS) / `ctrl-o` or clicking a tool row expand/collapse tools, `ctrl-c` interrupt); it is
 dropped when the panel is too short. The terminal tab title is
-`⌬ HX | <session>` with no spinner — the terminal's own busy indicator covers that. The model updates live — switch with `/model` or `/connect` and the
+`⌬ HX | <session>` with no spinner — the terminal's own busy indicator covers that. In the [Herdr](https://herdr.dev) desktop app the tab and agent list
+also show the Helix logo: the glyph is built into the binary and, when
+`~/.config/herdr-app` (or `$HERDR_APP_HOME`) exists, `hx chat` writes it to
+`hx/helix.svg` there and adds an `hx-agent` entry to `programs.json` (an entry
+you already wrote is kept). The model updates live — switch with `/model` or `/connect` and the
 panel follows on the next frame. Below ~60 columns the panel is hidden so
 the transcript keeps the full width.
 
@@ -692,6 +696,10 @@ Manual setup:
    ```
 3. `export HX_TELEGRAM_TOKEN=...` and run `hx serve --channel telegram`.
 
+`hx setup telegram` (or `slack`) does steps 2–3 for you: after saving it installs
+`hx serve --channel <what you set up>` as a login/boot service (see
+[Autostart](#autostart)); running setup again refreshes it.
+
 Uses Bot API long polling (`getUpdates`), no public IP/webhook needed. Each chat is its own session; replies are chunked at 4000 chars. Shell tool is disabled in serve mode unless `tools.allow_shell_in_serve = true`.
 
 ### Slack (Socket Mode)
@@ -713,24 +721,24 @@ Uses Bot API long polling (`getUpdates`), no public IP/webhook needed. Each chat
 
 DMs get their own session; channel threads share a session per thread and replies go in-thread. Messages from bots are ignored; duplicate events are de-duplicated.
 
-### Autostart (macOS launchd example)
+### Autostart
+
+`hx setup telegram|slack|channels` installs the gateway as a service right
+after saving, so it starts at login/boot and restarts if it exits:
+
+- macOS: LaunchAgent `~/Library/LaunchAgents/id.web.bill.helix.serve.plist`
+  (`RunAtLoad`, `KeepAlive`, 10 s throttle).
+- Linux: systemd user unit `~/.config/systemd/user/hx-serve.service`
+  (`Restart=always`); `loginctl enable-linger` is tried so it also runs at
+  boot without a login.
+
+Env vars the config points at (API key / token envs, `PATH`) are copied into
+the service file, which is written `0600`. Log: `~/.hx/logs/serve.log`.
 
 ```sh
-cat > ~/Library/LaunchAgents/com.bill.hx.serve.plist <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>com.bill.hx.serve</string>
-  <key>ProgramArguments</key><array><string>/Users/bill/.local/bin/hx</string><string>serve</string></array>
-  <key>EnvironmentVariables</key><dict>
-    <key>HX_TELEGRAM_TOKEN</key><string>...</string>
-  </dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardErrorPath</key><string>/tmp/hx-serve.err.log</string>
-</dict></plist>
-PLIST
-launchctl load ~/Library/LaunchAgents/com.bill.hx.serve.plist
+hx service status                       # also shown by `hx doctor`
+hx service install --channel telegram   # refresh after changing env vars or the binary
+hx service uninstall
 ```
 
 ## How it saves tokens & time
