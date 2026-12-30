@@ -2858,6 +2858,20 @@ pub struct Live {
     log_rows: Vec<Row>,
     /// Width of the log box (the area left of the status panel).
     log_w: usize,
+    /// Geometry of the last frame. A frame with the same geometry overwrites
+    /// every cell in place instead of clearing the screen first: terminals
+    /// without synchronized-update support (Terminal.app, Herdr) otherwise
+    /// show the blank screen for a moment on every streamed frame.
+    last_geometry: Option<FrameGeometry>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FrameGeometry {
+    cols: usize,
+    rows: usize,
+    box_h: usize,
+    approval_rows: usize,
+    below_h: usize,
 }
 
 impl Live {
@@ -2882,6 +2896,7 @@ impl Live {
             turn_steer: crate::cancel::Steer::default(),
             log_rows: Vec::new(),
             log_w: 0,
+            last_geometry: None,
         })
     }
 
@@ -3202,7 +3217,20 @@ impl Live {
         let inner_w = main_w.saturating_sub(2);
         let inner_h = box_h.saturating_sub(2);
 
-        queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+        // Every region below paints its full width, so a frame with the same
+        // layout simply overwrites the previous one. Clearing first is only
+        // needed when the layout moved (resize, popup, input growth) or an
+        // approval box (unpadded text) is shown.
+        let below_h = self.completion_popup_h()
+            + self.picker_popup_h(rows)
+            + strip_h
+            + input_h
+            + 2 * in_pad;
+        let geometry = FrameGeometry { cols, rows, box_h, approval_rows: approval_lines.len(), below_h };
+        if approval.is_some() || self.last_geometry != Some(geometry) {
+            queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+        }
+        self.last_geometry = Some(geometry);
 
         // ---- log box (the session title lives in the terminal tab now)
         // One box, no label column: every scope is already told apart by its
@@ -3401,8 +3429,11 @@ impl Live {
 
         // ---- waiting strip: what Enter / Ctrl+S typed during this turn will do.
         if !strip.is_empty() {
-            queue!(out, MoveTo(0, y), Clear(ClearType::CurrentLine))?;
-            queue!(out, MoveTo(1, y), Print(self.sgr("1;35", &strip)))?;
+            // Pad to the main column instead of clearing the line, which
+            // would also wipe the status panel painted above.
+            let strip_w = display_width(&strip);
+            queue!(out, MoveTo(0, y), Print(" "), Print(self.sgr("1;35", &strip)))?;
+            queue!(out, Print(" ".repeat(main_w.saturating_sub(strip_w + 1))))?;
             y += 1;
         }
 
