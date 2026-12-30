@@ -1,3 +1,4 @@
+pub mod commands;
 pub mod slack;
 pub mod telegram;
 
@@ -27,6 +28,11 @@ impl KeyLocks {
             .clone();
         arc.lock_owned().await
     }
+
+    /// True while someone holds the lock for `key`.
+    pub fn is_busy(&self, key: &str) -> bool {
+        self.map.lock().unwrap().get(key).is_some_and(|l| l.try_lock().is_err())
+    }
 }
 
 impl Default for KeyLocks {
@@ -43,6 +49,8 @@ pub struct ChannelKit {
     pub locks: Arc<KeyLocks>,
     /// `Engine::fingerprint` at the last (re)load.
     stamp: std::sync::Mutex<u64>,
+    /// Open button menus of messaging chats.
+    pickers: commands::Pickers,
 }
 
 impl ChannelKit {
@@ -52,6 +60,7 @@ impl ChannelKit {
             engine: tokio::sync::RwLock::new(engine),
             locks: Arc::new(KeyLocks::new()),
             stamp: std::sync::Mutex::new(stamp),
+            pickers: Default::default(),
         }
     }
 
@@ -149,31 +158,36 @@ impl ChannelKit {
                 }
             })
             .await;
-        let reply = match outcome {
-            Ok(o) => {
-                let mut r = reply.trim().to_string();
-                if r.is_empty() {
-                    r = "(empty reply)".into();
-                }
-                let u = &o.usage;
-                let cache_pct = if u.input == 0 { 0.0 } else { u.cache_read as f64 / u.input as f64 * 100.0 };
-                r.push_str(&format!(
-                    "\n\n· {}s · {} steps · in {}/out {} tokens · cache {:.0}%",
-                    o.elapsed.as_secs_f32().max(0.1),
-                    o.steps,
-                    u.input,
-                    u.output,
-                    cache_pct
-                ));
-                if o.step_limit_hit {
-                    r.push_str("\n\n[hx] step limit reached — the job may be unfinished. Reply \"lanjut\" to continue.");
-                }
-                r
-            }
-            Err(e) => format!("hx error: {e:#}"),
-        };
-        chunk_text(&reply, 4000)
+        render_turn(&reply, outcome)
     }
+}
+
+/// Reply chunks for a finished turn: the text plus a usage footer.
+fn render_turn(reply: &str, outcome: anyhow::Result<crate::agent::TurnOutcome>) -> Vec<String> {
+    let reply = match outcome {
+        Ok(o) => {
+            let mut r = reply.trim().to_string();
+            if r.is_empty() {
+                r = "(empty reply)".into();
+            }
+            let u = &o.usage;
+            let cache_pct = if u.input == 0 { 0.0 } else { u.cache_read as f64 / u.input as f64 * 100.0 };
+            r.push_str(&format!(
+                "\n\n· {}s · {} steps · in {}/out {} tokens · cache {:.0}%",
+                o.elapsed.as_secs_f32().max(0.1),
+                o.steps,
+                u.input,
+                u.output,
+                cache_pct
+            ));
+            if o.step_limit_hit {
+                r.push_str("\n\n[hx] step limit reached — the job may be unfinished. Reply \"lanjut\" to continue.");
+            }
+            r
+        }
+        Err(e) => format!("hx error: {e:#}"),
+    };
+    chunk_text(&reply, 4000)
 }
 
 pub fn chunk_text(s: &str, size: usize) -> Vec<String> {

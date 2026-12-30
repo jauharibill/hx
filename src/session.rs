@@ -43,6 +43,12 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     })
 }
 
+/// Whether a session key belongs to a chat: `tg:42` itself or `tg:42:<name>`,
+/// never `tg:421`.
+pub fn in_chat(chat: &str, key: &str) -> bool {
+    key.strip_prefix(chat).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
+
 pub fn clip_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -90,6 +96,10 @@ impl Store {
                 ts INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, id);
+            CREATE TABLE IF NOT EXISTS chat_active (
+                chat TEXT PRIMARY KEY,
+                key TEXT NOT NULL
+            );
             "#,
         )?;
         // `title` was added after the first releases: older databases get the
@@ -314,6 +324,28 @@ impl Store {
             .flatten())
     }
 
+    /// The session a messaging chat is on. `chat` (e.g. `tg:42`) is itself the
+    /// key of its first session, used until the chat switches to another one.
+    pub fn active_key(&self, chat: &str) -> Result<String> {
+        Ok(self
+            .conn
+            .query_row("SELECT key FROM chat_active WHERE chat = ?1", params![chat], |r| r.get(0))
+            .optional()?
+            // `hx chat` can rename the session out of this chat.
+            .filter(|key: &String| in_chat(chat, key))
+            .unwrap_or_else(|| chat.to_string()))
+    }
+
+    pub fn set_active_key(&mut self, chat: &str, key: &str) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO chat_active (chat, key) VALUES (?1, ?2)", params![chat, key])?;
+        Ok(())
+    }
+
+    /// Sessions belonging to one messaging chat, newest first.
+    pub fn list_chat(&self, chat: &str) -> Result<Vec<SessionRow>> {
+        Ok(self.list()?.into_iter().filter(|r| in_chat(chat, &r.key)).collect())
+    }
+
     /// Rename a session key. Refuses to overwrite an existing key.
     pub fn rename(&mut self, from_key: &str, to_key: &str) -> Result<()> {
         if from_key == to_key {
@@ -325,10 +357,10 @@ impl Store {
         if self.exists(to_key)? {
             anyhow::bail!("session `{to_key}` already exists");
         }
-        self.conn.execute(
-            "UPDATE sessions SET key = ?1, updated = ?2 WHERE id = ?3",
-            params![to_key, now_ts(), row.id],
-        )?;
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE sessions SET key = ?1, updated = ?2 WHERE id = ?3", params![to_key, now_ts(), row.id])?;
+        tx.execute("UPDATE chat_active SET key = ?1 WHERE key = ?2", params![to_key, from_key])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -340,6 +372,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM messages WHERE session_id = ?1", params![row.id])?;
         tx.execute("DELETE FROM sessions WHERE id = ?1", params![row.id])?;
+        tx.execute("DELETE FROM chat_active WHERE key = ?1", params![key])?;
         tx.commit()?;
         Ok(true)
     }
@@ -547,6 +580,24 @@ mod tests {
         assert_eq!(store.resolve_key("tg:42").unwrap(), "tg:42");
         assert_eq!(store.resolve_key("nope").unwrap(), "nope");
         drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn active_session_follows_rename_and_delete() {
+        let db = std::env::temp_dir().join(format!("hx-session-{}.db", uuid::Uuid::new_v4()));
+        let mut store = Store::open(&db).unwrap();
+        assert_eq!(store.active_key("tg:1").unwrap(), "tg:1");
+        store.session_id("tg:1:a", "m").unwrap();
+        store.set_active_key("tg:1", "tg:1:a").unwrap();
+        store.rename("tg:1:a", "tg:1:b").unwrap();
+        assert_eq!(store.active_key("tg:1").unwrap(), "tg:1:b");
+        store.delete("tg:1:b").unwrap();
+        assert_eq!(store.active_key("tg:1").unwrap(), "tg:1");
+        store.session_id("tg:1:c", "m").unwrap();
+        store.set_active_key("tg:1", "tg:1:c").unwrap();
+        store.rename("tg:1:c", "cli:c").unwrap();
+        assert_eq!(store.active_key("tg:1").unwrap(), "tg:1", "never a session outside the chat");
         let _ = std::fs::remove_file(&db);
     }
 }

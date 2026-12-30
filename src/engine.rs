@@ -363,19 +363,19 @@ impl Engine {
     }
 
     /// Run one turn with an already-resolved model and no approver (asks are denied).
-    #[allow(dead_code)]
     pub async fn turn_resolved(
         &self,
         session_key: &str,
         resolved: &ResolvedModel,
         input: &str,
+        images: Vec<crate::model::Part>,
         emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<TurnOutcome> {
         self.turn_resolved_inner(
             session_key,
             resolved,
             input,
-            Vec::new(),
+            images,
             emit,
             None,
             Cancel::new(),
