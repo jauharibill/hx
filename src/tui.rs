@@ -246,8 +246,8 @@ pub struct Row {
     pub running: bool,
     /// A markdown heading in the reply: painted bold.
     pub heading: bool,
-    /// `(start, len)` in chars of a `Label:` prefix painted bold.
-    pub accent: Option<(usize, usize)>,
+    /// `text` with its styles.
+    pub spans: Vec<Span>,
     /// A line of a tool's output in the expanded view.
     pub output: bool,
     /// Set on rows of the tool table; `text` then only repeats the cells.
@@ -256,7 +256,7 @@ pub struct Row {
 
 impl Row {
     fn plain(text: String, scope: Scope) -> Row {
-        Row { text, scope, running: false, heading: false, accent: None, output: false, tool: None }
+        Row { spans: vec![Span::Plain(text.clone())], text, scope, running: false, heading: false, output: false, tool: None }
     }
 }
 
@@ -909,19 +909,34 @@ impl Transcript {
                 }
                 let p = pretty_reply_line(text, scope, width, &mut in_list);
                 let grid = p.text.starts_with(['┌', '│', '├', '└']);
-                // Code, tables and tool output keep every space they came with.
-                let parts = if grid || output || scope == Scope::Code {
-                    wrap_line(&p.text, width)
+                // Code, tables and tool output keep every space they came
+                // with; what you typed stays as you typed it.
+                let rich = !(grid || output || matches!(scope, Scope::Code | Scope::User));
+                let parts: Vec<Vec<Span>> = if rich {
+                    let mut styled: Vec<(char, Look)> = Vec::new();
+                    for s in parse_spans(&sanitize_for_box(&p.text)) {
+                        let look = match s {
+                            Span::Plain(_) => Look::Plain,
+                            Span::Bold(_) => Look::Bold,
+                            Span::Code(_) => Look::Code,
+                        };
+                        styled.extend(s.text().chars().map(|c| (c, look)));
+                    }
+                    if let Some((start, len)) = p.accent {
+                        styled.iter_mut().skip(start).take(len).for_each(|c| c.1 = Look::Bold);
+                    }
+                    wrap_styled(&styled, width, p.hang).iter().map(|r| join_looks(r)).collect()
                 } else {
-                    wrap_words(&p.text, width, p.hang)
+                    let rows = if scope == Scope::User { wrap_words(&p.text, width, 0) } else { wrap_line(&p.text, width) };
+                    rows.into_iter().map(|r| vec![Span::Plain(r)]).collect()
                 };
-                for (i, part) in parts.into_iter().enumerate() {
+                for spans in parts {
                     rows.push(Row {
                         running,
                         heading: p.heading,
-                        accent: if i == 0 { p.accent } else { None },
                         output,
-                        ..Row::plain(part, scope)
+                        spans: spans.clone(),
+                        ..Row::plain(spans_plain(&spans), scope)
                     });
                 }
             }
@@ -1502,21 +1517,34 @@ fn label_prefix(s: &str) -> (String, Option<(usize, usize)>) {
     (text, Some((0, label.chars().count() + 1)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Look {
+    Plain,
+    Bold,
+    Code,
+}
+
 /// Wrap prose between words, with continuation rows indented by `hang` cells
 /// so a list item lines up under its first word. A word longer than a row is
-/// split; the spaces a row breaks at are dropped.
-fn wrap_words(text: &str, width: usize, hang: usize) -> Vec<String> {
+/// split; the spaces a row breaks at are dropped. It works on styled text, so
+/// markdown markers take no room and a style can run across rows.
+fn wrap_styled(text: &[(char, Look)], width: usize, hang: usize) -> Vec<Vec<(char, Look)>> {
     let width = width.max(8);
     let hang = if width <= hang + 8 { 0 } else { hang };
-    let text = sanitize_for_box(text);
+    let trim_end = |mut row: Vec<(char, Look)>| {
+        while row.last().is_some_and(|(c, _)| *c == ' ') {
+            row.pop();
+        }
+        row
+    };
     let mut out = Vec::new();
-    for raw in text.split('\n') {
-        let mut cur = String::new();
+    for raw in text.split(|(c, _)| *c == '\n') {
+        let mut cur: Vec<(char, Look)> = Vec::new();
         let mut cells = 0;
-        // Byte index in `cur` right after the last space, once there is a word
+        // Index in `cur` right after the last space, once there is a word
         // before it to break behind.
         let mut brk: Option<usize> = None;
-        for ch in raw.chars() {
+        for &(ch, look) in raw {
             let w = ch.width().unwrap_or(1);
             if cells + w > width {
                 if ch == ' ' {
@@ -1525,20 +1553,40 @@ fn wrap_words(text: &str, width: usize, hang: usize) -> Vec<String> {
                     continue;
                 }
                 let rest = cur.split_off(brk.unwrap_or(cur.len()));
-                out.push(cur.trim_end().to_string());
-                cur = " ".repeat(hang) + rest.trim_start();
-                cells = display_width(&cur);
+                out.push(trim_end(std::mem::take(&mut cur)));
+                cur = vec![(' ', Look::Plain); hang];
+                cur.extend(rest.into_iter().skip_while(|(c, _)| *c == ' '));
+                cells = cur.iter().map(|(c, _)| c.width().unwrap_or(1)).sum();
                 brk = None;
             }
-            cur.push(ch);
+            cur.push((ch, look));
             cells += w;
-            if ch == ' ' && !cur.trim().is_empty() {
+            if ch == ' ' && cur.iter().any(|(c, _)| *c != ' ') {
                 brk = Some(cur.len());
             }
         }
         out.push(cur);
     }
     out
+}
+
+fn wrap_words(text: &str, width: usize, hang: usize) -> Vec<String> {
+    let text: Vec<_> = sanitize_for_box(text).chars().map(|c| (c, Look::Plain)).collect();
+    wrap_styled(&text, width, hang).into_iter().map(|row| row.into_iter().map(|(c, _)| c).collect()).collect()
+}
+
+/// Neighbouring characters of one look, joined.
+fn join_looks(row: &[(char, Look)]) -> Vec<Span> {
+    row.chunk_by(|a, b| a.1 == b.1)
+        .map(|run| {
+            let text = run.iter().map(|(c, _)| *c).collect();
+            match run[0].1 {
+                Look::Plain => Span::Plain(text),
+                Look::Bold => Span::Bold(text),
+                Look::Code => Span::Code(text),
+            }
+        })
+        .collect()
 }
 
 /// Wrap text at `width` display cells, splitting on `\n` first.
@@ -1735,23 +1783,20 @@ pub fn truncate_display(s: &str, width: usize) -> String {
     out
 }
 
-/// A styled span of text: either plain or bold.
+/// A styled span of text. Code is told apart by colour, not weight: a terminal
+/// font without a bold face smears bold letters into each other.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Span {
     Plain(String),
     Bold(String),
+    Code(String),
 }
 
 impl Span {
     pub fn text(&self) -> &str {
         match self {
-            Span::Plain(t) | Span::Bold(t) => t,
+            Span::Plain(t) | Span::Bold(t) | Span::Code(t) => t,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn is_bold(&self) -> bool {
-        matches!(self, Span::Bold(_))
     }
 }
 
@@ -1774,7 +1819,11 @@ pub fn parse_spans(text: &str) -> Vec<Span> {
                     if !plain.is_empty() {
                         spans.push(Span::Plain(std::mem::take(&mut plain)));
                     }
-                    spans.push(Span::Bold(inner));
+                    // `**`path`**` is code first.
+                    spans.push(match inner.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+                        Some(code) if !code.is_empty() && !code.contains('`') => Span::Code(code.to_string()),
+                        _ => Span::Bold(inner),
+                    });
                     i = end + 2;
                     continue;
                 }
@@ -1809,7 +1858,7 @@ pub fn parse_spans(text: &str) -> Vec<Span> {
                     if !plain.is_empty() {
                         spans.push(Span::Plain(std::mem::take(&mut plain)));
                     }
-                    spans.push(Span::Bold(inner));
+                    spans.push(Span::Code(inner));
                     i = end + 1;
                     continue;
                 }
@@ -1849,33 +1898,6 @@ fn find_close(chars: &[char], from: usize, close: &[char]) -> Option<usize> {
 /// Render spans to a plain string (used for piped output, no ANSI).
 pub fn spans_plain(spans: &[Span]) -> String {
     spans.iter().map(|s| s.text()).collect()
-}
-
-/// Trim a span list to `width` visible cells, keeping bold/plain structure.
-pub fn trim_spans(spans: &[Span], width: usize) -> Vec<Span> {
-    let mut out: Vec<Span> = Vec::new();
-    let mut used = 0usize;
-    for span in spans {
-        if used >= width {
-            break;
-        }
-        let mut kept = String::new();
-        for ch in span.text().chars() {
-            let w = ch.width().unwrap_or(1);
-            if used + w > width {
-                break;
-            }
-            used += w;
-            kept.push(ch);
-        }
-        if !kept.is_empty() {
-            match span {
-                Span::Plain(_) => out.push(Span::Plain(kept)),
-                Span::Bold(_) => out.push(Span::Bold(kept)),
-            }
-        }
-    }
-    out
 }
 
 /// Strip markdown markers from text for plain output.
@@ -3645,11 +3667,11 @@ mod tests {
     fn parse_spans_handles_bold_italic_and_code() {
         let spans = parse_spans("plain **bold** text");
         assert_eq!(spans_plain(&spans), "plain bold text");
-        assert!(spans.iter().any(|s| s.is_bold() && s.text() == "bold"));
+        assert!(spans.iter().any(|s| *s == Span::Bold("bold".into())));
 
         let spans = parse_spans("a `code` b");
         assert_eq!(spans_plain(&spans), "a code b");
-        assert!(spans.iter().any(|s| s.is_bold() && s.text() == "code"));
+        assert!(spans.iter().any(|s| *s == Span::Code("code".into())));
 
         let spans = parse_spans("*italic*");
         assert_eq!(spans_plain(&spans), "italic");
@@ -3657,14 +3679,7 @@ mod tests {
         // unmatched markers stay literal
         let spans = parse_spans("2 * 3 = 6 and ** unmatched");
         assert_eq!(spans_plain(&spans), "2 * 3 = 6 and ** unmatched");
-        assert!(!spans.iter().any(|s| s.is_bold()));
-    }
-
-    #[test]
-    fn trim_spans_respects_width() {
-        let spans = parse_spans("**bold** tail");
-        let trimmed = trim_spans(&spans, 4);
-        assert_eq!(spans_plain(&trimmed), "bold");
+        assert!(spans.iter().all(|s| matches!(s, Span::Plain(_))));
     }
 
     #[test]
@@ -3834,16 +3849,16 @@ mod tests {
         let snap = t.snapshot(30, 20);
         let texts: Vec<&str> = snap.rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(texts[0], "Catatan kecil:");
-        assert_eq!(snap.rows[0].accent, Some((0, 14)), "label before the colon is accented");
+        assert_eq!(snap.rows[0].spans, [Span::Bold("Catatan kecil:".into())], "label before the colon is accented");
         assert_eq!(texts[1], "  • first point here");
         assert_eq!(texts[2].trim_end(), "  • second point that is long");
         assert_eq!(texts[3], "    enough to wrap", "wrapped row hangs under the item text");
         assert_eq!(texts[4], "", "blank line ends the implied list");
         assert_eq!(texts[5], "Push: done to origin", "bold markers around the label are dropped");
-        assert_eq!(snap.rows[5].accent, Some((0, 5)));
+        assert_eq!(snap.rows[5].spans[0], Span::Bold("Push:".into()));
         assert_eq!(texts[6], "  1. one");
         assert!(texts[7].starts_with("see https"), "{texts:?}");
-        assert_eq!(snap.rows[7].accent, None, "a colon in a URL/time is not a label");
+        assert!(matches!(snap.rows[7].spans[..], [Span::Plain(_)]), "a colon in a URL/time is not a label");
     }
 
     #[test]
@@ -4329,6 +4344,20 @@ mod elapsed_tests {
         assert!((150..=160).contains(&widest), "prose reaches the right edge: {widest}");
         let c = tool_columns(280);
         assert_eq!(c.verb + c.target + 2 + c.result + 2 + c.time, 280, "so does the tool table");
+    }
+
+    #[test]
+    fn markers_take_no_room_and_styles_run_across_rows() {
+        let t = Transcript::new();
+        t.push("- a `code` b `more` c **bold words here** end", Scope::Assistant);
+        let rows = t.snapshot(24, 9).rows;
+        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["  • a code b more c bold", "    words here end"], "each row is as full as it looks");
+        assert!(rows[0].spans.contains(&Span::Code("code".into())));
+        assert_eq!(rows[0].spans.last(), Some(&Span::Bold("bold".into())));
+        assert!(rows[1].spans.contains(&Span::Bold("words here".into())), "{:?}", rows[1].spans);
+        t.push("ketik **apa** adanya", Scope::User);
+        assert!(t.snapshot(60, 20).rows.iter().any(|r| r.text == "ketik **apa** adanya"));
     }
 
     #[test]
