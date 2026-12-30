@@ -179,7 +179,7 @@ pub fn table_lines(skills: &[Skill]) -> Vec<String> {
 }
 
 /// Best guess at the width available for a table row: the log box is the main
-/// area (`cols` minus the side panel, minus the two border cells). The real
+/// area (`cols` minus the two blank cells on each side). The real
 /// terminal wins, then `$COLUMNS` when piped, then a 100-column default.
 fn default_table_width() -> usize {
     let cols = crossterm::terminal::size()
@@ -191,7 +191,7 @@ fn default_table_width() -> usize {
         })
         .filter(|c| *c > 0)
         .unwrap_or(100);
-    cols.saturating_sub(crate::tui::panel_width(cols)).saturating_sub(2)
+    cols.saturating_sub(4)
 }
 
 pub fn table_lines_for(skills: &[Skill], width: usize) -> Vec<String> {
