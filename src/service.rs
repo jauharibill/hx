@@ -231,6 +231,55 @@ pub fn uninstall() -> Result<bool> {
     Ok(false)
 }
 
+/// A running `hx serve` process found in the process table.
+#[derive(Debug, PartialEq)]
+pub struct ServeProc {
+    pub pid: u32,
+    pub args: String,
+}
+
+/// Parse `ps -axo pid=,args=` output into `hx serve` processes, skipping `own_pid`.
+pub fn parse_serve_procs(ps: &str, own_pid: u32) -> Vec<ServeProc> {
+    ps.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (pid, args) = line.split_once(char::is_whitespace)?;
+            let pid: u32 = pid.parse().ok()?;
+            let args = args.trim();
+            let mut words = args.split_whitespace();
+            let exe = words.next()?;
+            let is_hx = Path::new(exe).file_name().is_some_and(|n| n == "hx");
+            (pid != own_pid && is_hx && words.next() == Some("serve"))
+                .then(|| ServeProc { pid, args: args.to_string() })
+        })
+        .collect()
+}
+
+/// Every `hx serve` process currently running (service-managed or manual).
+pub fn serve_processes() -> Vec<ServeProc> {
+    match run("ps", &["-axo", "pid=,args="]) {
+        Ok(o) if o.status.success() => parse_serve_procs(&String::from_utf8_lossy(&o.stdout), std::process::id()),
+        _ => Vec::new(),
+    }
+}
+
+/// Multi-line report for `hx serve --status` / `hx service status`.
+/// Returns the text and whether any gateway is running.
+pub fn status_report() -> (String, bool) {
+    let svc = status();
+    let procs = serve_processes();
+    let mut out = format!("service : {svc}\n");
+    if procs.is_empty() {
+        out.push_str("process : none — hx serve is not running\n");
+    } else {
+        for p in &procs {
+            out.push_str(&format!("process : running (pid {}) — {}\n", p.pid, p.args));
+        }
+    }
+    out.push_str(&format!("log     : {}", log_path().display()));
+    (out, !procs.is_empty() || svc.starts_with("running") || svc.starts_with("active"))
+}
+
 /// One-line state for `hx service status` / `hx doctor`.
 pub fn status() -> String {
     if cfg!(target_os = "macos") {
@@ -279,6 +328,14 @@ mod tests {
         assert!(p.contains("<string>--channel</string>\n    <string>telegram</string>"));
         assert!(p.contains("<string>a&amp;b&lt;c</string>"));
         assert!(p.contains(&format!("<string>{LABEL}</string>")));
+    }
+
+    #[test]
+    fn finds_serve_processes_only() {
+        let ps = "  1 /sbin/launchd\n 2912 /Users/b/.local/bin/hx serve --channel telegram\n 3000 hx serve\n 3001 hx chat\n 3002 /usr/bin/vim hx serve\n 4000 hx serve --status\n";
+        let got = parse_serve_procs(ps, 4000);
+        assert_eq!(got.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![2912, 3000]);
+        assert_eq!(got[0].args, "/Users/b/.local/bin/hx serve --channel telegram");
     }
 
     #[test]

@@ -1177,11 +1177,34 @@ fn clone_entry(e: &Entry) -> Entry {
 /// Output lines shown per call in the expanded view before a "… more" note.
 const TOOL_OUTPUT_LINES: usize = 40;
 
-/// The key that folds/unfolds tool calls. macOS terminals hand Ctrl-O to the
-/// shell, so there it is Cmd-O (the kitty protocol reports it as SUPER);
-/// elsewhere Ctrl-O. Both are accepted wherever a binding is checked.
+/// The key that folds/unfolds tool calls. Ctrl-O works everywhere; Cmd-O only
+/// reaches the app in terminals speaking the kitty keyboard protocol (reported
+/// as SUPER) — Terminal.app and iTerm2 keep Cmd-O for File → Open. Both are
+/// accepted wherever a binding is checked; this only picks the hint shown.
 pub fn tools_key_label() -> &'static str {
-    if cfg!(target_os = "macos") { "cmd+o" } else { "ctrl+o" }
+    let term = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    let kitty = std::env::var_os("KITTY_WINDOW_ID").is_some();
+    tools_key_label_for(cfg!(target_os = "macos"), &term, kitty)
+}
+
+fn tools_key_label_for(macos: bool, term_program: &str, kitty: bool) -> &'static str {
+    let forwards_cmd = kitty || matches!(term_program.to_ascii_lowercase().as_str(), "wezterm" | "ghostty" | "kitty");
+    if macos && forwards_cmd { "cmd+o" } else { "ctrl+o" }
+}
+
+#[cfg(test)]
+mod tools_key_tests {
+    use super::tools_key_label_for;
+
+    #[test]
+    fn label_follows_terminal() {
+        assert_eq!(tools_key_label_for(true, "Apple_Terminal", false), "ctrl+o");
+        assert_eq!(tools_key_label_for(true, "iTerm.app", false), "ctrl+o");
+        assert_eq!(tools_key_label_for(true, "WezTerm", false), "cmd+o");
+        assert_eq!(tools_key_label_for(true, "ghostty", false), "cmd+o");
+        assert_eq!(tools_key_label_for(true, "", true), "cmd+o");
+        assert_eq!(tools_key_label_for(false, "WezTerm", false), "ctrl+o");
+    }
 }
 
 /// True for the expand/collapse key press (Ctrl-O or Cmd/Meta-O).

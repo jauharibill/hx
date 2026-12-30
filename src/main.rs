@@ -118,6 +118,9 @@ enum Cmd {
         channel: String,
         #[arg(long)]
         model: Option<String>,
+        /// Show whether a gateway is running (service or manual) and exit; exit code 1 if not
+        #[arg(long)]
+        status: bool,
     },
     /// Run `hx serve` as a login/boot service (launchd on macOS, systemd on Linux)
     Service {
@@ -297,14 +300,22 @@ async fn async_main(cli: Cli) -> Result<()> {
             cmd_chat(cfg_arg, resume.or(session), model, reasoning, mode).await
         }
         Cmd::Update { check, force } => update::run(check, force).await,
-        Cmd::Serve { channel, model } => cmd_serve(cfg_arg, &channel, model, mode).await,
+        Cmd::Serve { status: true, .. } => {
+            let (report, running) = service::status_report();
+            println!("{report}");
+            if !running {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Cmd::Serve { channel, model, .. } => cmd_serve(cfg_arg, &channel, model, mode).await,
         Cmd::Service { action } => cmd_service(cfg_arg, action.unwrap_or(ServiceAction::Status)),
     }
 }
 
 fn cmd_service(cfg_arg: Option<&std::path::Path>, action: ServiceAction) -> Result<()> {
     match action {
-        ServiceAction::Status => println!("service : {}", service::status()),
+        ServiceAction::Status => println!("{}", service::status_report().0),
         ServiceAction::Install { channel } => {
             let cfg = Config::load(cfg_arg)?;
             let svc = service::install(cfg_arg, &cfg, &channel)?;
