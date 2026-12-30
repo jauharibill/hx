@@ -228,6 +228,11 @@ the same; with text typed it just discards the draft. On a pipe or non-terminal
 stdout it degrades to plain lines, so `hx chat | tee log.txt` and CI keep
 working.
 
+Want the chat in the normal terminal instead — text you can select and copy,
+and that stays in the scrollback? Run `hx chat --plain`, or set `HX_PLAIN=1`
+(for example in `~/.zshrc`). Plain mode prints the same log lines, tool calls
+included, but has no slash-command popup, context gauge or typing during a turn.
+
 Two commands cover the same ground from the keyboard:
 
 - `/queue [show|clear|drop]` — inspect what is waiting behind the turn,
