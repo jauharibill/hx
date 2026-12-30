@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build a Debian package for hx: python3 scripts/deb.py v0.6.0
 
-Writes dist/hx_<version>_amd64.deb from the release binary at
-target/release/hx (run `cargo build --release` first). Only the standard
+Writes dist/hx_<version>_amd64.deb from the static release binary (see
+scripts/release.sh), or the one given with --binary. Only the standard
 library is used, so this runs on macOS as well as Linux: the .deb is an ar
 archive of debian-binary, control.tar.gz and data.tar.gz.
 """
@@ -81,7 +81,7 @@ def control_text(version, arch, installed):
         "Section: utils\n"
         "Priority: optional\n"
         f"Architecture: {arch}\n"
-        "Depends: libc6 (>= 2.39), libgcc-s1, ca-certificates\n"
+        "Depends: ca-certificates\n"
         f"Installed-Size: {installed}\n"
         f"Maintainer: {MAINTAINER}\n"
         f"Homepage: {HOMEPAGE}\n"
@@ -92,7 +92,7 @@ def control_text(version, arch, installed):
 
 def build(version, debarch, binary_path):
     if not os.path.exists(binary_path):
-        sys.exit(f"hx deb: missing {binary_path}; run `cargo build --release` first")
+        sys.exit(f"hx deb: missing {binary_path}; build it as in scripts/release.sh first")
 
     readme = open(os.path.join(ROOT, "README.md"), "rb").read()
     license_text = open(os.path.join(ROOT, "LICENSE"), "rb").read()
@@ -135,7 +135,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("tag", help="release tag, for example v0.6.0")
     ap.add_argument("--arch", default="amd64", help="Debian architecture (default amd64)")
-    ap.add_argument("--binary", default=os.path.join(ROOT, "target", "release", "hx"),
+    ap.add_argument("--binary", default=os.path.join(ROOT, "target", "x86_64-unknown-linux-musl", "release", "hx"),
                     help="path to the built hx binary")
     args = ap.parse_args()
     version = args.tag[1:] if args.tag.startswith("v") else args.tag
