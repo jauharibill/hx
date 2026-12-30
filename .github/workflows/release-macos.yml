@@ -6,6 +6,14 @@ name: macOS release assets
 # Run it by hand (Actions → "macOS release assets" → Run workflow, or
 # `gh workflow run release-macos.yml -f tag=vX.Y.Z`) when the release event
 # did not produce the assets.
+#
+# Hosted macOS runners are often short on capacity: v0.15.1–v0.15.3 failed
+# with "job was not acquired by Runner … after multiple attempts" while
+# waiting for `macos-latest` (arm64). So the same build is queued on two
+# separate runner pools, arm64 and Intel. Each cross-builds BOTH targets, so
+# whichever pool answers first is enough; the second one finds the assets
+# already uploaded and stops. `verify` fails the run only when no pool made
+# them.
 on:
   release:
     types: [published]
@@ -18,23 +26,104 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: macos-assets-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  ASSETS: hx-macos-aarch64 hx-macos-aarch64.sha256 hx-macos-x86_64 hx-macos-x86_64.sha256
+
 jobs:
-  macos:
-    # macos-latest, not a pinned image: v0.11.0's run was cancelled because
-    # GitHub had retired macos-14.
-    runs-on: macos-latest
-    env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # arm64 pool first, Intel pool as the fallback.
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    # A pool that never answers must not turn the release red; `verify` decides.
+    continue-on-error: true
+    timeout-minutes: 30
     steps:
+      - name: Skip when the assets are already on the release
+        id: have
+        shell: bash
+        run: |
+          names=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          for a in $ASSETS; do
+            grep -qx "$a" <<<"$names" || { echo "done=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          done
+          echo "all macOS assets already uploaded"
+          echo "done=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        if: steps.have.outputs.done != 'true'
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.have.outputs.done != 'true'
         with:
-          targets: x86_64-apple-darwin
-      - name: Build macOS binaries
-        run: sh scripts/release-macos.sh "$TAG"
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      # Built inline rather than via scripts/release-macos.sh: a manual run of
+      # an older tag would otherwise use that tag's (older) script.
+      - name: Build both macOS targets
+        if: steps.have.outputs.done != 'true'
+        shell: bash
+        run: |
+          set -eu
+          rm -rf dist-macos && mkdir -p dist-macos
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$t"
+            name="hx-macos-${t%%-*}"
+            cp "target/$t/release/hx" "dist-macos/$name"
+            file "dist-macos/$name"
+            (cd dist-macos && shasum -a 256 "$name" > "$name.sha256")
+          done
+          # The binary must report the tag it is published under.
+          if [ "$(uname -m)" = arm64 ]; then native=hx-macos-aarch64; else native=hx-macos-x86_64; fi
+          ver=$("dist-macos/$native" --version)
+          echo "$ver"
+          [ "$ver" = "hx ${TAG#v}" ] || { echo "version mismatch: $ver vs $TAG"; exit 1; }
+          cat dist-macos/*.sha256
+      # One file at a time, never overwriting, in a fixed order: if the other
+      # pool already uploaded the first file, this one stops, so a binary is
+      # never paired with the other build's checksum.
       - name: Upload to release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$TAG" dist-macos/* --clobber
+        if: steps.have.outputs.done != 'true'
+        shell: bash
+        run: |
+          set -u
+          names=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          for a in $ASSETS; do
+            if grep -qx "$a" <<<"$names"; then
+              echo "$a already uploaded by the other runner; leaving its build in place"
+              exit 0
+            fi
+            gh release upload "$TAG" "dist-macos/$a" -R "$GITHUB_REPOSITORY" || {
+              echo "upload of $a lost the race to the other runner"
+              exit 0
+            }
+          done
+
+  verify:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: All macOS assets are on the release
+        shell: bash
+        run: |
+          names=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          missing=0
+          for a in $ASSETS; do
+            if grep -qx "$a" <<<"$names"; then echo "ok      $a"; else echo "MISSING $a"; missing=1; fi
+          done
+          if [ "$missing" = 1 ]; then
+            echo "::error::No macOS runner produced the assets. Re-run: gh workflow run release-macos.yml -f tag=$TAG (or sh scripts/release-macos.sh $TAG on a Mac)"
+            exit 1
+          fi
+          # Each binary must match the checksum published next to it.
+          mkdir -p check && cd check
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'hx-macos-*'
+          sha256sum -c hx-macos-*.sha256
