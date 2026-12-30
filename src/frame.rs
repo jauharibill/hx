@@ -562,7 +562,7 @@ fn log_line(row: &Row, th: &Theme, width: usize) -> String {
     if row.tool.is_some() {
         return format!("{margin}{}{margin}", tool_ln(row, th, width).clip(width).pad(width).paint(th));
     }
-    if row.scope == Scope::User && !row.text.trim().is_empty() {
+    if row.scope == Scope::User {
         // The band reaches one cell past the text on both sides, so the
         // prompt itself still lines up with the answer under it.
         let text = truncate_display(&row.text, width);

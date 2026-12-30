@@ -316,7 +316,7 @@ WezTerm do by default) for the Option shortcuts to reach hx.
 
 ### Log scopes and markup
 
-Your prompt sits on its own band; the answer under it starts at the same
+Your prompt sits on its own band, with a blank row above and below it; the answer under it starts at the same
 column. Prose wraps between words at 92 cells at most; code, tables and tool
 output use the full width.
 
