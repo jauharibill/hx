@@ -622,7 +622,7 @@ screen clean, and says how many stored messages were carried over.
 `/menu` exposes the same things as `s` (sessions) and `h` (history).
 
 Session keys: `cli:<name>` for chat and `run --session`, `run:<rand>` for
-throwaway `hx run` calls, `tg:<chat_id>` for Telegram,
+throwaway `hx run` calls, `tg:<chat_id>[:<name>]` for Telegram,
 `slack:<channel>[:<thread_ts>]` for Slack. A bare name such as `fix-bug`
 resolves to `cli:fix-bug` when no exact key matches.
 
@@ -656,7 +656,7 @@ hx reset --session KEY                 clear a session's history
 hx doctor                              config + reachability probe
 ```
 
-Session keys: `cli:<name>` for chat/run `--session`, `run:<rand>` for throwaway runs, `tg:<chat_id>` for Telegram, `slack:<channel>[:<thread_ts>]` for Slack — see [Sessions](#sessions).
+Session keys: `cli:<name>` for chat/run `--session`, `run:<rand>` for throwaway runs, `tg:<chat_id>[:<name>]` for Telegram, `slack:<channel>[:<thread_ts>]` for Slack — see [Sessions](#sessions).
 
 ## Channels
 
@@ -694,6 +694,16 @@ Manual setup:
    allow_users = [123456789]             # your numeric Telegram user id
    ```
 3. `export HX_TELEGRAM_TOKEN=...` and run `hx serve --channel telegram`.
+
+The bot has a command menu (type `/` in the chat). It is registered by
+`hx setup telegram` and again whenever `hx serve` starts, from the same list the
+chat prompt uses: `/models`, `/reasoning`, `/sessions`, `/session`, `/new`,
+`/title`, `/history`, `/clear`, `/skills`, `/compact`, `/memory` (show only),
+`/stats`, `/status`, `/mcp` and `/help`. Pickers are inline buttons; `/clear` and
+`/session delete` ask first. The model, reasoning level and active session are
+kept per chat, and a chat only sees its own sessions. Commands that need the
+terminal or are risky from a chat (`/connect`, `/permissions`, `/update`, …) stay
+in `hx chat`. With an empty `allow_users`, anyone who finds the bot can use it.
 
 `hx setup telegram` (or `slack`) does steps 2–3 for you: after saving it installs
 `hx serve --channel <what you set up>` as a login/boot service (see

@@ -456,13 +456,14 @@ async fn verify_token(kind: TokenKind, client: &reqwest::Client, token: &str) ->
     }
 }
 
+/// Returns the token when it was verified, None when saved unverified.
 async fn prompt_verified_token(
     label: &str,
     current_inline: &mut String,
     env_name: &str,
     kind: TokenKind,
     client: &reqwest::Client,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let env_name = if env_name.is_empty() { default_token_env(kind) } else { env_name };
     let existing = if !current_inline.is_empty() {
         current_inline.clone()
@@ -487,7 +488,7 @@ async fn prompt_verified_token(
                     *current_inline = input;
                 }
                 println!("verified: {info}");
-                return Ok(());
+                return Ok(Some(candidate));
             }
             Err(e) => {
                 println!("verification failed: {e:#}");
@@ -496,7 +497,7 @@ async fn prompt_verified_token(
                         *current_inline = input;
                     }
                     println!("token saved unverified");
-                    return Ok(());
+                    return Ok(None);
                 }
                 println!();
             }
@@ -515,7 +516,7 @@ async fn configure_telegram(cfg: &mut Config) -> Result<()> {
         .timeout(Duration::from_secs(15))
         .build()
         .context("build http client")?;
-    prompt_verified_token(
+    let token = prompt_verified_token(
         "Telegram bot token",
         &mut cfg.telegram.bot_token,
         &cfg.telegram.bot_token_env,
@@ -523,6 +524,12 @@ async fn configure_telegram(cfg: &mut Config) -> Result<()> {
         &client,
     )
     .await?;
+    if let Some(token) = token {
+        match crate::channel::telegram::register_menu(&client, &token).await {
+            Ok(()) => println!("command menu registered (type / in the chat)"),
+            Err(e) => println!("command menu not registered yet, `hx serve` will retry: {e:#}"),
+        }
+    }
     cfg.telegram.allow_users = prompt_telegram_users(&cfg.telegram.allow_users)?;
     cfg.telegram.enabled = true;
     println!();

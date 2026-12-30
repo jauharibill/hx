@@ -896,6 +896,33 @@ impl ResolvedModel {
         next.model = model.to_string();
         next
     }
+
+    /// `/models <arg>`: a preset name, else a raw model id on this provider.
+    /// The session's reasoning level carries over unless the preset sets one.
+    pub fn switch(&self, cfg: &Config, arg: &str) -> Result<Self> {
+        let mut next = if cfg.preset.iter().any(|p| p.name == arg) {
+            cfg.resolve(Some(arg))?
+        } else {
+            self.with_model(arg)
+        };
+        if next.reasoning.is_none() {
+            next.reasoning = self.reasoning;
+        }
+        Ok(next)
+    }
+
+    /// `/reasoning <arg>`. Returns a note when the provider rounds the level.
+    pub fn set_reasoning(&mut self, arg: &str) -> std::result::Result<Option<String>, String> {
+        if matches!(arg, "default" | "reset" | "auto") {
+            self.reasoning = None;
+            return Ok(None);
+        }
+        let level = arg.parse::<crate::reasoning::Level>()?;
+        self.reasoning = Some(level);
+        let style = self.reasoning_style();
+        Ok((!style.levels().contains(&level))
+            .then(|| format!("note: {} has no `{level}` level; it is rounded to the nearest one", style.as_str())))
+    }
 }
 
 fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
@@ -986,7 +1013,15 @@ impl SessionSettings {
         let mut base = if !self.model.is_empty() && cfg.preset.iter().any(|p| p.name == self.model) {
             cfg.resolve(Some(&self.model))?
         } else {
+            // Start from the preset that owns this endpoint, when one does: a
+            // raw model id picked there needs that preset's key, not the default's.
             let mut base = cfg.resolve(None)?;
+            let owns = |r: &ResolvedModel| r.provider == self.provider && r.base_url == self.base_url;
+            if !self.base_url.is_empty() && !owns(&base) {
+                if let Some(r) = cfg.preset.iter().filter_map(|p| cfg.resolve(Some(&p.name)).ok()).find(owns) {
+                    base = r;
+                }
+            }
             if !self.model.is_empty() {
                 base.name = self.model.clone();
                 base.model = self.model.clone();
@@ -1035,6 +1070,12 @@ pub fn session_settings_path() -> PathBuf {
     hx_dir().join("session_settings.json")
 }
 
+/// `hx serve` handles chats concurrently, and they share one settings file.
+fn settings_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// All stored per-session settings. A missing or corrupt file is an empty map,
 /// never an error: losing remembered settings must not stop a chat from
 /// starting.
@@ -1048,6 +1089,7 @@ pub fn read_session_settings() -> std::collections::HashMap<String, SessionSetti
 
 /// The settings a session was last left in, if any.
 pub fn load_session_settings(key: &str) -> Option<SessionSettings> {
+    let _guard = settings_lock();
     let all = read_session_settings();
     let s = all.get(key)?;
     if s.is_empty() {
@@ -1057,8 +1099,9 @@ pub fn load_session_settings(key: &str) -> Option<SessionSettings> {
 }
 
 /// Remember the settings for one session. The file is tiny, so the whole map is
-/// rewritten; a single chat owns its key, so a lost race only loses one write.
+/// rewritten under [`settings_lock`]. Another process can still lose one write.
 pub fn save_session_settings(key: &str, settings: &SessionSettings) -> Result<()> {
+    let _guard = settings_lock();
     let path = session_settings_path();
     let mut all = read_session_settings();
     if settings.is_empty() {
@@ -1075,6 +1118,7 @@ pub fn save_session_settings(key: &str, settings: &SessionSettings) -> Result<()
 
 /// Drop a session's remembered settings (`/session delete`).
 pub fn forget_session_settings(key: &str) -> Result<()> {
+    let _guard = settings_lock();
     let mut all = read_session_settings();
     if all.remove(key).is_none() {
         return Ok(());
@@ -1089,6 +1133,7 @@ pub fn forget_session_settings(key: &str) -> Result<()> {
 
 /// Follow a session key through a rename (`/session rename`).
 pub fn move_session_settings(from: &str, to: &str) -> Result<()> {
+    let _guard = settings_lock();
     let mut all = read_session_settings();
     let Some(s) = all.remove(from) else { return Ok(()) };
     all.insert(to.to_string(), s);
@@ -1551,4 +1596,18 @@ base_url = "http://z"
         assert!(c.resolve(Some("bad")).is_err());
     }
 
+
+    #[test]
+    fn a_model_id_picked_on_a_preset_endpoint_keeps_that_presets_key() {
+        let mut c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        c.model.base_url = "http://default/v1".into();
+        c.model.api_key = "default-key".into();
+        c.preset = vec![toml::from_str(
+            "name = \"p\"\nprovider = \"openai_compat\"\nmodel = \"m\"\nbase_url = \"http://other/v1\"\napi_key = \"other-key\"",
+        )
+        .unwrap()];
+        let picked = c.resolve(Some("p")).unwrap().with_model("m2");
+        let back = SessionSettings::from_resolved(&picked, "").resolve(&c).unwrap();
+        assert_eq!((back.model.as_str(), back.api_key.as_str()), ("m2", "other-key"));
+    }
 }

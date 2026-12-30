@@ -15,6 +15,7 @@ mod model;
 mod provider;
 mod reasoning;
 mod repl;
+mod report;
 mod session;
 mod service;
 mod setup;

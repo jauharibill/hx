@@ -5,6 +5,7 @@ use crate::engine::Engine;
 use crate::guard::{self, PermissionMode};
 use crate::connect::{self, Prompter};
 use crate::model::Part;
+use crate::report::{self, fmt_count, mcp_name, one_line};
 use crate::tui::Scope;
 use crate::tui::{display_width, truncate_display};
 use crate::{setup, update};
@@ -793,20 +794,12 @@ impl Repl {
             }
             return;
         }
-        if matches!(arg, "default" | "reset" | "auto") {
-            self.current.reasoning = None;
-        } else {
-            match arg.parse::<crate::reasoning::Level>() {
-                Ok(l) => {
-                    if !style.levels().contains(&l) {
-                        self.say(format!("note: {} has no `{l}` level; it is rounded to the nearest one", style.as_str()));
-                    }
-                    self.current.reasoning = Some(l);
-                }
-                Err(e) => {
-                    self.say(e);
-                    return;
-                }
+        match self.current.set_reasoning(arg) {
+            Ok(Some(note)) => self.say(note),
+            Ok(None) => {}
+            Err(e) => {
+                self.say(e);
+                return;
             }
         }
         self.say(format!("reasoning → {}", self.current.reasoning_label()));
@@ -906,18 +899,8 @@ impl Repl {
             }
             return;
         }
-        if self.engine.agents_files.is_empty() {
-            self.say(format!(
-                "no memory file (create AGENTS.md in {}, or ~/.hx/AGENTS.md or ~/AGENTS.md)",
-                self.engine.workdir.display()
-            ));
-            return;
-        }
-        for f in &self.engine.agents_files {
-            self.say(format!("{}: {} bytes{}", f.display, f.bytes, if f.truncated { " (clipped)" } else { "" }));
-            for line in f.content.lines() {
-                self.say(line);
-            }
+        for line in report::memory_lines(&self.engine) {
+            self.say(line);
         }
     }
 
@@ -1025,8 +1008,7 @@ impl Repl {
         };
         match actions[a].0 {
             "use" => {
-                let text = format!("Use the \"{}\" skill: read {} and follow it.", sk.name, sk.path.display());
-                self.do_turn(&text).await;
+                self.do_turn(&skill_prompt(&sk)).await;
             }
             "toggle" => {
                 let mut list: Vec<String> = self
@@ -1173,46 +1155,17 @@ impl Repl {
 
     /// Live single-server probe plus its tool list.
     async fn mcp_details(&self, manager: &crate::mcp::McpManager, c: &crate::config::McpServerConfig) {
-        let name = mcp_name(c);
-        let health = match manager.check(std::slice::from_ref(c)).await.pop() {
-            Some(h) => h.health,
-            None => crate::mcp::Health::Disabled,
-        };
-        match health {
-            crate::mcp::Health::Connected => self.say(format!("{name}: connected")),
-            crate::mcp::Health::Reachable => {
-                self.say(format!("{name}: answers now but was not loaded at startup — /reload or restart to use its tools"))
-            }
-            crate::mcp::Health::Down(e) => self.say(format!("{name}: down — {e}")),
-            crate::mcp::Health::Disabled => self.say(format!("{name}: disabled in config")),
-        }
-        let tools: Vec<_> = manager.tools().iter().filter(|t| t.server == name).collect();
-        if tools.is_empty() {
-            self.say("  no tools registered");
-        } else {
-            self.say("  tools:");
-            for t in tools {
-                self.say(format!("    {}  ·  {}", t.name, one_line(&t.description)));
-            }
+        for line in report::mcp_lines(manager, c).await {
+            self.say(line);
         }
     }
 
     async fn print_status(&self) {
         let used = self.context_used().await;
-        let limit = self.engine.cfg.limits.context_limit();
-        let (used_k, limit_k) = (crate::tui::compact_tokens(used), crate::tui::compact_tokens(limit));
-        let summary = format!("{}% · {used_k} / {limit_k}", used * 100 / limit.max(1));
         self.say("");
-        self.say(format!("session  : {}", self.key));
-        self.say(format!("provider : {}", self.current.provider));
-        self.say(format!("base url : {}", self.current.base_url));
-        self.say(format!("model    : {}", self.current.model));
-        self.say(format!("name     : {}", self.current.name));
-        self.say(format!("api key  : {}", if self.current.api_key.is_empty() { "missing" } else { "set" }));
-        self.say(format!("permission: {}", self.engine.mode()));
-        self.say(format!("reasoning: {}", self.current.reasoning_label()));
-        self.say(format!("context  : {} ({}, limit {} tokens)", summary, fmt_count(used as i64), fmt_count(limit as i64)));
-        self.say(format!("presets  : {}", self.engine.cfg.preset.len()));
+        for line in report::status_lines(&self.engine, &self.key, &self.current, used) {
+            self.say(line);
+        }
     }
 
     fn switch_model(&mut self, arg: &str) {
@@ -1220,22 +1173,13 @@ impl Repl {
         if arg.is_empty() {
             return;
         }
-        let next = if self.engine.cfg.preset.iter().any(|p| p.name == arg) {
-            match self.engine.cfg.resolve(Some(arg)) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.say(format!("model error: {e:#}"));
-                    return;
-                }
+        self.current = match self.current.switch(&self.engine.cfg, arg) {
+            Ok(r) => r,
+            Err(e) => {
+                self.say(format!("model error: {e:#}"));
+                return;
             }
-        } else {
-            self.current.with_model(arg)
         };
-        let mut next = next;
-        if next.reasoning.is_none() {
-            next.reasoning = self.current.reasoning;
-        }
-        self.current = next;
         self.refresh_title();
         self.say(format!("model → {}", self.current.describe()));
     }
@@ -1563,30 +1507,15 @@ impl Repl {
             self.engine.compact_session_resolved(&key, &current).await
         };
         match result {
-            Ok(r) if r.compacted => {
-                self.say_scoped(
-                    format!(
-                        "compacted · {} → {} messages · ~{} → ~{} tokens",
-                        r.before,
-                        r.after,
-                        fmt_count(r.tokens_before as i64),
-                        fmt_count(r.tokens_after as i64)
-                    ),
-                    Scope::System,
-                );
+            Ok(r) => {
+                let keep = self.engine.cfg.limits.compact_keep_recent;
+                self.say_scoped(report::compact_line(&r, keep), Scope::System);
                 if let Some(t) = r.titled {
                     self.say_scoped(format!("session titled: {t}"), Scope::System);
                     self.title = Some(t);
                     self.refresh_title();
                 }
             }
-            Ok(r) => self.say_scoped(
-                format!(
-                    "nothing to compact ({} messages; the last {} are always kept)",
-                    r.before, self.engine.cfg.limits.compact_keep_recent
-                ),
-                Scope::System,
-            ),
             Err(e) => {
                 if let Some(msg) = crate::cancel::message(&e) {
                     self.say_scoped(msg.to_string(), Scope::System);
@@ -2091,19 +2020,10 @@ impl Repl {
         let store = self.engine.store.lock().await;
         match store.find(&self.key)? {
             Some(s) => {
-                let cache_pct = s.cache_hit_pct();
                 self.say("");
-                self.say(format!("session : {}", s.key));
-                self.say(format!("turns   : {}", fmt_count(s.turns)));
-                self.say(format!(
-                    "input   : {} tokens (cache read {}, cache write {})",
-                    fmt_count(s.input),
-                    fmt_count(s.cache_read),
-                    fmt_count(s.cache_write)
-                ));
-                self.say(format!("output  : {} tokens", fmt_count(s.output)));
-                self.say(format!("cache   : {:.0}%", cache_pct));
-                self.say(format!("messages: {}", s.messages));
+                for line in report::stats_lines(&s) {
+                    self.say(line);
+                }
             }
             None => self.say("no stats yet"),
         }
@@ -2294,7 +2214,7 @@ fn paint(color: bool, code: &str, text: &str) -> String {
 
 /// Render stored messages as `(scope, line)` pairs for `/history`.
 /// Text is split per line; tool calls and images become one summary line.
-fn format_history(rows: &[(crate::model::Message, i64)]) -> Vec<(Scope, String)> {
+pub(crate) fn format_history(rows: &[(crate::model::Message, i64)]) -> Vec<(Scope, String)> {
     let mut out: Vec<(Scope, String)> = Vec::new();
     for (msg, _ts) in rows {
         let scope = match msg.role {
@@ -2320,18 +2240,6 @@ fn format_history(rows: &[(crate::model::Message, i64)]) -> Vec<(Scope, String)>
         }
     }
     out
-}
-
-fn fmt_count(n: i64) -> String {
-    let s = n.abs().to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    if n < 0 { format!("-{out}") } else { out }
 }
 
 /// Adapter that lets the shared `connect` wizard ask questions from the REPL.
@@ -2447,15 +2355,9 @@ impl Prompter for ReplPrompter<'_> {
     }
 }
 
-/// One clean line for picker rows. Em/en-dashes become `-`, because the
-/// picker treats ` — ` rows as section headers.
-fn one_line(s: &str) -> String {
-    s.replace(['—', '–'], "-").split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn mcp_name(c: &crate::config::McpServerConfig) -> String {
-    let n = c.name.trim();
-    if n.is_empty() { "<unnamed>".into() } else { n.into() }
+/// The prompt that starts a turn with a skill.
+pub(crate) fn skill_prompt(sk: &crate::skills::Skill) -> String {
+    format!("Use the \"{}\" skill: read {} and follow it.", sk.name, sk.path.display())
 }
 
 /// The folder holding a skill's SKILL.md.

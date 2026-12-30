@@ -77,9 +77,31 @@ pub struct SlashCommand {
     pub name: &'static str,
     pub args: &'static str,
     pub desc: &'static str,
+    /// Whether messaging channels offer it too.
+    pub remote: Remote,
+}
+
+/// Availability of a [`SlashCommand`] in messaging channels (Telegram).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remote {
+    /// Prompt only: needs the terminal, or is not safe to run from a chat.
+    No,
+    /// Offered with the same description.
+    Same,
+    /// Offered with less than the prompt does, so described differently.
+    As(&'static str),
 }
 
 impl SlashCommand {
+    /// Description shown in a messaging channel, None when not offered there.
+    pub fn remote_desc(&self) -> Option<&'static str> {
+        match self.remote {
+            Remote::No => None,
+            Remote::Same => Some(self.desc),
+            Remote::As(desc) => Some(desc),
+        }
+    }
+
     /// The command as typed, e.g. `/image <path>`.
     pub fn signature(&self) -> String {
         if self.args.is_empty() {
@@ -113,32 +135,32 @@ pub const SLASH_GROUPS: [&str; 5] = ["Model", "Session", "This turn", "Context",
 /// Every command the chat prompt understands. Single source of truth for the
 /// popup, `/help`, and tests.
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
-    SlashCommand { group: "Model", name: "models", args: "[name]", desc: "pick a model, or switch by preset or model id" },
-    SlashCommand { group: "Model", name: "connect", args: "", desc: "connect a provider: key, base URL, model" },
-    SlashCommand { group: "Model", name: "providers", args: "", desc: "switch, inspect or delete a provider" },
-    SlashCommand { group: "Model", name: "reasoning", args: "[off|low|medium|high|max|default]", desc: "set how long the model thinks in this session" },
-    SlashCommand { group: "Session", name: "sessions", args: "", desc: "list sessions and resume one" },
-    SlashCommand { group: "Session", name: "session", args: "[name|rename <new>|delete [name]]", desc: "show, switch, rename or delete a session" },
-    SlashCommand { group: "Session", name: "new", args: "[name]", desc: "start a new session" },
-    SlashCommand { group: "Session", name: "title", args: "[auto|clear|<text>]", desc: "show or set the session title" },
-    SlashCommand { group: "Session", name: "history", args: "[n|all]", desc: "show the stored history of this session" },
-    SlashCommand { group: "Session", name: "clear", args: "", desc: "clear this session's history and the log" },
-    SlashCommand { group: "This turn", name: "queue", args: "[show|clear|drop]", desc: "messages waiting behind the running turn" },
-    SlashCommand { group: "This turn", name: "steer", args: "<text>", desc: "add an instruction to the turn that is running" },
-    SlashCommand { group: "This turn", name: "image", args: "<path>", desc: "attach an image to the next message" },
-    SlashCommand { group: "This turn", name: "skills", args: "", desc: "pick a skill and start a turn with it" },
-    SlashCommand { group: "Context", name: "compact", args: "", desc: "summarise older messages now to free up context" },
-    SlashCommand { group: "Context", name: "autocompact", args: "[on|off]", desc: "show or switch automatic summarising" },
-    SlashCommand { group: "Context", name: "memory", args: "[note]", desc: "show the memory files, or add a note" },
-    SlashCommand { group: "Context", name: "stats", args: "", desc: "token usage of this session" },
-    SlashCommand { group: "Context", name: "status", args: "", desc: "session, provider, base URL and model" },
-    SlashCommand { group: "Helix", name: "permissions", args: "[plan|ask|yolo]", desc: "show or switch the permission" },
-    SlashCommand { group: "Helix", name: "mcp", args: "", desc: "MCP servers: state, error, tools" },
-    SlashCommand { group: "Helix", name: "reload", args: "", desc: "reload config, skills, memory files and MCP servers" },
-    SlashCommand { group: "Helix", name: "update", args: "[check]", desc: "check for and install the latest hx" },
-    SlashCommand { group: "Helix", name: "menu", args: "", desc: "open the menu: model, stats, update and more" },
-    SlashCommand { group: "Helix", name: "help", args: "", desc: "list every command" },
-    SlashCommand { group: "Helix", name: "quit", args: "", desc: "leave the chat" },
+    SlashCommand { group: "Model", name: "models", args: "[name]", desc: "pick a model, or switch by preset or model id", remote: Remote::Same },
+    SlashCommand { group: "Model", name: "connect", args: "", desc: "connect a provider: key, base URL, model", remote: Remote::No },
+    SlashCommand { group: "Model", name: "providers", args: "", desc: "switch, inspect or delete a provider", remote: Remote::No },
+    SlashCommand { group: "Model", name: "reasoning", args: "[off|low|medium|high|max|default]", desc: "set how long the model thinks in this session", remote: Remote::Same },
+    SlashCommand { group: "Session", name: "sessions", args: "", desc: "list sessions and resume one", remote: Remote::Same },
+    SlashCommand { group: "Session", name: "session", args: "[name|rename <new>|delete [name]]", desc: "show, switch, rename or delete a session", remote: Remote::Same },
+    SlashCommand { group: "Session", name: "new", args: "[name]", desc: "start a new session", remote: Remote::Same },
+    SlashCommand { group: "Session", name: "title", args: "[auto|clear|<text>]", desc: "show or set the session title", remote: Remote::Same },
+    SlashCommand { group: "Session", name: "history", args: "[n|all]", desc: "show the stored history of this session", remote: Remote::Same },
+    SlashCommand { group: "Session", name: "clear", args: "", desc: "clear this session's history and the log", remote: Remote::Same },
+    SlashCommand { group: "This turn", name: "queue", args: "[show|clear|drop]", desc: "messages waiting behind the running turn", remote: Remote::No },
+    SlashCommand { group: "This turn", name: "steer", args: "<text>", desc: "add an instruction to the turn that is running", remote: Remote::No },
+    SlashCommand { group: "This turn", name: "image", args: "<path>", desc: "attach an image to the next message", remote: Remote::No },
+    SlashCommand { group: "This turn", name: "skills", args: "", desc: "pick a skill and start a turn with it", remote: Remote::Same },
+    SlashCommand { group: "Context", name: "compact", args: "", desc: "summarise older messages now to free up context", remote: Remote::Same },
+    SlashCommand { group: "Context", name: "autocompact", args: "[on|off]", desc: "show or switch automatic summarising", remote: Remote::No },
+    SlashCommand { group: "Context", name: "memory", args: "[note]", desc: "show the memory files, or add a note", remote: Remote::As("show the memory files") },
+    SlashCommand { group: "Context", name: "stats", args: "", desc: "token usage of this session", remote: Remote::Same },
+    SlashCommand { group: "Context", name: "status", args: "", desc: "session, provider, base URL and model", remote: Remote::Same },
+    SlashCommand { group: "Helix", name: "permissions", args: "[plan|ask|yolo]", desc: "show or switch the permission", remote: Remote::No },
+    SlashCommand { group: "Helix", name: "mcp", args: "", desc: "MCP servers: state, error, tools", remote: Remote::Same },
+    SlashCommand { group: "Helix", name: "reload", args: "", desc: "reload config, skills, memory files and MCP servers", remote: Remote::No },
+    SlashCommand { group: "Helix", name: "update", args: "[check]", desc: "check for and install the latest hx", remote: Remote::No },
+    SlashCommand { group: "Helix", name: "menu", args: "", desc: "open the menu: model, stats, update and more", remote: Remote::No },
+    SlashCommand { group: "Helix", name: "help", args: "", desc: "list every command", remote: Remote::Same },
+    SlashCommand { group: "Helix", name: "quit", args: "", desc: "leave the chat", remote: Remote::No },
 ];
 
 /// Commands matching what the user typed after `/`.
