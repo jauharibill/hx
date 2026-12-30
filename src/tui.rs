@@ -899,7 +899,7 @@ impl Transcript {
                         s => s,
                     };
                     let apart = prev_kind.is_some_and(|prev| prev != kind || kind == Scope::User);
-                    if apart && rows.last().is_some_and(|r| !r.text.trim().is_empty()) {
+                    if apart && rows.last().is_some_and(|r| r.scope == Scope::User || !r.text.trim().is_empty()) {
                         rows.push(Row::plain(String::new(), Scope::System));
                     }
                     prev_kind = Some(kind);
@@ -929,6 +929,7 @@ impl Transcript {
                     });
                 }
             }
+            let rows = pad_prompts(rows);
             g.cache = Some((width, g.rev, rows));
         }
         let total = g.cache.as_ref().unwrap().2.len();
@@ -1200,6 +1201,26 @@ struct Pretty {
 
 /// Indent of list items in a reply, so points stand out from the prose.
 const LIST_INDENT: usize = 2;
+
+/// One blank band row above and below every prompt, so its text does not touch
+/// the edge of the band.
+fn pad_prompts(rows: Vec<Row>) -> Vec<Row> {
+    let pad = || Row::plain(String::new(), Scope::User);
+    let mut out: Vec<Row> = Vec::with_capacity(rows.len() + 8);
+    let mut in_band = false;
+    for r in rows {
+        let user = r.scope == Scope::User;
+        if user != in_band {
+            out.push(pad());
+        }
+        in_band = user;
+        out.push(r);
+    }
+    if in_band {
+        out.push(pad());
+    }
+    out
+}
 
 /// Widest a line of prose gets; longer lines are hard to read back.
 const PROSE_MAX: usize = 92;
@@ -4124,7 +4145,9 @@ mod elapsed_tests {
         t.push("word ".repeat(60), Scope::Assistant);
         let rows = t.snapshot(160, 30).rows;
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(&texts[..4], &["one", "", "two", ""]);
+        assert_eq!(&texts[..8], &["", "one", "", "", "", "two", "", ""], "a band row on both sides, a gap between");
+        let band: Vec<bool> = rows[..8].iter().map(|r| r.scope == Scope::User).collect();
+        assert_eq!(band, [true, true, true, false, true, true, true, false]);
         assert!(texts.iter().all(|l| display_width(l) <= PROSE_MAX));
     }
 
