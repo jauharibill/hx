@@ -1,9 +1,14 @@
-name: macOS release assets
+name: Release assets
 
-# Linux assets are built on the homeserver by scripts/release.sh and uploaded
-# before the release is published. This job adds the macOS binaries to the
-# same release so `hx update` works on macOS without a manual Mac step.
-# Run it by hand (Actions → "macOS release assets" → Run workflow, or
+# Builds every release asset on GitHub when a release is published:
+#   linux  — hx-linux-x86_64 (+ .sha256), hx_<ver>_linux_amd64.tar.gz,
+#            hx_<ver>_amd64.deb, checksums.txt (same layout as
+#            scripts/release.sh). Built on ubuntu-22.04 so the glibc baseline
+#            stays old enough for older distros. The apt tree is NOT built
+#            here: it is signed with the "hx apt" GPG key, which lives off
+#            GitHub (scripts/apt.py on the Mac, then rsync to the VPS).
+#   macos  — hx-macos-aarch64 / hx-macos-x86_64 (+ .sha256).
+# Run it by hand (Actions → "Release assets" → Run workflow, or
 # `gh workflow run release-macos.yml -f tag=vX.Y.Z`) when the release event
 # did not produce the assets.
 #
@@ -36,6 +41,39 @@ env:
   ASSETS: hx-macos-aarch64 hx-macos-aarch64.sha256 hx-macos-x86_64 hx-macos-x86_64.sha256
 
 jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Linux assets
+        shell: bash
+        run: |
+          set -eu
+          ver="${TAG#v}"
+          rm -rf dist && mkdir -p dist
+          cargo build --release --locked
+          # Must be an x86-64 ELF that reports the tag's version.
+          file target/release/hx | grep -q 'ELF 64-bit.*x86-64'
+          got=$(target/release/hx --version)
+          echo "$got"
+          [ "$got" = "hx $ver" ] || { echo "version mismatch: $got vs $TAG"; exit 1; }
+          name="hx_${ver}_linux_amd64"
+          mkdir -p "dist/$name"
+          cp target/release/hx LICENSE README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+          cp target/release/hx dist/hx-linux-x86_64
+          (cd dist && sha256sum hx-linux-x86_64 > hx-linux-x86_64.sha256)
+          (cd dist && sha256sum ./*.tar.gz hx-linux-x86_64 | sed 's# \./# #' > checksums.txt && cat checksums.txt)
+          python3 scripts/deb.py "$TAG"
+          ls -l dist
+      - name: Upload to release
+        run: gh release upload "$TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
+
   build:
     strategy:
       fail-fast: false
@@ -107,23 +145,25 @@ jobs:
           done
 
   verify:
-    needs: build
+    needs: [linux, build]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: All macOS assets are on the release
+      - name: All release assets are on the release
         shell: bash
         run: |
+          ver="${TAG#v}"
+          want="$ASSETS hx-linux-x86_64 hx-linux-x86_64.sha256 checksums.txt hx_${ver}_linux_amd64.tar.gz hx_${ver}_amd64.deb"
           names=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
           missing=0
-          for a in $ASSETS; do
+          for a in $want; do
             if grep -qx "$a" <<<"$names"; then echo "ok      $a"; else echo "MISSING $a"; missing=1; fi
           done
           if [ "$missing" = 1 ]; then
-            echo "::error::No macOS runner produced the assets. Re-run: gh workflow run release-macos.yml -f tag=$TAG (or sh scripts/release-macos.sh $TAG on a Mac)"
+            echo "::error::Release assets missing. Re-run: gh workflow run release-macos.yml -f tag=$TAG (macOS fallback: sh scripts/release-macos.sh $TAG on a Mac)"
             exit 1
           fi
           # Each binary must match the checksum published next to it.
           mkdir -p check && cd check
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'hx-macos-*'
-          sha256sum -c hx-macos-*.sha256
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'hx-*' -p 'checksums.txt' -p '*.tar.gz'
+          sha256sum -c hx-*.sha256 checksums.txt
