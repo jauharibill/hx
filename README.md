@@ -186,19 +186,26 @@ credential guardrail.
 
 ## Chat UI
 
-`hx chat` runs in a full-screen transcript box: a bordered log with its own
-scroll (mouse wheel, PgUp/PgDn, arrows, End — long output does not rely on
-terminal scrollback), a spinner while the agent works, and permission
-prompts answered inline just above the input line. While a tool runs, its
-row shows the full command (wrapped, with a live timer); when the batch
-finishes it folds back to a summary (`✓ 3 commands, 1 read, 1 edit`).
-Clicking a tool row — or pressing Cmd-O on macOS (Ctrl-O elsewhere) —
-expands calls to show each command or path and its output (up to 40 lines
-per call); click or press again to fold. Every step counts its
-time: the waiting row cycles verbs (`Thinking…`, `Pondering…`, …, one every
-3 s) beside a live `⠋ 12s` timer, and finished calls keep how long they took
-(`✓ 1 command · 6s`; sub-second runs show decimals, `· 0.4s`, never a bare
-`0s`). The input box is
+`hx chat` is full screen. From top to bottom: a header (session, folder,
+model, and any MCP server that needs attention), the log with its own scroll
+(mouse wheel, PgUp/PgDn), whatever is waiting for you, a rule that doubles as
+the **context gauge**, the prompt, and one row of hints. An empty chat opens on
+a start screen: the armed permission, the state of each MCP server, and the
+last session you can resume.
+
+Every tool call is one row: what ran, on what, the result and the time. A
+running call shows its full command, wrapped. A run of more than five calls
+folds its oldest into `12 earlier steps`. Clicking a tool row, or pressing
+Cmd+O on macOS (Ctrl+O elsewhere), shows every call with its output (up to 40
+lines each); do it again to fold.
+
+An approval takes **one key**: `y` allows, `n` or Esc denies, Enter alone
+denies. File writes show their diff first, and a long command or diff scrolls
+with PgUp/PgDn. An approval can appear while you are typing, so letters only
+count as an answer once the keyboard has rested for 0.6 s; until then they go
+into your draft.
+
+The input box is
 multi-line: Enter sends, Shift+Enter (terminals with the kitty keyboard
 protocol), Alt+Enter or Ctrl-J insert a line break, and pasted text keeps its
 line breaks. ←/→ move the cursor, ↑/↓ move between input lines; on the
@@ -211,10 +218,10 @@ nothing is disabled. `Enter` **queues** the message (it runs as its own turn
 after the current one), and `Ctrl+S` **steers** it into the turn in flight — the
 instruction is appended to the conversation at the agent's next round, so the
 work already done and the reply streamed so far are kept instead of discarded.
-While a turn runs, one strip above the box shows what is waiting
-(`⌛ 2 queued · 1 to steer (next: "use sqlite")`), a queued message gets its own
-`queue` row in the log, and a steered one appears as a `you` row the moment the
-agent reads it. `Esc` still interrupts the running turn (cancelling the model
+While a turn runs, the rows above the gauge show what it is doing, for how
+long, and what waits behind it (`steer`, `queued`). A steered or queued message
+joins the log the moment the agent reads it, and a half-typed one is still in
+the prompt when the turn ends. `Esc` still interrupts the running turn (cancelling the model
 request and signalling a running shell); pressing `Esc` a second time while it
 is still stopping force-stops the process group. `Ctrl+C` on an empty draft does
 the same; with text typed it just discards the draft. On a pipe or non-terminal
@@ -233,49 +240,44 @@ Switching or clearing the session (`/new`, `/clear`, `/session`) drops the
 queue along with the transcript, and `/quit` reports what it dropped, so a
 message can never leak into another session.
 
-### Status panel
+### Permission, keys and gauge
 
-When the terminal is wide enough (≥ 60 columns) a status panel is drawn on the
-right: the **session** title, the working **folder**, the MCP
-server list, and the active **permission**. The permission is coloured:
-**plan** yellow, **ask** blue, **yolo** red. The **keys** block is hidden by
-default — a single `ctrl+p  show keys` row sits at the bottom of the panel and
-`Ctrl+P` toggles the full list (`shift+tab` permission, `shift/alt+enter` newline,
-`pgup/pgdn` scroll, `cmd-o` (macOS) / `ctrl-o` or clicking a tool row expand/collapse tools, `ctrl-c` interrupt); it is
-dropped when the panel is too short. The terminal tab title is
-`⌬ HX | <session>` with no spinner — the terminal's own busy indicator covers that. In the [Herdr](https://herdr.dev) desktop app the tab and agent list
-also show the Helix logo: the glyph is built into the binary and, when
-`~/.config/herdr-app` (or `$HERDR_APP_HOME`) exists, `hx chat` writes it to
-`hx/helix.svg` there and adds an `hx-agent` entry to `programs.json` (an entry
-you already wrote is kept). The model updates live — switch with `/model` or `/connect` and the
-panel follows on the next frame. Below ~60 columns the panel is hidden so
-the transcript keeps the full width.
+The permission sits in the prompt itself: **plan** yellow, **ask** blue,
+**yolo** red. **Shift+Tab** cycles it (plan → ask → yolo → plan) and the engine
+arms it immediately. `Ctrl+P` shows or hides the key list.
 
-**Shift+Tab** at the chat prompt cycles the permission
-(plan → ask → yolo → plan); the panel, footer and engine arm the new permission
-immediately.
-
-Below the input box, the footer shows the **context** meter, the last
-prompt's **prompt-cache share** and **output speed** (`cache 82% · 41 tok/s`),
-and the active model with its provider, on one row. Cache and speed are
-**per prompt** — that prompt's own usage, not session totals (`/stats` has
-those). While a prompt runs the old figures are hidden and the slot shows
-`⠋ calculating… · esc 2x to interrupt` with the spinner; the new numbers
-appear when it finishes. Switching session clears them too.
-
-The **spinner** rides inline with the live row: the step in progress (the
-reply being streamed, or a `thinking…` row while waiting for the model) is
-prefixed with `⠋`, and a running tool carries its `⠋ 12s` counter. The log
-box has no label column — each row is told apart by its colour alone.
-
-The context meter is a 10-cell bar plus `used / max`. It updates **live while a
-turn streams** (an estimate pushed at most every 250 ms and refined by the
-provider's own token counts as soon as they arrive), so the percentage climbs as
-the answer and tool output grow, not just after the turn settles:
+The gauge is the rule above the prompt. It thickens as the context fills, and
+its tick marks where older messages get summarised. It moves **live while a turn
+streams** (an estimate pushed at most every 250 ms and refined by the provider's
+own token counts as soon as they arrive). The numbers are on the hint row:
 
 ```
-████████░░ 38% · 53.8k / 128k · cache 82% · 41 tok/s · gpt-4o (openai_compat)
+━━━━━━━━━━━━━━━━━━━━───────────────────────────┼───────────
+
+ ask  Ask anything, or type / for commands
+
+ctrl+p keys                              context 27k of 80k
 ```
+
+Each turn ends with its own figures: `Done in 6.2s, 2 steps. 12k in (82%
+cached), 1.1k out, 41 tok/s.` `/stats` has the session totals.
+
+The terminal tab title is `⌬ HX | <session>` with no spinner — the terminal's
+own busy indicator covers that. In the [Herdr](https://herdr.dev) desktop app
+the tab and agent list also show the Helix logo: the glyph is built into the
+binary and, when `~/.config/herdr-app` (or `$HERDR_APP_HOME`) exists, `hx chat`
+writes it to `hx/helix.svg` there and adds an `hx-agent` entry to
+`programs.json` (an entry you already wrote is kept).
+
+### Colours
+
+hx never paints over the terminal's own background. It uses 24-bit colour where
+`COLORTERM` or the terminal's name announces it, the 256-colour palette for
+`*-256color` (what an ssh session usually gets), and your own sixteen colours
+otherwise. `NO_COLOR` turns colour off.
+
+Set `HX_THEME=light` if you use a light terminal. Terminals that export
+`COLORFGBG` (iTerm2, Konsole, rxvt) are detected.
 
 `used` is the estimate of the session's stored history (the same rough
 four-chars-per-unit estimate auto-compact uses, with images at a flat cost).
@@ -292,8 +294,9 @@ context_window = 128000
 The meter refreshes after every turn and after `/compact`, `/clear`, `/new`,
 `/sessions` and `/session`; `/status` prints the same numbers as a line.
 
-The slash-command completion popup (press `/`) fills the input with Tab and runs
-the highlighted command with Enter. Enter and Tab use the bare command name —
+Press `/` for every command at once, grouped by topic. Typing fades what does
+not match, the arrows move, Tab fills the prompt and Enter runs the command.
+Terminals smaller than 84x26 get a scrolling list instead. Enter and Tab use the bare command name —
 the `[name]` / `<path>` placeholders are hints shown in the popup, never
 submitted as arguments.
 
@@ -313,44 +316,26 @@ WezTerm do by default) for the Option shortcuts to reach hx.
 
 ### Log scopes and markup
 
-Every transcript line carries a scope. The log is **one box**: rows span
-the full interior width and the scope shows purely as colour — no gutter,
-no label column. Answers (and their code blocks) sit two cells right of
-the prompt, so the two never read as one block:
-
-```
-│ what does this stack trace mean?          ← bright cyan (user)
-│ It is a **NullPointerException** in `parse()`.  ← default (hx)
-│ ```java
-│ at Foo.parse(Foo.java:42)                 ← cyan (code)
-│ ✓ 1 command · 0.4s  (click or cmd-o expand)  ← green (tool, done)
-│ 1.2s · 2 steps · in 840 (cache 0) / out 96 tokens  ← dim (system)
-```
-
-Your prompt sits on a `#3B3B5E` background band, inset two cells from the box
-border, with two cells of padding left/right and one blank band row above and
-below.
+Your prompt sits on its own band; the answer under it starts at the same
+column. Prose wraps between words at 92 cells at most; code, tables and tool
+output use the full width.
 
 Markdown tables in an answer are drawn as aligned box grids (`┌─┬─┐`):
 columns size to their widest cell, `---:` right-aligns, `**`/backticks are
 stripped, and a table wider than the log shrinks its widest columns and clips
 cells with `…` instead of wrapping.
 
-Section titles (`## …`) in an answer drop their hashes, render bold and
-cycle through a six-colour palette picked from the title's own text — the
-same heading always gets the same colour, even after scrolling.
+Section titles (`## …`) in an answer drop their hashes and render bold.
 
-| Scope | Colour |
+| Row | Look |
 |---|---|
-| user prompt | bright cyan, bold |
-| agent answer | default |
-| tool execution | yellow while running, green done, red failed |
-| code block | cyan |
+| your prompt | bold, on a band |
+| answer | default |
+| tool call | yellow while it runs, green if it may have changed something, grey if it only read, red if it failed |
+| code block | grey |
 | system note | dim |
-| error | bold red |
+| error | red |
 
-- One box, full-width rows: nothing is clipped and every row is exactly as
-  wide as the frame.
 - `**bold**`, `*italic*` and `` `code` `` from the model are rendered as real
   styling; fenced blocks (```` ``` ````) get their own scope. Markers that
   have no partner stay literal, so `2 * 3 = 6` is never mangled.
@@ -456,7 +441,7 @@ Turn that off with `auto_title = false` in `[limits]`.
 - `hx title <session>` / `hx title <session> "text"` / `hx title <session> --auto`
   do the same from the shell.
 
-Titles show in the window header, the side panel, `/session`, `/sessions`
+Titles show in the header, `/session`, `/sessions`
 and `hx sessions` (which falls back to the last-prompt preview when untitled).
 
 ### Command completion
@@ -624,7 +609,7 @@ In `hx chat`:
 `/new` and `/clear` both wipe the on-screen log (`/clear` also deletes the
 current session's stored history). For `/new`: the previous
 session's lines disappear from the transcript box, the banner is re-printed with
-the new session key, and the panel/footer (session, model, mode, context meter)
+the new session key, and the header and gauge (session, model, mode, context meter)
 re-point to it. Nothing is deleted — the old history stays in `~/.hx/state.db`
 and comes back with `/sessions` or `/session <old-name>`. Scrolling up after
 `/new` shows only the new session's lines. Typing `/new <name>` for a session
@@ -796,6 +781,8 @@ src/config.rs      config.toml load/save/resolve (defaults, presets, custom prov
 src/setup.rs       interactive wizards: hx connect (provider) and hx setup (Telegram/Slack)
 src/connect.rs     provider catalog + shared connect wizard (built-in and named custom providers)
 src/skills.rs      SKILL.md discovery/frontmatter parser + system prompt index
+src/frame.rs       chat screen layout and colours
+src/diff.rs        file diffs shown in approvals
 src/guard.rs       permission levels, approval prompts, credential/database guardrails
 src/mcp.rs         MCP client: stdio, Streamable HTTP, legacy SSE, tool routing
 src/model.rs       normalized Message / Part / ToolSpec / Usage

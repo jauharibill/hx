@@ -63,6 +63,19 @@ pub fn tool_detail(name: &str, input: &serde_json::Value) -> String {
     crate::session::clip_chars(&flat, 2000)
 }
 
+/// Everything a tool call would act on, line breaks included, for the approval
+/// prompt.
+fn tool_full(name: &str, input: &serde_json::Value) -> String {
+    let key = match name {
+        "bash" => "command",
+        "web_fetch" => "url",
+        "remember" => "note",
+        "read_file" | "write_file" | "edit_file" => return String::new(),
+        _ => return serde_json::to_string_pretty(input).unwrap_or_default(),
+    };
+    input.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
     TextDelta(String),
@@ -606,7 +619,11 @@ impl Agent {
                         content: format!("guardrail: {reason}"),
                         is_error: true,
                     },
-                    Decision::Ask(req) => {
+                    Decision::Ask(mut req) => {
+                        req.detail = tool_full(name, input);
+                        if !req.credential {
+                            req.diff = crate::diff::for_call(&self.tools.workdir, name, input);
+                        }
                         // A guardrail prompt is bounded: if nobody answers
                         // within `[guardrails] ask_timeout_secs`, the
                         // configured `ask_default` decides. Ordinary

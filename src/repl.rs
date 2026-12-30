@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 
 type LineReader = Lines<BufReader<Stdin>>;
 
-/// `live.title` (the window header) and `status.session` (the panel row) both
+/// `live.title` (the tab title) and `status.session` (the header) both
 /// show the session: the key, and a title when one is set or auto-derived.
 fn session_label(key: &str, title: Option<&str>) -> String {
     match title.map(str::trim).filter(|t| !t.is_empty()) {
@@ -162,10 +162,10 @@ pub async fn run(
     res
 }
 
-/// How often the sidebar re-checks every MCP server.
+/// How often the chat re-checks every MCP server.
 const MCP_HEALTH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Show the configured MCP servers in the side panel and keep their status
+/// Track the configured MCP servers and keep their status
 /// fresh: connect (through the engine's shared manager, so the first turn
 /// reuses the handles) right away, then ping every server once a minute.
 /// Returns `None` when no server is configured.
@@ -246,7 +246,7 @@ struct Repl {
     /// `queue` row when it was typed, so the log must not echo it twice.
     skip_prompt_echo: bool,
     /// The session's own title, set by `/title`, by `hx title`, or auto-derived
-    /// from the conversation summary on compaction. Shown in the header/panel.
+    /// from the conversation summary on compaction. Shown in the header.
     title: Option<String>,
 }
 
@@ -322,22 +322,23 @@ impl Repl {
     }
 
     fn banner(&self) {
+        // The full-screen chat has its own start screen, shown while the log
+        // is empty.
+        if self.live.is_some() {
+            return;
+        }
         self.say_scoped("hx chat", Scope::System);
         self.say_scoped(format!("session  {}", self.key), Scope::System);
-        // The panel shows the session + folder, and the footer under the input
-        // shows model, permission and context; only repeat them when there is no TUI.
-        if self.live.is_none() {
-            self.say_scoped(format!("model     {}", self.current.describe()), Scope::System);
-            self.say_scoped(format!("permission {}", self.engine.mode()), Scope::System);
-            self.say_scoped(
-                "commands /help · /menu · /model · /permissions · /sessions · /history · /new · /image",
-                Scope::System,
-            );
-        }
+        self.say_scoped(format!("model     {}", self.current.describe()), Scope::System);
+        self.say_scoped(format!("permission {}", self.engine.mode()), Scope::System);
+        self.say_scoped(
+            "commands /help · /menu · /model · /permissions · /sessions · /history · /new · /image",
+            Scope::System,
+        );
         self.say("");
     }
 
-    /// Mirror the live model/provider/permission into the panel + footer, along with
+    /// Mirror the live model/provider/permission into the header, along with
     /// the working directory and current session key, and keep this session's
     /// remembered settings in sync with what is actually armed. A failed write
     /// is a warning, never a reason to stop a chat.
@@ -375,12 +376,33 @@ impl Repl {
         Ok(())
     }
 
-    /// Feed the side panel's context meter: the history estimate of this
+    /// Feed the context gauge: the history estimate of this
     /// session, and the window it has to fit in (config budget or window).
     async fn sync_context(&self) {
         let used = self.context_used().await;
-        let max = self.engine.cfg.limits.context_limit();
-        self.transcript.set_context(used, max);
+        let limits = &self.engine.cfg.limits;
+        let compact_at =
+            if limits.auto_compact { (limits.context_budget as f64 * limits.compact_threshold) as usize } else { 0 };
+        self.transcript.set_context(used, limits.context_limit(), compact_at);
+    }
+
+    /// The latest other chat with something in it, for the start screen.
+    async fn sync_recent(&self) {
+        let store = self.engine.store.lock().await;
+        let row = store
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s.key != self.key && s.key.starts_with("cli:") && s.messages > 0);
+        let recent = row.map(|s| {
+            let title = if s.title.trim().is_empty() {
+                store.preview(&s.id, 80).ok().flatten().unwrap_or_default()
+            } else {
+                s.title.trim().to_string()
+            };
+            (s.key, title)
+        });
+        self.transcript.set_recent(recent);
     }
 
     /// Size estimate of the session's stored history (0 when empty or unreadable).
@@ -470,10 +492,13 @@ impl Repl {
         // and refresh the context meter now that the turn/command has settled.
         self.sync_status();
         self.sync_context().await;
+        if self.transcript.is_empty() {
+            self.sync_recent().await;
+        }
         if let Some(live) = self.live.as_mut() {
-            let res = live.read_line(label, None).await;
+            let res = live.read_line(label).await;
             // Shift+Tab while typing switched the permission: arm it before the
-            // line (if any) is handled, and keep the panel in sync.
+            // line (if any) is handled, and keep the screen in sync.
             if let Some(mode) = self.transcript.take_mode_request() {
                 self.engine.set_mode(mode);
                 self.sync_status();
@@ -1152,8 +1177,8 @@ impl Repl {
     async fn print_status(&self) {
         let used = self.context_used().await;
         let limit = self.engine.cfg.limits.context_limit();
-        let meter = crate::tui::Status { context_used: used, context_max: limit, ..Default::default() };
-        let summary = crate::tui::context_detail(&meter);
+        let (used_k, limit_k) = (crate::tui::compact_tokens(used), crate::tui::compact_tokens(limit));
+        let summary = format!("{}% · {used_k} / {limit_k}", used * 100 / limit.max(1));
         self.say("");
         self.say(format!("session  : {}", self.key));
         self.say(format!("provider : {}", self.current.provider));
@@ -1547,7 +1572,7 @@ impl Repl {
                 }
             }
         }
-        // The stored history changed size, so the panel meter must follow.
+        // The stored history changed size, so the gauge must follow.
         self.sync_context().await;
     }
 
@@ -1629,7 +1654,8 @@ impl Repl {
         // gone, then open exactly like a freshly started chat.
         self.transcript.clear();
         self.banner();
-        if previous != self.key {
+        // The start screen already offers the session just left.
+        if previous != self.key && self.live.is_none() {
             self.say_scoped(format!("was {previous} — /sessions to resume it"), Scope::System);
         }
         if carried > 0 {
@@ -1675,7 +1701,7 @@ impl Repl {
     }
 
     /// Push the working directory + current session (key and title) into the
-    /// side panel's "session" and "folder" sections.
+    /// header.
     fn sync_location(&self) {
         let dir = self.engine.workdir.display().to_string();
         self.transcript
@@ -1719,8 +1745,6 @@ impl Repl {
         };
         self.pending_images.clear();
         self.pending_names.clear();
-        // The last prompt's cache/speed belonged to the session being left.
-        self.transcript.clear_turn_stats();
         self.apply_remembered();
         self.sync_context().await;
         self.refresh_title();
@@ -2142,9 +2166,6 @@ impl Repl {
             }
         };
 
-        // Cache/speed are per prompt: drop the previous prompt's figures so the
-        // footer shows "calculating…" until this one reports its own usage.
-        self.transcript.clear_turn_stats();
         let outcome = if let Some(live) = self.live.as_mut() {
             live.run_turn(|approver, cancel, steer| async {
                 self.engine
@@ -2175,17 +2196,16 @@ impl Repl {
                 let cache_pct = if u.input == 0 { 0.0 } else { u.cache_read as f64 / u.input as f64 * 100.0 };
                 let secs = o.elapsed.as_secs_f32().max(0.1);
                 let steps = if o.steps == 1 { "1 step".to_string() } else { format!("{} steps", o.steps) };
+                let cached = if u.cache_read > 0 { format!(" ({cache_pct:.0}% cached)") } else { String::new() };
                 let footer = format!(
-                    "{} · {:.1}s · {:.0} tok/s · {steps} · {} in ({:.0}% cached) · {} out",
-                    self.current.name,
-                    secs,
-                    u.output as f32 / secs,
+                    "Done in {secs:.1}s, {steps}. {} in{cached}, {} out, {:.0} tok/s.",
                     crate::tui::compact_tokens(u.input as usize),
-                    cache_pct,
                     crate::tui::compact_tokens(u.output as usize),
+                    u.output as f32 / secs,
                 );
-                self.transcript.set_turn_stats(cache_pct, (u.output as f32 / secs) as f64);
-                self.say("");
+                if self.live.is_none() {
+                    self.say("");
+                }
                 self.say_scoped(footer, Scope::Done);
                 if o.truncated {
                     self.say_scoped(
@@ -2209,7 +2229,7 @@ impl Repl {
             }
         }
         // A compaction inside the turn may have derived a new title; the engine
-        // has already persisted it, so pick it up and repaint header + panel.
+        // has already persisted it, so pick it up and repaint the header.
         let stored_title = {
             let store = self.engine.store.lock().await;
             store.title(&self.key).ok().flatten()
@@ -2292,7 +2312,7 @@ impl Prompter for ReplPrompter<'_> {
                 _ => format!("{label} "),
             };
             let answer = if let Some(live) = self.repl.live.as_mut() {
-                match live.read_line(&shown, None).await? {
+                match live.read_line(&shown).await? {
                     crate::tui::PromptResult::Line(l) => l,
                     _ => return Ok(default.unwrap_or("").to_string()),
                 }

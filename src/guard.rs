@@ -122,6 +122,12 @@ pub struct ApprovalRequest {
     pub timeout_secs: u64,
     /// Outcome when `timeout_secs` elapses without an answer.
     pub default_allow: bool,
+    /// The whole command, address or arguments: `summary` is clipped, and a
+    /// prompt must be able to show everything it asks about. Filled in by the
+    /// agent, like `diff`.
+    pub detail: String,
+    /// What a file write would change.
+    pub diff: Option<crate::diff::FileDiff>,
 }
 
 pub type Approver = Arc<
@@ -404,6 +410,8 @@ fn ask(tool: &str, summary: String, reason: &str, credential: bool) -> Decision 
         guardrail: false,
         timeout_secs: 0,
         default_allow: false,
+        detail: String::new(),
+        diff: None,
     })
 }
 
@@ -431,6 +439,8 @@ fn guardrail_ask(
         guardrail: true,
         timeout_secs: timeout.secs,
         default_allow: timeout.default_allow,
+        detail: String::new(),
+        diff: None,
     })
 }
 
@@ -467,6 +477,8 @@ fn credential_decision(
             guardrail: true,
             timeout_secs: timeout.secs,
             default_allow: timeout.default_allow,
+            detail: String::new(),
+            diff: None,
         }),
         PermissionMode::FullAccess => {
             if explicitly_requested(user_input, target) {
@@ -1862,6 +1874,8 @@ mod tests {
             guardrail: true,
             timeout_secs: 30,
             default_allow: true,
+            detail: String::new(),
+            diff: None,
         };
         assert!(approver(req.clone()).await, "default_allow=true must apply on EOF");
         let req = ApprovalRequest { default_allow: false, ..req };
