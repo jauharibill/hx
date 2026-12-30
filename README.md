@@ -2,7 +2,7 @@
 
 # Helix
 
-**A Hermes alternative, built in Rust.** One `hx` binary: token-efficient agent loop, local prompt caching, chat channels (Telegram / Slack), and image attachments.
+**A lightweight coding agent that runs fast on shared hosting.** Built in Rust as one `hx` binary: token-efficient agent loop, local prompt caching, chat channels (Telegram / Slack), and image attachments.
 
 Lean by design: no framework, no auxiliary LLM calls, stable prompt prefix for provider prompt caching, and local pruning of old tool output.
 
@@ -26,6 +26,19 @@ sudo apt update && sudo apt install hx
 sudo apt install --only-upgrade hx   # later, to update
 ```
 
+Shared hosting or any Linux x86_64 account without root (needs SSH access):
+
+```sh
+mkdir -p ~/bin
+curl -fL https://github.com/jauharibill/hx/releases/latest/download/hx-linux-x86_64 -o ~/bin/hx
+chmod +x ~/bin/hx
+~/bin/hx connect
+~/bin/hx update   # later, to update
+```
+
+The Linux binary is statically linked, so it does not depend on the server's
+glibc version.
+
 Release binaries and `.deb` packages are on the
 [releases page](https://github.com/jauharibill/hx/releases/latest), with
 SHA-256 checksums in `checksums.txt`. Every release also ships the signed apt
@@ -46,8 +59,8 @@ cargo build --release
 cp target/release/hx ~/.local/bin/hx
 ```
 
-Requires Rust stable. Single binary, no runtime dependencies beyond libc and
-`ca-certificates`. If `hx` was installed by apt or Homebrew, upgrade it with
+Requires Rust stable. Single binary; the Linux release has no library
+dependencies. If `hx` was installed by apt or Homebrew, upgrade it with
 that package manager; `hx update` installs the release binary in place.
 
 ## Quick start

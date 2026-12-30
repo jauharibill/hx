@@ -18,26 +18,29 @@ fi
 
 rm -rf dist && mkdir -p dist
 
-cargo build --release --locked
+# Static (musl), so it runs on any x86-64 distro. Needs `musl-tools` and
+# `rustup target add x86_64-unknown-linux-musl`.
+cargo build --release --locked --target x86_64-unknown-linux-musl
+bin=target/x86_64-unknown-linux-musl/release/hx
 
 # Belt and braces: the binary itself must be an x86-64 ELF.
-if ! od -An -c -N4 target/release/hx | tr -d ' \n' | grep -q '177ELF'; then
-  echo "target/release/hx is not an ELF binary; refusing to package it as linux" >&2
+if ! od -An -c -N4 "$bin" | tr -d ' \n' | grep -q '177ELF'; then
+  echo "$bin is not an ELF binary; refusing to package it as linux" >&2
   exit 1
 fi
 
 name="hx_${ver}_linux_amd64"
 mkdir -p "dist/$name"
-cp target/release/hx "dist/$name/hx"
+cp "$bin" "dist/$name/hx"
 cp LICENSE README.md "dist/$name/"
 tar -C dist -czf "dist/$name.tar.gz" "$name"
 rm -rf "dist/$name"
 
-cp target/release/hx dist/hx-linux-x86_64
+cp "$bin" dist/hx-linux-x86_64
 ( cd dist && shasum -a 256 hx-linux-x86_64 > hx-linux-x86_64.sha256 )
 ( cd dist && shasum -a 256 *.tar.gz hx-linux-x86_64 > checksums.txt && cat checksums.txt )
 
-python3 scripts/deb.py "$tag"
+python3 scripts/deb.py "$tag" --binary "$bin"
 if [ "${HX_APT_UNSIGNED:-0}" = 1 ]; then
   python3 scripts/apt.py --unsigned
 else
