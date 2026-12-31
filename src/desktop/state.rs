@@ -300,6 +300,30 @@ impl DesktopState {
     }
 }
 
+impl DesktopState {
+    /// Summarise `key`'s older messages now. Spawned detached like a turn and
+    /// claimed like one, so it cannot race a turn and Stop cancels it.
+    pub async fn run_compact(self: Arc<Self>, key: String, cancel: Cancel) {
+        let outcome = {
+            let _guard = self.kit.locks.lock(&key).await;
+            let engine = self.kit.engine.read().await;
+            match crate::channel::commands::session_model(&engine, &key, self.default_model.as_deref()) {
+                Err(e) => Err(e),
+                Ok(model) => engine
+                    .compact_session_resolved_with_cancel(&key, &model, cancel)
+                    .await
+                    .map(|r| crate::report::compact_line(&r, engine.cfg.limits.compact_keep_recent)),
+            }
+        };
+        let (ok, message) = match outcome {
+            Ok(line) => (true, line),
+            Err(e) => (false, format!("compact failed: {e:#}")),
+        };
+        self.release(&key);
+        self.publish(&key, UiEvent::Compacted { ok, message });
+    }
+}
+
 /// Withdraws an approval card when the agent stops waiting for it.
 struct Withdraw {
     state: Arc<DesktopState>,

@@ -6,8 +6,9 @@ use super::auth;
 use super::state::{DesktopState, StartError};
 use super::wire::{MessageDto, ModelDto, SessionDto, UiEvent};
 use crate::cancel::Cancel;
+use crate::guard::PermissionMode;
 use crate::session::{clip_chars, cli_key};
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -56,6 +57,8 @@ pub fn router(state: Arc<DesktopState>) -> Router {
         .route("/", get(index))
         .route("/app.css", get(css))
         .route("/app.js", get(js))
+        .route("/helix.svg", get(helix_svg))
+        .route("/fonts/:name", get(font))
         .route("/api/state", get(get_state))
         .route("/api/sessions", get(list_sessions).post(create_session).delete(delete_session))
         .route("/api/sessions/select", post(select_session))
@@ -65,6 +68,8 @@ pub fn router(state: Arc<DesktopState>) -> Router {
         .route("/api/models", get(models))
         .route("/api/model", post(set_model))
         .route("/api/turn", post(turn).layer(DefaultBodyLimit::max(turn_limit)))
+        .route("/api/mode", post(set_mode))
+        .route("/api/compact", post(compact))
         .route("/api/approve", post(approve))
         .route("/api/stop", post(stop))
         .route("/api/events", get(events))
@@ -83,7 +88,7 @@ async fn guard(State(st): St, req: Request, next: Next) -> Response {
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         ),
     );
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -97,8 +102,21 @@ async fn index(State(st): St) -> Response {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
 }
 
-async fn css() -> Response {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], assets::APP_CSS).into_response()
+async fn css(State(st): St) -> Response {
+    // Fonts and images the stylesheet loads need the token too.
+    let css = assets::APP_CSS.replace("__TOKEN__", &st.token);
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], css).into_response()
+}
+
+async fn helix_svg() -> Response {
+    ([(header::CONTENT_TYPE, "image/svg+xml")], assets::HELIX_SVG).into_response()
+}
+
+async fn font(Path(name): Path<String>) -> Response {
+    match assets::font(&name) {
+        Some(bytes) => ([(header::CONTENT_TYPE, "font/woff2")], bytes).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn js() -> Response {
@@ -106,7 +124,10 @@ async fn js() -> Response {
 }
 
 async fn get_state(State(st): St) -> ApiResult {
-    let mode = st.kit.engine.read().await.mode().label();
+    let (mode, budget) = {
+        let engine = st.kit.engine.read().await;
+        (engine.mode().label(), engine.cfg.limits.context_budget)
+    };
     let turns: Vec<Value> = st
         .active_turns()
         .into_iter()
@@ -116,6 +137,7 @@ async fn get_state(State(st): St) -> ApiResult {
         "version": env!("CARGO_PKG_VERSION"),
         "workdir": st.workdir,
         "mode": mode,
+        "context_budget": budget,
         "seq": st.seq(),
         "turns": turns,
     })))
@@ -219,10 +241,12 @@ struct KeyQuery {
 async fn history(State(st): St, Query(q): Query<KeyQuery>) -> ApiResult {
     let store = st.store.lock().await;
     let Some(row) = store.find(&q.key)? else {
-        return Ok(Json(json!({ "key": q.key, "title": "", "messages": [] })));
+        return Ok(Json(json!({ "key": q.key, "title": "", "messages": [], "context": 0 })));
     };
-    let messages: Vec<MessageDto> = store.load(&row.id)?.iter().map(MessageDto::from).collect();
-    Ok(Json(json!({ "key": q.key, "title": row.title, "messages": messages, "seq": st.seq() })))
+    let stored = store.load(&row.id)?;
+    let context = crate::model::estimate_tokens(&stored);
+    let messages: Vec<MessageDto> = stored.iter().map(MessageDto::from).collect();
+    Ok(Json(json!({ "key": q.key, "title": row.title, "messages": messages, "context": context, "seq": st.seq() })))
 }
 
 async fn models(State(st): St, Query(q): Query<KeyQuery>) -> ApiResult {
@@ -255,6 +279,41 @@ async fn set_model(State(st): St, Json(b): Json<ModelBody>) -> ApiResult {
     let next = current.switch(&engine.cfg, b.model.trim()).map_err(|e| bad(format!("{e:#}")))?;
     crate::channel::commands::save_model(&b.key, &next)?;
     Ok(Json(json!({ "current": next.describe() })))
+}
+
+#[derive(Deserialize)]
+struct ModeBody {
+    mode: String,
+}
+
+/// Switch the permission mode of this window, like `/permissions` in the
+/// terminal UI. It is not written to the config. Refused while a turn
+/// runs: the turn holds the engine and keeps the mode it started with.
+async fn set_mode(State(st): St, Json(b): Json<ModeBody>) -> ApiResult {
+    let mode: PermissionMode = b.mode.parse().map_err(|_| bad("mode is plan, ask or yolo"))?;
+    let taken = || ApiError(StatusCode::CONFLICT, "a turn is running; stop it before changing the mode".into());
+    if !st.active_turns().is_empty() {
+        return Err(taken());
+    }
+    // A turn may start in between; a queued writer would block every reader
+    // for as long as it runs, so give up quickly.
+    let engine = tokio::time::timeout(std::time::Duration::from_millis(500), st.kit.engine.write()).await;
+    let mut engine = engine.map_err(|_| taken())?;
+    engine.set_mode(mode);
+    drop(engine);
+    st.publish("", UiEvent::Mode { mode: mode.label() });
+    Ok(Json(json!({ "mode": mode.label() })))
+}
+
+/// Start a compaction; its result arrives as a `compacted` event.
+async fn compact(State(st): St, Json(b): Json<KeyBody>) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if !st.store.lock().await.exists(&b.key)? {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no session `{}`", b.key)));
+    }
+    let cancel = Cancel::new();
+    st.claim(&b.key, "compact", cancel.clone()).map_err(|_| busy())?;
+    tokio::spawn(st.clone().run_compact(b.key.clone(), cancel));
+    Ok((StatusCode::ACCEPTED, Json(json!({ "key": b.key }))))
 }
 
 #[derive(Deserialize)]

@@ -9,11 +9,19 @@ const TOKEN = new URL(document.currentScript.src).searchParams.get("token") || "
 const $ = (id) => document.getElementById(id);
 
 const ui = {
-  sessions: $("sessions"), log: $("log"), prompt: $("prompt"), send: $("send"), stop: $("stop"),
-  composer: $("composer"), attachments: $("attachments"), file: $("file"), status: $("status"),
-  model: $("model"), title: $("session-title"), key: $("session-key"), workdir: $("workdir"),
-  meta: $("meta"), banner: $("banner"),
+  app: $("app"), sessions: $("list"), find: $("find"), from: $("from"), scroll: $("scroll"), log: $("log"),
+  working: $("working"), prompt: $("msg"), send: $("send"), stop: $("stop"), composer: $("box"),
+  attachments: $("pics"), file: $("file"), hint: $("hint"), model: $("model"), mode: $("mode"),
+  title: $("title"), rename: $("rename"), key: $("sid"), workdir: $("workdir"), meta: $("meta"),
+  banner: $("banner"), slash: $("slash"), more: $("more"), menu: $("menu"), ctx: $("ctx"), ask: $("ask"),
 };
+
+const MODES = {
+  plan: "Plan: read-only. Nothing is changed.",
+  ask: "Ask: you approve each tool call.",
+  yolo: "Yolo: tools run without asking. Credential and database guardrails still apply.",
+};
+const SOURCES = { cli: "Terminal", run: "One-shot", tg: "Telegram", slack: "Slack" };
 
 const S = {
   current: null,          // session key on screen
@@ -26,6 +34,9 @@ const S = {
   es: null,
   lastSeq: 0,
   ctxUsed: 0,
+  ctxBudget: 0,
+  mode: "",
+  from: "",               // session source shown in the sidebar, "" = all
   bootSeq: 0,
   bootTurns: new Set(),
 };
@@ -45,9 +56,13 @@ async function api(method, path, body) {
   return data;
 }
 
+let flashTimer = 0;
+// A message under the composer; without one it explains the permission mode.
 function flash(msg, isError) {
-  ui.status.textContent = msg || "";
-  ui.status.style.color = isError ? "var(--danger)" : "";
+  clearTimeout(flashTimer);
+  ui.hint.textContent = msg || MODES[S.mode] || "";
+  ui.hint.classList.toggle("err", !!(msg && isError));
+  if (msg && !isError) flashTimer = setTimeout(() => flash(""), 4000);
 }
 
 // ---------- dom helpers ----------
@@ -71,15 +86,15 @@ function safeHref(url) {
 }
 
 function nearBottom() {
-  const l = ui.log;
+  const l = ui.scroll;
   return l.scrollHeight - l.scrollTop - l.clientHeight < 80;
 }
 
 function scrollDown(force) {
-  if (force || S.stick) ui.log.scrollTop = ui.log.scrollHeight;
+  if (force || S.stick) ui.scroll.scrollTop = ui.scroll.scrollHeight;
 }
 
-ui.log.addEventListener("scroll", () => { S.stick = nearBottom(); });
+ui.scroll.addEventListener("scroll", () => { S.stick = nearBottom(); });
 
 // ---------- markdown (DOM only) ----------
 
@@ -128,16 +143,22 @@ function inlineLines(parent, lines) {
 }
 
 function codeBlock(lang, code) {
-  const pre = el("pre");
-  if (lang) pre.appendChild(el("span", "lang", lang));
-  const copy = el("button", "copy", "copy");
+  const box = el("div", "code");
+  const cap = el("div", "cap");
+  cap.appendChild(el("span", null, lang || "text"));
+  const copy = el("button", null, "Copy");
   copy.type = "button";
   copy.addEventListener("click", () => {
-    navigator.clipboard.writeText(code).then(() => { copy.textContent = "copied"; setTimeout(() => { copy.textContent = "copy"; }, 1200); });
+    navigator.clipboard.writeText(code)
+      .then(() => { copy.textContent = "Copied"; setTimeout(() => { copy.textContent = "Copy"; }, 1200); })
+      .catch(() => flash("could not copy: the browser refused clipboard access", true));
   });
-  pre.appendChild(copy);
+  cap.appendChild(copy);
+  const pre = el("pre");
+  pre.tabIndex = 0;
   pre.appendChild(el("code", null, code));
-  return pre;
+  box.append(cap, pre);
+  return box;
 }
 
 const LIST_RE = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
@@ -240,44 +261,96 @@ function clearLog() {
 }
 
 function addUser(text, images) {
-  const m = el("div", "msg user");
-  m.appendChild(el("div", "who", "you"));
-  const body = el("div", "body", text);
-  m.appendChild(body);
-  if (images) m.appendChild(el("div", "dim", "📎 " + images + " image" + (images > 1 ? "s" : "")));
+  const m = el("div", "you", text);
+  if (images) m.appendChild(el("small", null, images + " image" + (images > 1 ? "s" : "") + " attached"));
   ui.log.appendChild(m);
 }
 
 function addAssistant(text) {
-  const m = el("div", "msg assistant");
-  m.appendChild(el("div", "who", "helix"));
-  const body = el("div", "body");
-  m.appendChild(body);
-  ui.log.appendChild(m);
+  const body = el("div", "hx");
+  ui.log.appendChild(body);
   if (text) renderMarkdown(body, text);
   return body;
 }
 
 function addTool(name, detail) {
-  const d = el("details", "tool running");
+  const d = el("details", "tool");
   const s = el("summary");
-  s.appendChild(el("span", "state", "●"));
-  s.appendChild(el("span", null, name + (detail ? "  " + detail.split("\n")[0] : "")));
+  s.append(el("b", null, name), el("code", null, detail), el("span", null, "running"));
+  s.title = detail;
   d.appendChild(s);
-  if (detail && detail.includes("\n")) d.appendChild(el("pre", null, detail));
+  if (detail.length > 70) d.appendChild(el("pre", null, detail));
   ui.log.appendChild(d);
   return d;
 }
 
-function finishTool(d, ok, output) {
-  d.classList.remove("running");
-  d.classList.add(ok ? "ok" : "err");
-  d.querySelector(".state").textContent = ok ? "✓" : "✗";
-  if (output) d.appendChild(el("pre", null, output));
+function finishTool(d, ok, output, diff) {
+  const lines = output ? output.replace(/\n$/, "").split("\n").length : 0;
+  d.classList.toggle("err", !ok);
+  d.querySelector("summary span").textContent = !ok ? "failed"
+    : diff ? "+" + diff.added + " \u2212" + diff.removed
+    : lines ? lines + (lines === 1 ? " line" : " lines") : "done";
+  if (diff) { d.appendChild(diffBlock(diff)); d.open = true; }
+  else if (output) d.appendChild(el("pre", null, output));
+}
+
+function diffBlock(diff) {
+  const pre = el("pre", "diff");
+  const rows = el("div");
+  pre.tabIndex = 0;
+  if (diff.created) rows.appendChild(el("span", "gap", "new file"));
+  for (const l of diff.lines) {
+    const sign = l.kind === "add" ? "+" : l.kind === "del" ? "-" : " ";
+    rows.appendChild(el("span", l.kind, l.kind === "gap" ? "\u2026" : sign + l.text));
+  }
+  pre.appendChild(rows);
+  return pre;
+}
+
+// Stored calls carry their raw JSON input: name what they acted on, and show
+// an edit as the lines it replaced.
+function addStoredTool(p) {
+  let input = null;
+  try { input = JSON.parse(p.input); } catch (_) { /* shown raw */ }
+  const o = input && typeof input === "object" ? input : {};
+  const main = [o.command, o.path, o.url, o.note].find((v) => typeof v === "string");
+  const d = addTool(p.name, main !== undefined ? main.split(/\s+/).join(" ") : "");
+  if (p.name === "edit_file" && typeof o.old_text === "string" && typeof o.new_text === "string") {
+    const rows = (t, kind) => (t ? t.replace(/\n$/, "").split("\n").map((text) => ({ kind, text })) : []);
+    const del = rows(o.old_text, "del");
+    const add = rows(o.new_text, "add");
+    d._diff = { lines: del.concat(add), added: add.length, removed: del.length };
+  } else if (Object.keys(o).length > 1 || main === undefined) {
+    d.appendChild(el("pre", null, p.input));
+  }
+  return d;
 }
 
 function addNote(text, kind) {
   ui.log.appendChild(el("div", "note" + (kind ? " " + kind : ""), text));
+}
+
+const STARTS = ["Explain this repository", "Find why the last build failed", "Review my uncommitted changes"];
+
+function emptyState() {
+  const box = el("div", "empty");
+  const helix = el("div", "helix");
+  helix.setAttribute("aria-hidden", "true");
+  helix.appendChild(el("i"));
+  box.append(helix, el("h2", null, "What are we working on?"));
+  if (ui.workdir.textContent) box.appendChild(el("p", null, "Helix works in " + ui.workdir.textContent));
+  const list = el("ul");
+  for (const text of STARTS) {
+    const li = el("li");
+    const b = el("button", null, text);
+    b.type = "button";
+    // Fills the box rather than sending: in yolo mode a turn acts at once.
+    b.addEventListener("click", () => { ui.prompt.value = text; autosize(); ui.prompt.focus(); });
+    li.appendChild(b);
+    list.appendChild(li);
+  }
+  box.appendChild(list);
+  return box;
 }
 
 function renderHistory(messages) {
@@ -292,7 +365,7 @@ function renderHistory(messages) {
         else if (p.type === "image") imgs++;
         else if (p.type === "tool_result") {
           const d = tools.get(p.id);
-          if (d) finishTool(d, !p.is_error, p.content);
+          if (d) { finishTool(d, !p.is_error, p.content, p.is_error ? null : d._diff); d.open = false; }
         }
       }
       if (texts.length || imgs) addUser(texts.join("\n"), imgs);
@@ -300,14 +373,17 @@ function renderHistory(messages) {
       for (const p of m.parts) {
         if (p.type === "text" && p.text.trim()) addAssistant(p.text);
         else if (p.type === "tool_use") {
-          const d = addTool(p.name, "");
-          d.appendChild(el("pre", null, p.input));
-          tools.set(p.id, d);
+          tools.set(p.id, addStoredTool(p));
         }
       }
     }
   }
-  if (!messages.length) ui.log.appendChild(el("div", "empty", "New session. Ask Helix anything about " + (ui.workdir.textContent || "this folder") + "."));
+  // Calls a stopped turn never answered.
+  for (const d of tools.values()) {
+    const state = d.querySelector("summary span");
+    if (state.textContent === "running") state.textContent = "no result";
+  }
+  if (!messages.length) ui.log.appendChild(emptyState());
   scrollDown(true);
 }
 
@@ -349,18 +425,18 @@ function apply(ev, replaying) {
       const v = viewFor();
       if (v.text) renderMarkdown(v.text, v.buf);
       v.text = null;
-      v.tools.set(ev.id, addTool(ev.name, ev.detail));
+      v.tools.set(ev.id, addTool(ev.name, ev.detail || ""));
       scrollDown();
       break;
     }
     case "tool_end": {
       const v = viewFor();
       const d = v.tools.get(ev.id) || addTool(ev.name, "");
-      finishTool(d, ev.ok, ev.output || ev.preview);
+      finishTool(d, ev.ok, ev.output || ev.preview, ev.diff);
       scrollDown();
       break;
     }
-    case "context": S.ctxUsed = ev.used; break;
+    case "context": S.ctxUsed = ev.used; paintContext(); break;
     case "warning": addNote(ev.message, "warn"); break;
     case "steered": addUser(ev.text); break;
     case "title": ui.title.textContent = ev.title; break;
@@ -370,14 +446,23 @@ function apply(ev, replaying) {
       const v = S.view;
       if (v && v.text) renderMarkdown(v.text, v.buf);
       S.view = null;
-      if (ev.error) addNote(ev.cancelled ? "stopped (" + ev.error + ")" : "error: " + ev.error, ev.cancelled ? "" : "err");
+      if (ev.error) addNote(ev.cancelled ? "Stopped (" + ev.error + ")" : "Error: " + ev.error, ev.cancelled ? "" : "err");
       if (ev.usage) ui.log.appendChild(el("div", "usage", usageLine(ev)));
-      if (ev.step_limit_hit) addNote("step limit reached — the job may be unfinished; send “continue” to go on.", "warn");
-      for (const card of S.approvals.values()) markDone(card, "expired");
+      if (ev.step_limit_hit) addNote("Step limit reached. The job may be unfinished; send “continue” to go on.", "warn");
+      for (const card of S.approvals.values()) markDone(card, "Expired");
       scrollDown();
       break;
     }
   }
+}
+
+function paintContext() {
+  ui.ctx.hidden = !(S.ctxBudget > 0);
+  if (ui.ctx.hidden) return;
+  const pct = Math.round((S.ctxUsed / S.ctxBudget) * 100);
+  ui.ctx.querySelector("progress").value = Math.min(pct, 100);
+  ui.ctx.querySelector("span").textContent = pct + "% context";
+  ui.ctx.title = "About " + S.ctxUsed.toLocaleString() + " of " + S.ctxBudget.toLocaleString() + " tokens. /compact summarises older messages.";
 }
 
 function usageLine(ev) {
@@ -385,7 +470,6 @@ function usageLine(ev) {
   const cache = u.input ? Math.round((u.cache_read / u.input) * 100) : 0;
   const secs = Math.max(ev.elapsed_ms / 1000, 0.1).toFixed(1);
   let s = secs + "s · " + ev.steps + " step" + (ev.steps === 1 ? "" : "s") + " · in " + u.input + " / out " + u.output + " tokens · cache " + cache + "%";
-  if (S.ctxUsed) s += " · context ~" + S.ctxUsed;
   if (ev.truncated) s += " · truncated";
   return s;
 }
@@ -396,47 +480,41 @@ function markDone(card, label) {
   if (card.classList.contains("done")) return;
   card.classList.add("done");
   card.querySelectorAll("button").forEach((b) => { b.disabled = true; });
-  const cd = card.querySelector(".countdown");
-  if (cd) cd.textContent = label;
+  card.querySelector(".countdown").textContent = label;
   if (card._timer) clearInterval(card._timer);
 }
 
 function resolveApproval(id, allow) {
   const card = S.approvals.get(id);
   if (!card) return;
-  markDone(card, allow === true ? "allowed" : allow === false ? "denied" : "timed out");
+  markDone(card, allow === true ? "Allowed" : allow === false ? "Denied" : "Timed out");
+  // The call above the card shows the same command or diff once it has run.
+  if (allow === true) card.querySelectorAll("pre").forEach((n) => n.remove());
   S.approvals.delete(id);
+  syncBusy();
 }
 
 function showApproval(a) {
   if (S.approvals.has(a.id)) return;
-  const card = el("div", "approval");
-  const head = el("div", "head", "Allow " + a.tool + "?");
-  if (a.credential) head.appendChild(el("span", "tag", "credentials"));
-  if (a.guardrail) head.appendChild(el("span", "tag", "guardrail"));
+  const card = el("div", "allow");
+  const head = el("strong", null, "Allow " + a.tool + "?");
   card.appendChild(head);
-  if (a.summary) card.appendChild(el("div", null, a.summary));
-  if (a.reason) card.appendChild(el("div", "dim", a.reason));
+  if (a.credential) card.appendChild(el("span", "tag", "credentials"));
+  if (a.guardrail) card.appendChild(el("span", "tag", "guardrail"));
+  if (a.reason) card.appendChild(el("p", null, a.reason));
+  if (a.summary) card.appendChild(el("pre", null, a.summary));
   if (a.detail && a.detail !== a.summary) card.appendChild(el("pre", null, a.detail));
-  if (a.diff) {
-    const pre = el("pre", "diff");
-    pre.appendChild(el("span", "gap", (a.diff.created ? "new file · " : "") + "+" + a.diff.added + " −" + a.diff.removed));
-    for (const l of a.diff.lines) {
-      const sign = l.kind === "add" ? "+ " : l.kind === "del" ? "- " : l.kind === "gap" ? "  … " : "  ";
-      pre.appendChild(el("span", l.kind, sign + (l.kind === "gap" ? "" : l.text)));
-    }
-    card.appendChild(pre);
-  }
+  if (a.diff) card.appendChild(diffBlock(a.diff));
   const row = el("div", "row");
-  const allow = el("button", "primary", "Allow"); allow.type = "button";
-  const deny = el("button", "danger", "Deny"); deny.type = "button";
+  const allow = el("button", "solid", "Allow once"); allow.type = "button";
+  const deny = el("button", null, "Deny"); deny.type = "button";
   const cd = el("span", "countdown");
   row.append(allow, deny, cd);
   card.appendChild(row);
   const answer = (yes) => {
     allow.disabled = deny.disabled = true;
     api("POST", "/api/approve", { key: S.current, id: a.id, allow: yes })
-      .catch((e) => { flash(e.message, true); markDone(card, "expired"); });
+      .catch((e) => { flash(e.message, true); markDone(card, "Expired"); });
   };
   allow.addEventListener("click", () => answer(true));
   deny.addEventListener("click", () => answer(false));
@@ -450,7 +528,9 @@ function showApproval(a) {
   S.approvals.set(a.id, card);
   ui.log.appendChild(card);
   scrollDown(true);
-  allow.focus();
+  syncBusy();
+  // Not while a message is being typed: Enter would then allow the call.
+  if (!ui.prompt.value) allow.focus();
 }
 
 // ---------- event stream ----------
@@ -465,7 +545,7 @@ function connect(since) {
     if (env.seq) S.lastSeq = env.seq;
     onEvent(env);
   };
-  es.addEventListener("reset", () => { if (S.current) openSession(S.current); });
+  es.addEventListener("reset", () => { if (S.current) openSession(S.current, true); });
   es.onopen = () => { ui.banner.hidden = true; };
   es.onerror = () => {
     ui.banner.textContent = "Connection to hx lost — reconnecting… (is `hx desktop` still running?)";
@@ -475,9 +555,11 @@ function connect(since) {
 
 function onEvent(env) {
   const key = env.session;
+  if (env.type === "mode") { S.mode = env.mode; paintMode(); return; }
   // The boot replay reaches back to the oldest running turn; anything else
   // in that window is already in the stored history.
   if (env.seq && env.seq <= S.bootSeq && !S.bootTurns.has(key)) return;
+  if (env.type === "compacted") { onCompacted(env); return; }
   if (env.type === "turn_start") { S.busy.add(key); S.live.set(key, []); }
   const buf = S.live.get(key);
   if (buf) buf.push(env);
@@ -491,50 +573,88 @@ function onEvent(env) {
 
 // ---------- sessions ----------
 
-function label(s) { return s.title || s.preview || s.key; }
+function label(s) { return s.title || s.preview || (s.messages ? s.key : "New chat"); }
+
+const source = (s) => SOURCES[s.key.split(":")[0]] || "Other";
 
 async function loadSessions() {
   try {
     const r = await api("GET", "/api/sessions");
     S.sessions = r.sessions;
   } catch (e) { flash(e.message, true); return; }
-  ui.sessions.replaceChildren();
-  for (const s of S.sessions) {
-    const li = el("li");
-    li.tabIndex = 0;
-    if (s.key === S.current) li.classList.add("active");
-    const name = el("div", "name");
-    if (s.busy || S.busy.has(s.key)) name.appendChild(el("span", "busy-dot"));
-    name.appendChild(document.createTextNode(label(s)));
-    li.appendChild(name);
-    li.appendChild(el("div", "sub dim", s.key + " · " + s.messages + " msgs · " + when(s.updated)));
-    li.title = s.key;
-    const go = () => openSession(s.key);
-    li.addEventListener("click", go);
-    li.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
-    ui.sessions.appendChild(li);
-  }
+  renderSessions();
   const cur = S.sessions.find((s) => s.key === S.current);
   if (cur) ui.title.textContent = label(cur);
 }
 
-function when(ts) {
-  const d = new Date(ts * 1000);
-  const now = new Date();
-  return d.toDateString() === now.toDateString() ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : d.toLocaleDateString();
+function renderSessions() {
+  const sources = [...new Set(S.sessions.map(source))];
+  if (!sources.includes(S.from)) S.from = "";
+  ui.from.hidden = sources.length < 2;
+  ui.from.replaceChildren(...["", ...sources].map((name) => {
+    const b = el("button", null, name || "All");
+    b.type = "button";
+    b.setAttribute("aria-pressed", String(name === S.from));
+    b.addEventListener("click", () => { S.from = name; renderSessions(); });
+    return b;
+  }));
+  const q = ui.find.value.trim().toLowerCase();
+  const shown = S.sessions.filter((s) => (!S.from || source(s) === S.from) && (label(s) + " " + s.key).toLowerCase().includes(q));
+  const focused = document.activeElement && document.activeElement.dataset.key;
+  ui.sessions.replaceChildren();
+  let day = "";
+  for (const s of shown) {
+    if (dayOf(s.updated) !== day) { day = dayOf(s.updated); ui.sessions.appendChild(el("h2", null, day)); }
+    const b = el("button");
+    b.type = "button";
+    b.dataset.key = s.key;
+    b.title = s.key;
+    if (s.key === S.current) b.setAttribute("aria-current", "true");
+    const name = el("b");
+    const busy = s.busy || S.busy.has(s.key);
+    if (busy) name.appendChild(el("span", "dot"));
+    name.appendChild(document.createTextNode(label(s)));
+    const count = s.messages ? s.messages + (s.messages === 1 ? " message" : " messages") : "empty";
+    b.append(name, el("small", null, when(s.updated)), el("small", null, source(s) + " · " + (busy ? "working" : count)));
+    b.addEventListener("click", () => openSession(s.key));
+    ui.sessions.appendChild(b);
+    if (focused === s.key) b.focus();
+  }
+  if (!shown.length) ui.sessions.appendChild(el("p", null, S.sessions.length ? "No sessions match." : "No sessions yet."));
 }
 
-async function openSession(key) {
+ui.find.addEventListener("input", renderSessions);
+
+function dayOf(ts) {
+  const d = new Date(ts * 1000);
+  const y = new Date();
+  if (d.toDateString() === y.toDateString()) return "Today";
+  y.setDate(y.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return "Yesterday";
+  return d.toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
+}
+
+function when(ts) {
+  return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+async function openSession(key, keepFocus) {
+  endRename(false);
+  drawer(false);
   S.current = key;
   localStorage.setItem("hx.session", key);
   ui.key.textContent = key;
   const cur = S.sessions.find((s) => s.key === key);
   ui.title.textContent = cur ? label(cur) : key;
-  for (const li of ui.sessions.children) li.classList.toggle("active", li.title === key);
+  for (const b of ui.sessions.querySelectorAll("button")) {
+    if (b.dataset.key === key) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current");
+  }
   try {
     const h = await api("GET", "/api/history?key=" + encodeURIComponent(key));
     if (S.current !== key) return;
     if (h.title) ui.title.textContent = h.title;
+    S.ctxUsed = h.context || 0;
+    paintContext();
     renderHistory(h.messages);
     // A running turn is not stored yet: replay what the stream has sent.
     for (const env of S.live.get(key) || []) apply(env, true);
@@ -542,7 +662,7 @@ async function openSession(key) {
   } catch (e) { flash(e.message, true); }
   syncBusy();
   loadModels();
-  ui.prompt.focus();
+  if (!keepFocus) ui.prompt.focus();
 }
 
 async function loadModels() {
@@ -551,7 +671,7 @@ async function loadModels() {
     const r = await api("GET", "/api/models?key=" + encodeURIComponent(S.current));
     ui.model.replaceChildren();
     for (const m of r.models) {
-      const o = el("option", null, m.current ? m.model + " (current)" : m.label);
+      const o = el("option", null, m.current ? m.model : m.label);
       o.value = m.current ? "" : (m.preset || m.model);
       if (m.current) o.selected = true;
       ui.model.appendChild(o);
@@ -565,64 +685,187 @@ ui.model.addEventListener("change", async () => {
   if (!v) return;
   try {
     const r = await api("POST", "/api/model", { key: S.current, model: v });
-    flash("model → " + r.current);
+    flash("Model: " + r.current);
   } catch (e) { flash(e.message, true); }
   loadModels();
 });
 
-$("new-session").addEventListener("click", async () => {
+async function newSession() {
   try {
+    // Reuse the empty session on screen instead of piling up new ones.
+    const cur = S.sessions.find((s) => s.key === S.current);
+    if (cur && !cur.messages && !S.busy.has(cur.key) && cur.key.startsWith("cli:")) { drawer(false); ui.prompt.focus(); return; }
     const r = await api("POST", "/api/sessions", { name: "" });
     await loadSessions();
     openSession(r.key);
   } catch (e) { flash(e.message, true); }
-});
+}
+$("new").addEventListener("click", newSession);
 
-$("rename").addEventListener("click", async () => {
+function startRename() {
   if (!S.current) return;
   const cur = S.sessions.find((s) => s.key === S.current);
-  const t = window.prompt("Session title", cur ? cur.title : "");
-  if (t === null) return;
+  ui.rename.value = cur ? label(cur) : "";
+  ui.rename.hidden = false;
+  ui.title.parentNode.hidden = true;
+  ui.rename.focus();
+  ui.rename.select();
+}
+
+async function endRename(save) {
+  if (ui.rename.hidden) return;
+  const key = S.current;
+  const title = ui.rename.value.trim();
+  ui.rename.hidden = true;
+  ui.title.parentNode.hidden = false;
+  if (!save || title === ui.title.textContent) return;
   try {
-    await api("POST", "/api/sessions/title", { key: S.current, title: t });
+    await api("POST", "/api/sessions/title", { key, title });
     loadSessions();
   } catch (e) { flash(e.message, true); }
+}
+ui.title.addEventListener("click", startRename);
+ui.rename.addEventListener("blur", () => endRename(true));
+ui.rename.addEventListener("keydown", (e) => {
+  if (e.isComposing) return;
+  if (e.key === "Enter") endRename(true);
+  if (e.key === "Escape") endRename(false);
 });
 
-$("reset").addEventListener("click", async () => {
-  if (!S.current || !window.confirm("Clear every message of " + S.current + "?")) return;
+// Resolves to true when the user confirms.
+function confirmBox(title, text, action) {
+  ui.ask.querySelector("h2").textContent = title;
+  ui.ask.querySelector("p").textContent = text;
+  ui.ask.querySelector(".danger").textContent = action;
+  ui.ask.returnValue = "";
+  ui.ask.showModal();
+  return new Promise((done) => {
+    ui.ask.addEventListener("close", () => done(ui.ask.returnValue === "ok"), { once: true });
+  });
+}
+
+async function resetSession() {
+  const key = S.current;
+  if (!key) return;
+  const text = "Every message in “" + ui.title.textContent + "” will be removed. This can’t be undone.";
+  if (!await confirmBox("Clear this session?", text, "Clear messages")) return;
   try {
-    await api("POST", "/api/sessions/reset", { key: S.current });
-    openSession(S.current);
+    await api("POST", "/api/sessions/reset", { key });
+    if (S.current === key) openSession(key);
     loadSessions();
   } catch (e) { flash(e.message, true); }
-});
+}
 
-$("delete").addEventListener("click", async () => {
-  if (!S.current || !window.confirm("Delete session " + S.current + "? This cannot be undone.")) return;
+async function deleteSession() {
+  const key = S.current;
+  if (!key) return;
+  const text = "“" + ui.title.textContent + "” and all its messages will be removed. This can’t be undone.";
+  if (!await confirmBox("Delete this session?", text, "Delete session")) return;
   try {
-    await api("DELETE", "/api/sessions", { key: S.current });
-    S.current = null;
-    localStorage.removeItem("hx.session");
+    await api("DELETE", "/api/sessions", { key });
+    if (S.current === key) { S.current = null; localStorage.removeItem("hx.session"); }
     await loadSessions();
-    await pickInitial();
+    if (!S.current) await pickInitial();
   } catch (e) { flash(e.message, true); }
+}
+
+// ---------- header menu, sidebar drawer ----------
+
+function showMenu(on) {
+  ui.menu.hidden = !on;
+  ui.more.setAttribute("aria-expanded", String(on));
+}
+ui.more.addEventListener("click", (e) => {
+  e.stopPropagation();
+  showMenu(ui.menu.hidden);
+  if (!ui.menu.hidden) ui.menu.querySelector("button").focus();
 });
+ui.menu.addEventListener("click", (e) => {
+  const act = { rename: startRename, reset: resetSession, delete: deleteSession }[e.target.dataset.do];
+  if (!act) return;
+  showMenu(false);
+  act();
+});
+document.addEventListener("click", () => showMenu(false));
+
+function drawer(open) { ui.app.classList.toggle("open", open); }
+$("burger").addEventListener("click", () => drawer(true));
+$("shade").addEventListener("click", () => drawer(false));
+
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    drawer(true);
+    ui.find.focus();
+    ui.find.select();
+  }
+  if (e.key === "Escape") { showMenu(false); drawer(false); }
+});
+
+// ---------- permission mode, compaction ----------
+
+function paintMode() {
+  ui.mode.replaceChildren(...Object.keys(MODES).map((m) => {
+    const b = el("button", null, m[0].toUpperCase() + m.slice(1));
+    b.type = "button";
+    b.title = MODES[m];
+    b.setAttribute("aria-pressed", String(m === S.mode));
+    b.addEventListener("click", () => setMode(m));
+    return b;
+  }));
+  flash("");
+}
+
+async function setMode(mode) {
+  if (mode === S.mode) return;
+  try {
+    S.mode = (await api("POST", "/api/mode", { mode })).mode;
+    paintMode();
+  } catch (e) { flash(e.message, true); }
+}
+
+async function compact() {
+  const key = S.current;
+  if (!key || S.busy.has(key)) return;
+  S.busy.add(key); // before the call: the result may arrive first
+  syncBusy();
+  try {
+    await api("POST", "/api/compact", { key });
+  } catch (e) {
+    S.busy.delete(key);
+    syncBusy();
+    flash(e.message, true);
+  }
+}
+
+async function onCompacted(ev) {
+  S.busy.delete(ev.session);
+  loadSessions();
+  if (ev.session !== S.current) return;
+  await openSession(ev.session, true); // the stored history was rewritten
+  if (ev.session !== S.current) return;
+  if (ui.log.querySelector(".empty")) { flash(ev.message, !ev.ok); return; }
+  addNote(ev.message, ev.ok ? "" : "err");
+  scrollDown(true);
+}
 
 // ---------- composer ----------
 
 function syncBusy() {
-  const busy = S.current && S.busy.has(S.current);
-  ui.send.hidden = !!busy;
+  const busy = !!S.current && S.busy.has(S.current);
+  ui.send.hidden = busy;
   ui.stop.hidden = !busy;
   ui.stop.disabled = false;
   if (!busy) ui.stop.textContent = "Stop";
+  const follow = nearBottom();
+  ui.working.hidden = !busy || S.approvals.size > 0; // an open approval waits for the user
+  if (follow && busy) scrollDown(true);
 }
 
 async function send() {
   const text = ui.prompt.value.trim();
   if ((!text && !S.images.length) || !S.current) return;
-  if (S.busy.has(S.current)) { flash("a turn is running — wait or press Stop", true); return; }
+  if (S.busy.has(S.current)) { flash("A turn is running. Wait, or press Stop.", true); return; }
   const images = S.images.map((i) => ({ data: i.data }));
   ui.send.disabled = true;
   try {
@@ -642,6 +885,7 @@ async function send() {
 
 ui.composer.addEventListener("submit", (e) => { e.preventDefault(); send(); });
 ui.prompt.addEventListener("keydown", (e) => {
+  if (slashKey(e)) return;
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
   if (e.key === "Escape" && S.current && S.busy.has(S.current)) { e.preventDefault(); stop(); }
 });
@@ -650,12 +894,70 @@ function autosize() {
   ui.prompt.style.height = "auto";
   ui.prompt.style.height = Math.min(ui.prompt.scrollHeight + 2, window.innerHeight * 0.4) + "px";
 }
-ui.prompt.addEventListener("input", autosize);
+ui.prompt.addEventListener("input", () => { autosize(); slashAt = 0; paintSlash(); });
+
+// ---------- slash commands ----------
+
+const COMMANDS = [
+  ["/compact", "Summarise older messages now", compact],
+  ["/clear", "Clear this session’s messages", resetSession],
+  ["/new", "Start a new session", newSession],
+  ["/rename", "Rename this session", startRename],
+  ["/plan", "Switch to plan mode", () => setMode("plan")],
+  ["/ask", "Switch to ask mode", () => setMode("ask")],
+  ["/yolo", "Switch to yolo mode", () => setMode("yolo")],
+  ["/image", "Attach an image", () => ui.file.click()],
+];
+let slashAt = 0;
+let slashOff = ""; // text the list was dismissed for
+
+function slashHits() {
+  const v = ui.prompt.value;
+  return /^\/\S*$/.test(v) && v !== slashOff ? COMMANDS.filter((c) => c[0].startsWith(v)) : [];
+}
+
+function paintSlash() {
+  const hits = slashHits();
+  ui.slash.hidden = !hits.length;
+  ui.slash.replaceChildren(...hits.map((c, i) => {
+    const b = el("button");
+    b.type = "button";
+    b.tabIndex = -1;
+    b.setAttribute("role", "option");
+    b.setAttribute("aria-selected", String(i === slashAt));
+    b.append(el("code", null, c[0]), el("span", null, c[1]));
+    b.addEventListener("click", () => runSlash(c));
+    return b;
+  }));
+  const on = ui.slash.children[slashAt];
+  if (on) on.scrollIntoView({ block: "nearest" });
+}
+
+function runSlash(c) {
+  ui.prompt.value = "";
+  autosize();
+  paintSlash();
+  ui.prompt.focus();
+  c[2]();
+}
+
+// True when the key belonged to the open command list.
+function slashKey(e) {
+  const hits = slashHits();
+  if (!hits.length || e.isComposing) return false;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") slashAt = (slashAt + (e.key === "ArrowDown" ? 1 : -1) + hits.length) % hits.length;
+  else if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") { e.preventDefault(); runSlash(hits[slashAt]); return true; }
+  else if (e.key === "Escape") { slashOff = ui.prompt.value; e.stopPropagation(); }
+  else return false;
+  e.preventDefault();
+  paintSlash();
+  return true;
+}
 
 async function stop() {
   try {
     const r = await api("POST", "/api/stop", { key: S.current });
-    ui.stop.textContent = r.stop === "interrupted" ? "Force stop" : "Stopping…";
+    ui.stop.textContent = r.stop === "interrupted" ? "Force stop" : "Stopping";
     if (r.stop !== "interrupted") ui.stop.disabled = true;
   } catch (e) { flash(e.message, true); }
 }
@@ -667,7 +969,7 @@ const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 function addFiles(files) {
   for (const f of files) {
-    if (!IMAGE_TYPES.includes(f.type)) { flash("not a supported image: " + (f.name || f.type), true); continue; }
+    if (!IMAGE_TYPES.includes(f.type)) { flash("Not a supported image: " + (f.name || f.type), true); continue; }
     const r = new FileReader();
     r.onload = () => { S.images.push({ data: r.result, url: URL.createObjectURL(f) }); renderAttachments(); };
     r.readAsDataURL(f);
@@ -677,25 +979,27 @@ function addFiles(files) {
 function renderAttachments() {
   ui.attachments.replaceChildren();
   S.images.forEach((img, i) => {
-    const t = el("div", "thumb");
-    const im = el("img"); im.src = img.url; im.alt = "attachment " + (i + 1);
-    const x = el("button", null, "×"); x.type = "button"; x.title = "Remove";
-    x.addEventListener("click", () => { URL.revokeObjectURL(img.url); S.images.splice(i, 1); renderAttachments(); });
-    t.append(im, x);
+    const t = el("button");
+    t.type = "button";
+    t.setAttribute("aria-label", "Remove image " + (i + 1));
+    const im = el("img"); im.src = img.url; im.alt = "";
+    t.appendChild(im);
+    t.addEventListener("click", () => { URL.revokeObjectURL(img.url); S.images.splice(i, 1); renderAttachments(); });
     ui.attachments.appendChild(t);
   });
 }
 
+$("img").addEventListener("click", () => ui.file.click());
 ui.file.addEventListener("change", () => { addFiles(ui.file.files); ui.file.value = ""; });
 ui.prompt.addEventListener("paste", (e) => {
   const files = [...(e.clipboardData ? e.clipboardData.files : [])];
   if (files.length) { e.preventDefault(); addFiles(files); }
 });
-ui.composer.addEventListener("dragover", (e) => { e.preventDefault(); ui.composer.classList.add("drag"); });
-ui.composer.addEventListener("dragleave", () => ui.composer.classList.remove("drag"));
+ui.composer.addEventListener("dragover", (e) => { e.preventDefault(); ui.composer.classList.add("drop"); });
+ui.composer.addEventListener("dragleave", () => ui.composer.classList.remove("drop"));
 ui.composer.addEventListener("drop", (e) => {
   e.preventDefault();
-  ui.composer.classList.remove("drag");
+  ui.composer.classList.remove("drop");
   addFiles([...e.dataTransfer.files]);
 });
 
@@ -718,7 +1022,10 @@ async function boot() {
   try {
     const st = await api("GET", "/api/state");
     ui.workdir.textContent = st.workdir;
-    ui.meta.textContent = "hx " + st.version + " · permission " + st.mode;
+    ui.meta.textContent = "hx " + st.version;
+    S.ctxBudget = st.context_budget;
+    S.mode = st.mode;
+    paintMode();
     // Replay running turns from their start, so a reloaded page shows them.
     let since = st.seq;
     S.bootSeq = st.seq;
