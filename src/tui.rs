@@ -159,6 +159,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand { group: "Context", name: "stats", args: "", desc: "token usage of this session", remote: Remote::Same },
     SlashCommand { group: "Context", name: "status", args: "", desc: "session, provider, base URL and model", remote: Remote::Same },
     SlashCommand { group: "Helix", name: "permissions", args: "[plan|ask|yolo]", desc: "show or switch the permission", remote: Remote::No },
+    SlashCommand { group: "Helix", name: "mouse", args: "[on|off]", desc: "mouse capture: wheel scroll vs. selecting text (F2)", remote: Remote::No },
     SlashCommand { group: "Helix", name: "mcp", args: "", desc: "MCP servers: state, error, tools", remote: Remote::Same },
     SlashCommand { group: "Helix", name: "reload", args: "", desc: "reload config, skills, memory files and MCP servers", remote: Remote::No },
     SlashCommand { group: "Helix", name: "update", args: "[check]", desc: "check for and install the latest hx", remote: Remote::No },
@@ -1710,6 +1711,23 @@ pub fn list_picker_rows_for(rows: usize, want: usize) -> usize {
     want.min(cap)
 }
 
+/// True for the mouse-capture toggle (F2).
+fn mouse_key_hit(code: KeyCode, _m: KeyModifiers) -> bool {
+    code == KeyCode::F(2)
+}
+
+/// `/mouse` argument: `None` = invalid, `Some(None)` = show status,
+/// `Some(Some(on))` = switch to `on`.
+pub fn parse_mouse_arg(arg: &str, current: bool) -> Option<Option<bool>> {
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "" | "status" => Some(None),
+        "on" | "true" | "yes" | "1" | "enable" => Some(Some(true)),
+        "off" | "false" | "no" | "0" | "disable" => Some(Some(false)),
+        "toggle" => Some(Some(!current)),
+        _ => None,
+    }
+}
+
 /// True for the key-hint toggle (Ctrl+P).
 fn keys_key_hit(code: KeyCode, m: KeyModifiers) -> bool {
     code == KeyCode::Char('p') && m.contains(KeyModifiers::CONTROL)
@@ -1746,7 +1764,7 @@ pub enum BusySlash {
 }
 
 /// Commands the busy box can answer without waiting for the turn.
-pub const BUSY_INSTANT: &[&str] = &["help", "h", "?", "skills", "mcp", "queue", "steer"];
+pub const BUSY_INSTANT: &[&str] = &["help", "h", "?", "skills", "mcp", "queue", "steer", "mouse"];
 
 /// Classify a busy-box line. A pasted absolute path (`/Users/...`) has a `/`
 /// in its name part and is not a command.
@@ -2459,16 +2477,19 @@ impl Completion {
     }
 }
 
-/// Terminal mode guard: raw mode, alt screen, mouse capture, hidden cursor.
+/// Terminal mode guard: raw mode, alt screen, hidden cursor, and mouse
+/// capture when switched on (off by default so the terminal's own text
+/// selection works; F2 or `/mouse on` captures the wheel and clicks).
 pub struct Screen {
     active: bool,
+    mouse: bool,
 }
 
 impl Screen {
     pub fn enter() -> Result<Self> {
         terminal::enable_raw_mode()?;
         let mut out = std::io::stdout();
-        execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, Hide)?;
+        execute!(out, EnterAlternateScreen, EnableBracketedPaste, Hide)?;
         // Ask for unambiguous key codes so Shift+Enter differs from Enter
         // (kitty, WezTerm, Ghostty, foot, recent iTerm2). Terminals without
         // the protocol ignore the sequence; Alt+Enter and Ctrl+J still work.
@@ -2477,7 +2498,24 @@ impl Screen {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         );
         out.flush()?;
-        Ok(Screen { active: true })
+        Ok(Screen { active: true, mouse: false })
+    }
+
+    /// Capture the mouse (wheel scroll, click to fold tools) or hand it back
+    /// to the terminal so text can be selected and copied.
+    pub fn set_mouse(&mut self, on: bool) -> Result<()> {
+        if !self.active || self.mouse == on {
+            self.mouse = on;
+            return Ok(());
+        }
+        let mut out = std::io::stdout();
+        if on {
+            execute!(out, EnableMouseCapture)?;
+        } else {
+            execute!(out, DisableMouseCapture)?;
+        }
+        self.mouse = on;
+        Ok(())
     }
 
     pub fn leave(&mut self) {
@@ -2615,6 +2653,33 @@ impl Live {
             last_lines: Vec::new(),
             last_size: (0, 0),
         })
+    }
+
+    /// Mouse capture is on (wheel/click go to hx, not to text selection).
+    pub fn mouse(&self) -> bool {
+        self.screen.mouse
+    }
+
+    /// Switch mouse capture and tell the log what changed.
+    pub fn set_mouse(&mut self, on: bool) {
+        let msg = match self.screen.set_mouse(on) {
+            Ok(()) if on => "mouse → on · wheel scrolls the log, click folds tools (F2 or /mouse off to select text)".to_string(),
+            Ok(()) => "mouse → off · drag to select text (F2 or /mouse on for wheel scroll)".to_string(),
+            Err(e) => format!("mouse: could not switch: {e}"),
+        };
+        self.transcript.push(msg, Scope::System);
+    }
+
+    /// `/mouse [on|off|toggle]`.
+    pub fn mouse_command(&mut self, arg: &str) {
+        match parse_mouse_arg(arg, self.mouse()) {
+            Some(Some(on)) => self.set_mouse(on),
+            Some(None) => self.transcript.push(
+                format!("mouse {} · switch: /mouse on | /mouse off | F2", if self.mouse() { "on" } else { "off" }),
+                Scope::System,
+            ),
+            None => self.transcript.push(format!("unknown value `{}` (use on or off)", arg.trim()), Scope::Error),
+        }
     }
 
     pub fn shutdown(&mut self) {
@@ -2786,6 +2851,10 @@ impl Live {
             }
             (code, m) if keys_key_hit(code, m) => {
                 self.transcript.toggle_keys();
+            }
+            (code, m) if mouse_key_hit(code, m) => {
+                let on = !self.mouse();
+                self.set_mouse(on);
             }
             // Ctrl+C only interrupts when the draft is empty (the caller checked);
             // here it means "throw the half-written prompt away".
@@ -2974,6 +3043,7 @@ impl Live {
                 },
                 other => t.push(format!("unknown /queue {other} (show | clear | drop)"), Scope::Error),
             },
+            "mouse" => self.mouse_command(arg),
             "steer" => {
                 if arg.is_empty() {
                     say(&t, "usage: /steer <instruction>  (or Ctrl+S)".into());
@@ -3123,6 +3193,11 @@ impl Live {
                                 // Ctrl+P shows/hides the key list.
                                 (code, m) if keys_key_hit(code, m) => {
                                     self.transcript.toggle_keys();
+                                }
+                                // F2 hands the mouse to hx or back to the terminal.
+                                (code, m) if mouse_key_hit(code, m) => {
+                                    let on = !self.mouse();
+                                    self.set_mouse(on);
                                 }
                                 // Shift+Enter (terminals with the kitty keyboard
                                 // protocol), Alt+Enter and Ctrl+J add a line break.
@@ -3409,6 +3484,14 @@ impl Live {
                             if *kind != KeyEventKind::Release && keys_key_hit(*code, *modifiers) =>
                         {
                             self.transcript.toggle_keys();
+                            self.draw("›", None)?;
+                            continue;
+                        }
+                        Event::Key(KeyEvent { code, modifiers, kind, .. })
+                            if *kind != KeyEventKind::Release && mouse_key_hit(*code, *modifiers) =>
+                        {
+                            let on = !self.mouse();
+                            self.set_mouse(on);
                             self.draw("›", None)?;
                             continue;
                         }
@@ -4335,6 +4418,19 @@ mod tests {
         assert_eq!(busy_slash("/models"), BusySlash::Deferred("/models".into()));
         assert_eq!(busy_slash("/Users/bill/a.png"), BusySlash::NotSlash, "a pasted path is not a command");
         assert_eq!(busy_slash("fix the bug"), BusySlash::NotSlash);
+    }
+
+    #[test]
+    fn mouse_arg_parses_on_off_toggle_and_status() {
+        assert_eq!(parse_mouse_arg("", false), Some(None));
+        assert_eq!(parse_mouse_arg(" ON ", false), Some(Some(true)));
+        assert_eq!(parse_mouse_arg("off", true), Some(Some(false)));
+        assert_eq!(parse_mouse_arg("toggle", false), Some(Some(true)));
+        assert_eq!(parse_mouse_arg("toggle", true), Some(Some(false)));
+        assert_eq!(parse_mouse_arg("maybe", false), None);
+        assert_eq!(busy_slash("/mouse on"), BusySlash::Instant { cmd: "mouse".into(), arg: "on".into() });
+        assert!(mouse_key_hit(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(!mouse_key_hit(KeyCode::F(3), KeyModifiers::NONE));
     }
 
     #[test]

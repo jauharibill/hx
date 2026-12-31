@@ -563,6 +563,10 @@ impl Repl {
             "title" => self.handle_title(arg).await?,
             "compact" => self.compact().await,
             "autocompact" | "auto-compact" => self.autocompact(arg),
+            "mouse" => match self.live.as_mut() {
+                Some(live) => live.mouse_command(arg),
+                None => self.say("/mouse only applies to the full-screen chat"),
+            },
             "status" | "doctor" => self.print_status().await,
             "update" => {
                 let check_only = arg.trim() == "check";

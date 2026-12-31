@@ -637,6 +637,7 @@ fn keys(th: &Theme, width: usize) -> Vec<Ln> {
         ("ctrl+u", "clear the prompt"),
         ("up down", "older prompts"),
         ("ctrl+c", "quit"),
+        ("f2", "mouse: scroll / select"),
         ("ctrl+p", "hide keys"),
     ];
     let cols = (width / 34).clamp(1, 4);
