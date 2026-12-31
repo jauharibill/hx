@@ -678,7 +678,7 @@ hx desktop --workdir ~/code/app --model deepseek --mode ask
 
 - **Local only**: binds `127.0.0.1`; every request needs a random per-launch token (it's in the printed/opened URL). Without it you get `401`.
 - **Self-contained**: HTML/CSS/JS are embedded in the binary. No npm, no CDN, no external network assets. The bundled fonts (Geist, Geist Mono, Niphra Serif) are under the SIL Open Font License; the texts are in `assets/desktop/fonts/`.
-- **Sessions sidebar**: the same store as `hx sessions`. Grouped by day, with search (⌘K / Ctrl+K) and a filter per source (terminal, Telegram, Slack). You can create, switch, rename (click the title), clear and delete.
+- **Sessions sidebar**: your terminal sessions, the same ones `hx chat` uses (`cli:` keys), so a chat started in either place continues in the other. Telegram, Slack and one-shot `hx run` sessions are not shown. Grouped by day, with search (⌘K / Ctrl+K). You can create, switch, rename (click the title), clear and delete.
 - **Chat**: answers stream live over SSE. Markdown and code blocks render, and tool calls fold out; a file write shows its diff. Usage is shown per turn, and a meter shows how full the context is. A **Stop** button cancels the turn.
 - **Permission mode**: switch plan / ask / yolo under the message box, between turns. It applies to every session of the window until it closes and is not saved to the config.
 - **Approvals**: in `ask` mode, tool calls that need permission appear as allow/deny cards.

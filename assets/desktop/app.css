@@ -49,9 +49,6 @@ aside { background: var(--side); display: flex; flex-direction: column; min-heig
 .seg { display: flex; }
 .seg button { border: 0; border-radius: 6px; padding: 0 10px; font-size: 14px; color: var(--soft); min-height: 32px; }
 .seg button[aria-pressed=true] { color: var(--onkey); background: var(--key); font-weight: 600; }
-#from { margin: 10px 16px 0; gap: 2px; }
-#from button[aria-pressed=true] { background: none; color: var(--fg); text-decoration: underline; text-underline-offset: 7px; text-decoration-thickness: 2px; }
-#from button:hover { background: none; color: var(--fg); }
 #list { flex: 1; overflow-y: auto; padding: 0 8px 16px; }
 #list h2 { font-size: 13px; font-weight: 500; color: var(--soft); padding: 16px 8px 4px; }
 #list button { display: grid; grid-template-columns: 1fr auto; gap: 0 10px; width: 100%; border: 0; text-align: left; padding: 7px 8px; line-height: 1.4; }

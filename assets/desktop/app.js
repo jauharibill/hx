@@ -9,7 +9,7 @@ const TOKEN = new URL(document.currentScript.src).searchParams.get("token") || "
 const $ = (id) => document.getElementById(id);
 
 const ui = {
-  app: $("app"), sessions: $("list"), find: $("find"), from: $("from"), scroll: $("scroll"), log: $("log"),
+  app: $("app"), sessions: $("list"), find: $("find"), scroll: $("scroll"), log: $("log"),
   working: $("working"), prompt: $("msg"), send: $("send"), stop: $("stop"), composer: $("box"),
   attachments: $("pics"), file: $("file"), hint: $("hint"), model: $("model"), mode: $("mode"),
   title: $("title"), rename: $("rename"), key: $("sid"), workdir: $("workdir"), meta: $("meta"),
@@ -21,7 +21,6 @@ const MODES = {
   ask: "Ask: you approve each tool call.",
   yolo: "Yolo: tools run without asking. Credential and database guardrails still apply.",
 };
-const SOURCES = { cli: "Terminal", run: "One-shot", tg: "Telegram", slack: "Slack" };
 
 const S = {
   current: null,          // session key on screen
@@ -36,7 +35,6 @@ const S = {
   ctxUsed: 0,
   ctxBudget: 0,
   mode: "",
-  from: "",               // session source shown in the sidebar, "" = all
   bootSeq: 0,
   bootTurns: new Set(),
 };
@@ -575,8 +573,6 @@ function onEvent(env) {
 
 function label(s) { return s.title || s.preview || (s.messages ? s.key : "New chat"); }
 
-const source = (s) => SOURCES[s.key.split(":")[0]] || "Other";
-
 async function loadSessions() {
   try {
     const r = await api("GET", "/api/sessions");
@@ -588,18 +584,8 @@ async function loadSessions() {
 }
 
 function renderSessions() {
-  const sources = [...new Set(S.sessions.map(source))];
-  if (!sources.includes(S.from)) S.from = "";
-  ui.from.hidden = sources.length < 2;
-  ui.from.replaceChildren(...["", ...sources].map((name) => {
-    const b = el("button", null, name || "All");
-    b.type = "button";
-    b.setAttribute("aria-pressed", String(name === S.from));
-    b.addEventListener("click", () => { S.from = name; renderSessions(); });
-    return b;
-  }));
   const q = ui.find.value.trim().toLowerCase();
-  const shown = S.sessions.filter((s) => (!S.from || source(s) === S.from) && (label(s) + " " + s.key).toLowerCase().includes(q));
+  const shown = S.sessions.filter((s) => (label(s) + " " + s.key).toLowerCase().includes(q));
   const focused = document.activeElement && document.activeElement.dataset.key;
   ui.sessions.replaceChildren();
   let day = "";
@@ -615,7 +601,7 @@ function renderSessions() {
     if (busy) name.appendChild(el("span", "dot"));
     name.appendChild(document.createTextNode(label(s)));
     const count = s.messages ? s.messages + (s.messages === 1 ? " message" : " messages") : "empty";
-    b.append(name, el("small", null, when(s.updated)), el("small", null, source(s) + " · " + (busy ? "working" : count)));
+    b.append(name, el("small", null, when(s.updated)), el("small", null, busy ? "working" : count));
     b.addEventListener("click", () => openSession(s.key));
     ui.sessions.appendChild(b);
     if (focused === s.key) b.focus();

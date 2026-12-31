@@ -363,3 +363,28 @@ async fn compact_reports_over_the_event_stream() {
         "{log:?}"
     );
 }
+
+#[tokio::test]
+async fn only_terminal_sessions_are_listed_or_touched() {
+    let (st, _dir) = test_state();
+    {
+        let mut store = st.store.lock().await;
+        store.session_id("cli:mine", "base-model").unwrap();
+        store.session_id("tg:123", "base-model").unwrap();
+        store.session_id("slack:C1", "base-model").unwrap();
+        store.session_id("run:abc", "base-model").unwrap();
+    }
+    let app = router(st);
+    let (_, b) = call(&app, "GET", "/api/sessions", Some(TOKEN), None).await;
+    let keys: Vec<String> = j(&b)["sessions"].as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap().to_string()).collect();
+    assert_eq!(keys, vec!["cli:mine".to_string()]);
+
+    let (s, _) = call(&app, "GET", "/api/history?key=tg%3A123", Some(TOKEN), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(&app, "DELETE", "/api/sessions", Some(TOKEN), Some(json!({"key": "slack:C1"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(&app, "POST", "/api/turn", Some(TOKEN), Some(json!({"key": "tg:123", "prompt": "hi"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(&app, "POST", "/api/sessions/reset", Some(TOKEN), Some(json!({"key": "run:abc"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}

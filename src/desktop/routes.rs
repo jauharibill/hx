@@ -44,6 +44,16 @@ fn bad(msg: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.into())
 }
 
+/// The desktop mirrors `hx chat`: it only touches terminal (`cli:`) sessions,
+/// never Telegram, Slack or one-shot ones.
+fn cli_only(key: &str) -> Result<(), ApiError> {
+    if key.starts_with("cli:") {
+        Ok(())
+    } else {
+        Err(bad("desktop only works with terminal sessions (`cli:name`)"))
+    }
+}
+
 fn busy() -> ApiError {
     ApiError(StatusCode::CONFLICT, "a turn is running in this session; stop it first".into())
 }
@@ -146,7 +156,9 @@ async fn get_state(State(st): St) -> ApiResult {
 async fn list_sessions(State(st): St) -> ApiResult {
     let store = st.store.lock().await;
     let mut out = Vec::new();
-    for r in store.list()? {
+    // Desktop mirrors `hx chat`: only terminal (`cli:`) sessions. Telegram,
+    // Slack and one-shot `run:` sessions stay with their own channels.
+    for r in store.list()?.into_iter().filter(|r| r.key.starts_with("cli:")) {
         let preview = store.preview(&r.id, 80)?.unwrap_or_default();
         out.push(SessionDto {
             busy: st.is_busy(&r.key),
@@ -194,6 +206,7 @@ struct KeyBody {
 }
 
 async fn delete_session(State(st): St, Json(b): Json<KeyBody>) -> ApiResult {
+    cli_only(&b.key)?;
     if st.is_busy(&b.key) {
         return Err(busy());
     }
@@ -206,6 +219,7 @@ async fn delete_session(State(st): St, Json(b): Json<KeyBody>) -> ApiResult {
 }
 
 async fn select_session(State(st): St, Json(b): Json<KeyBody>) -> ApiResult {
+    cli_only(&b.key)?;
     let store = st.store.lock().await;
     if !store.exists(&b.key)? {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("no session `{}`", b.key)));
@@ -220,12 +234,14 @@ struct TitleBody {
 }
 
 async fn title_session(State(st): St, Json(b): Json<TitleBody>) -> ApiResult {
+    cli_only(&b.key)?;
     let title = clip_chars(b.title.trim(), 120);
     st.store.lock().await.set_title(&b.key, &title).map_err(|e| ApiError(StatusCode::NOT_FOUND, format!("{e:#}")))?;
     Ok(Json(json!({ "key": b.key, "title": title })))
 }
 
 async fn reset_session(State(st): St, Json(b): Json<KeyBody>) -> ApiResult {
+    cli_only(&b.key)?;
     if st.is_busy(&b.key) {
         return Err(busy());
     }
@@ -239,6 +255,7 @@ struct KeyQuery {
 }
 
 async fn history(State(st): St, Query(q): Query<KeyQuery>) -> ApiResult {
+    cli_only(&q.key)?;
     let store = st.store.lock().await;
     let Some(row) = store.find(&q.key)? else {
         return Ok(Json(json!({ "key": q.key, "title": "", "messages": [], "context": 0 })));
@@ -250,6 +267,7 @@ async fn history(State(st): St, Query(q): Query<KeyQuery>) -> ApiResult {
 }
 
 async fn models(State(st): St, Query(q): Query<KeyQuery>) -> ApiResult {
+    cli_only(&q.key)?;
     let engine = st.kit.engine.read().await;
     let current = crate::channel::commands::session_model(&engine, &q.key, st.default_model.as_deref())?;
     let list: Vec<ModelDto> = crate::connect::model_entries(&engine.cfg, &current)
@@ -268,6 +286,7 @@ struct ModelBody {
 }
 
 async fn set_model(State(st): St, Json(b): Json<ModelBody>) -> ApiResult {
+    cli_only(&b.key)?;
     if b.model.trim().is_empty() {
         return Err(bad("pick a model"));
     }
@@ -307,6 +326,7 @@ async fn set_mode(State(st): St, Json(b): Json<ModeBody>) -> ApiResult {
 
 /// Start a compaction; its result arrives as a `compacted` event.
 async fn compact(State(st): St, Json(b): Json<KeyBody>) -> Result<(StatusCode, Json<Value>), ApiError> {
+    cli_only(&b.key)?;
     if !st.store.lock().await.exists(&b.key)? {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("no session `{}`", b.key)));
     }
@@ -338,9 +358,7 @@ async fn turn(State(st): St, Json(b): Json<TurnBody>) -> Result<(StatusCode, Jso
     if b.images.len() > MAX_IMAGES {
         return Err(bad(format!("at most {MAX_IMAGES} images per message")));
     }
-    if !b.key.contains(':') {
-        return Err(bad("session keys look like `cli:name`"));
-    }
+    cli_only(&b.key)?;
     let mut images = Vec::new();
     for img in &b.images {
         let raw = img.data.split_once("base64,").map_or(img.data.as_str(), |(_, d)| d);
