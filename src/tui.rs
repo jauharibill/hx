@@ -10,6 +10,7 @@
 //!
 //! Built on crossterm only — no ratatui, no extra runtime.
 
+use crate::diff::{DiffRow, FileDiff};
 use crate::cancel::Cancel;
 use anyhow::Result;
 use base64::Engine as _;
@@ -254,12 +255,41 @@ pub struct ToolCall {
     pub ok: Option<bool>,
     pub preview: String,
     pub output: String,
+    /// What a file write changed; shown under the call.
+    pub diff: Option<DiffView>,
     /// When the call started / finished, for the elapsed counter.
     pub started: Instant,
     pub ended: Option<Instant>,
     /// Characters of `detail` the typing animation has revealed so far
     /// (`detail.chars().count()` means the whole command is shown).
     pub revealed: usize,
+}
+
+/// A diff with its screen rows. A finished diff never changes, so it is laid
+/// out once per width instead of on every repaint of a streaming reply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffView {
+    diff: FileDiff,
+    /// `(width, expanded)` that `rows` and `left` were made for.
+    made_for: Option<(usize, bool)>,
+    rows: Vec<Arc<DiffRow>>,
+    /// Lines that did not fit.
+    left: usize,
+}
+
+impl DiffView {
+    fn new(diff: FileDiff) -> Self {
+        DiffView { diff, made_for: None, rows: Vec::new(), left: 0 }
+    }
+
+    fn lay_out(&mut self, width: usize, expanded: bool) {
+        if self.made_for != Some((width, expanded)) {
+            let (rows, left) = self.diff.rows(width, if expanded { DIFF_ROWS_EXPANDED } else { DIFF_ROWS });
+            self.rows = rows.into_iter().map(Arc::new).collect();
+            self.left = left;
+            self.made_for = Some((width, expanded));
+        }
+    }
 }
 
 impl LogLine {
@@ -282,11 +312,13 @@ pub struct Row {
     pub output: bool,
     /// Set on rows of the tool table; `text` then only repeats the cells.
     pub tool: Option<ToolCells>,
+    /// Set on rows of a diff; `text` then only repeats it.
+    pub diff: Option<Arc<DiffRow>>,
 }
 
 impl Row {
     fn plain(text: String, scope: Scope) -> Row {
-        Row { spans: vec![Span::Plain(text.clone())], text, scope, running: false, heading: false, output: false, tool: None }
+        Row { spans: vec![Span::Plain(text.clone())], text, scope, running: false, heading: false, output: false, tool: None, diff: None }
     }
 }
 
@@ -465,6 +497,7 @@ impl Transcript {
                 ok: None,
                 preview: String::new(),
                 output: String::new(),
+                diff: None,
                 started: Instant::now(),
                 ended: None,
                 // The command types out from nothing: the tick loop reveals it.
@@ -480,7 +513,7 @@ impl Transcript {
     /// Complete the newest running call to `name`, turning the row green (or
     /// red on failure) with its result preview. Falls back to appending a new
     /// row when the start was not recorded in this transcript.
-    pub fn tool_finished(&self, name: &str, ok: bool, preview: &str, output: &str) {
+    pub fn tool_finished(&self, name: &str, ok: bool, preview: &str, output: &str, diff: Option<FileDiff>) {
         let mark = if ok { "✓" } else { "✗" };
         let text = format!("{mark} {name}  {preview}");
         let scope = if ok { Scope::Tool } else { Scope::ToolFail };
@@ -502,6 +535,7 @@ impl Transcript {
                 t.ok = Some(ok);
                 t.preview = preview.to_string();
                 t.output = output.to_string();
+                t.diff = diff.map(DiffView::new);
                 t.ended = Some(Instant::now());
             }
             g.rev += 1;
@@ -514,6 +548,7 @@ impl Transcript {
             ok: Some(ok),
             preview: preview.to_string(),
             output: output.to_string(),
+            diff: diff.map(DiffView::new),
             started: Instant::now(),
             ended: Some(Instant::now()),
             revealed: 0,
@@ -939,6 +974,10 @@ impl Transcript {
         if stale {
             let mut rows: Vec<Row> = Vec::new();
             let mut in_list = false;
+            let expanded = g.tools_expanded;
+            for d in g.lines.iter_mut().filter_map(|l| l.tool.as_mut()?.diff.as_mut()) {
+                d.lay_out(width, expanded);
+            }
             let mut entries = tool_entries(&g.lines, g.tools_expanded, width);
             if !g.partial.is_empty() {
                 let mut e = Entry::plain(g.partial.clone(), g.partial_scope.unwrap_or(Scope::Assistant));
@@ -947,7 +986,7 @@ impl Transcript {
             }
             let entries = render_tables(entries, width);
             let mut prev_kind: Option<Scope> = None;
-            for Entry { text, scope, continuation, running, output, tool, .. } in entries {
+            for Entry { text, scope, continuation, running, output, tool, diff, .. } in entries {
                 let text = text.as_str();
                 // One blank row between runs of different kinds (hx vs tool)
                 // and before every prompt, never between same-kind neighbours.
@@ -965,8 +1004,8 @@ impl Transcript {
                     }
                     prev_kind = Some(kind);
                 }
-                if tool.is_some() {
-                    rows.push(Row { running, tool, ..Row::plain(text.to_string(), scope) });
+                if tool.is_some() || diff.is_some() {
+                    rows.push(Row { running, tool, diff, ..Row::plain(text.to_string(), scope) });
                     continue;
                 }
                 let p = pretty_reply_line(text, scope, width, &mut in_list);
@@ -1107,11 +1146,12 @@ struct Entry {
     /// The streamed reply row still being written.
     live: bool,
     tool: Option<ToolCells>,
+    diff: Option<Arc<DiffRow>>,
 }
 
 impl Entry {
     fn plain(text: String, scope: Scope) -> Self {
-        Entry { text, scope, continuation: false, running: false, output: false, live: false, tool: None }
+        Entry { text, scope, continuation: false, running: false, output: false, live: false, tool: None, diff: None }
     }
 }
 
@@ -1221,6 +1261,7 @@ fn render_tables(entries: Vec<Entry>, width: usize) -> Vec<Entry> {
                 output: false,
                 live: false,
                 tool: None,
+                diff: None,
             });
         };
         push(line('┌', '┬', '┐'), first.continuation);
@@ -1244,11 +1285,15 @@ fn clone_entry(e: &Entry) -> Entry {
         output: e.output,
         live: e.live,
         tool: e.tool.clone(),
+        diff: e.diff.clone(),
     }
 }
 
 /// Output lines shown per call in the expanded view before a "… more" note.
 const TOOL_OUTPUT_LINES: usize = 40;
+/// Diff rows shown under a file write, folded and expanded.
+const DIFF_ROWS: usize = 24;
+const DIFF_ROWS_EXPANDED: usize = 400;
 
 /// The key that folds/unfolds tool calls. Ctrl-O works everywhere; Cmd-O only
 /// reaches the app in terminals speaking the kitty keyboard protocol (reported
@@ -1393,7 +1438,8 @@ fn tool_result(c: &ToolCall) -> String {
 }
 
 /// Turn the transcript into wrapper entries. Each tool call is one row of a
-/// table; a run longer than [`TOOL_FOLD`] keeps its newest rows. Expanded,
+/// table; a run longer than [`TOOL_FOLD`] keeps its newest rows and every
+/// file write, whose diff stays readable after the work moved on. Expanded,
 /// every call is shown, followed by its output.
 fn tool_entries(lines: &[LogLine], expanded: bool, width: usize) -> Vec<Entry> {
     let mut out = Vec::new();
@@ -1411,9 +1457,10 @@ fn tool_entries(lines: &[LogLine], expanded: bool, width: usize) -> Vec<Entry> {
         }
         let calls: Vec<&ToolCall> = lines[start..i].iter().filter_map(|l| l.tool.as_ref()).collect();
         let hide = if expanded || calls.len() <= TOOL_FOLD { 0 } else { calls.len() - TOOL_FOLD + 1 };
-        if hide > 0 {
-            let failed = calls[..hide].iter().filter(|c| c.ok == Some(false)).count();
-            let mut text = format!("{hide} earlier steps");
+        let (kept, folded): (Vec<&ToolCall>, Vec<&ToolCall>) = calls[..hide].iter().partition(|c| c.diff.is_some());
+        if !folded.is_empty() {
+            let failed = folded.iter().filter(|c| c.ok == Some(false)).count();
+            let mut text = format!("{} earlier step{}", folded.len(), if folded.len() == 1 { "" } else { "s" });
             if failed > 0 {
                 text.push_str(&format!(", {failed} failed"));
             }
@@ -1427,7 +1474,7 @@ fn tool_entries(lines: &[LogLine], expanded: bool, width: usize) -> Vec<Entry> {
             };
             out.push(Entry { tool: Some(cells), ..Entry::plain(text, Scope::Tool) });
         }
-        for c in &calls[hide..] {
+        for c in kept.iter().chain(&calls[hide..]) {
             out.extend(tool_rows(c, expanded, width));
         }
     }
@@ -1471,7 +1518,15 @@ fn tool_rows(c: &ToolCall, expanded: bool, width: usize) -> Vec<Entry> {
             .join("  ");
         v.push(Entry { continuation: i > 0, running, tool: Some(cells), ..Entry::plain(text, scope) });
     }
-    if expanded && !running {
+    if let Some(d) = &c.diff {
+        let left = d.left;
+        v.extend(d.rows.iter().map(|r| Entry { continuation: true, diff: Some(r.clone()), ..Entry::plain(r.text(), scope) }));
+        if left > 0 {
+            let key = if expanded { String::new() } else { format!("  ({} to show)", tools_key_label()) };
+            let text = format!("   \u{2026} +{left} line{}{key}", if left == 1 { "" } else { "s" });
+            v.push(Entry { continuation: true, output: true, ..Entry::plain(text, scope) });
+        }
+    } else if expanded && !running {
         let body = if c.output.is_empty() { c.preview.as_str() } else { c.output.as_str() };
         let body: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
         let pad = " ".repeat(TOOL_VERB);
@@ -3921,7 +3976,7 @@ mod tests {
         let t = Transcript::new();
         t.push("reply", Scope::Assistant);
         t.tool_started("bash", "ls");
-        t.tool_finished("bash", true, "ok", "ok");
+        t.tool_finished("bash", true, "ok", "ok", None);
         let rows = t.snapshot(60, 10).rows;
         let tool_at = rows.iter().position(|r| r.scope == Scope::Tool).unwrap();
         assert!(tool_row_toggle(&rows, tool_at), "the summary row toggles");
@@ -4476,7 +4531,7 @@ mod elapsed_tests {
         assert!(t.advance_tools());
         assert_eq!(target(&t), "c", "one character a frame for an ordinary command");
         // A finished call does not skip the rest: the typing reads on.
-        t.tool_finished("bash", true, "ok", "ok");
+        t.tool_finished("bash", true, "ok", "ok", None);
         while t.advance_tools() {}
         assert!(!t.has_pending_tools());
         assert!(!t.advance_tools(), "nothing left to type");
@@ -4503,9 +4558,9 @@ mod elapsed_tests {
         while t.advance_tools() {}
         let row = t.snapshot(80, 9).rows.last().unwrap().clone();
         assert!(row.running && row.text.contains("a.txt"));
-        t.tool_finished("read_file", true, "x y", "x\ny\n");
+        t.tool_finished("read_file", true, "x y", "x\ny\n", None);
         t.tool_started("bash", "false");
-        t.tool_finished("bash", false, "", "boom\n(exit 3)");
+        t.tool_finished("bash", false, "", "boom\n(exit 3)", None);
         let rows = t.snapshot(80, 9).rows;
         let cells = |r: &Row| r.tool.clone().unwrap();
         assert_eq!(rows.len(), 4, "reply, gap, two calls: {rows:?}");
@@ -4513,12 +4568,33 @@ mod elapsed_tests {
         assert_eq!((rows[3].scope, cells(&rows[3]).result.as_str()), (Scope::ToolFail, "exit 3"));
         for i in 0..8 {
             t.tool_started("bash", &format!("echo {i}"));
-            t.tool_finished("bash", true, "", "ok");
+            t.tool_finished("bash", true, "", "ok", None);
         }
         let rows = t.snapshot(80, 20).rows;
         assert_eq!(rows.len(), 2 + TOOL_FOLD);
         assert_eq!(rows[2].text, "6 earlier steps, 1 failed", "a hidden failure is still counted");
         assert!(tool_row_toggle(&rows, 2), "clicking it unfolds");
+    }
+
+    #[test]
+    fn a_file_write_keeps_its_diff_under_the_call() {
+        let t = Transcript::new();
+        t.tool_started("write_file", "a.rs");
+        let d = crate::diff::diff("", &"x\n".repeat(30));
+        t.tool_finished("write_file", true, "ok", "ok", Some(d));
+        let rows = t.snapshot(80, 100).rows;
+        assert_eq!(rows.iter().filter(|r| r.diff.is_some()).count(), DIFF_ROWS);
+        assert!(rows.last().unwrap().text.contains("+6 lines"), "{rows:?}");
+        assert!(tool_row_toggle(&rows, 3), "clicking the diff unfolds it");
+        for _ in 0..8 {
+            t.tool_started("bash", "true");
+            t.tool_finished("bash", true, "", "ok", None);
+        }
+        let rows = t.snapshot(80, 100).rows;
+        assert_eq!(rows[0].text, "4 earlier steps", "the write is not one of the folded steps");
+        assert_eq!(rows.iter().filter(|r| r.diff.is_some()).count(), DIFF_ROWS);
+        t.toggle_tools_expanded();
+        assert_eq!(t.snapshot(80, 100).rows.iter().filter(|r| r.diff.is_some()).count(), 30);
     }
 
     #[test]
@@ -4530,7 +4606,7 @@ mod elapsed_tests {
         while t.advance_tools() {}
         let joined: String = t.snapshot(70, 30).rows.iter().map(|r| r.text.clone()).collect();
         assert_eq!(joined.matches("tail -20").count(), 3, "a running command is never clipped");
-        t.tool_finished("bash", true, "", &long);
+        t.tool_finished("bash", true, "", &long, None);
         assert_eq!(t.snapshot(70, 30).rows.len(), 1, "one row once done");
         t.toggle_tools_expanded();
         let rows = t.snapshot(70, 200).rows;

@@ -2096,14 +2096,14 @@ impl Repl {
                 }
                 transcript.tool_started(&name, &detail);
             }
-            AgentEvent::ToolEnd { name, ok, preview, output } => {
+            AgentEvent::ToolEnd { name, ok, preview, output, diff } => {
                 transcript.finish_partial();
                 if piped {
                     let mark = if ok { "✓" } else { "✗" };
                     let scope = if ok { Scope::Tool } else { Scope::ToolFail };
                     println!("{}", crate::tui::scope_prefix(scope, &format!("{mark} {name}  {preview}")));
                 }
-                transcript.tool_finished(&name, ok, &preview, &output);
+                transcript.tool_finished(&name, ok, &preview, &output, diff);
             }
             AgentEvent::Warning(w) => {
                 transcript.finish_partial();

@@ -81,8 +81,9 @@ pub enum AgentEvent {
     TextDelta(String),
     ToolStart { name: String, detail: String },
     /// `preview` is a one-line clip of the result; `output` keeps the
-    /// (clipped) multi-line result for the expanded log view.
-    ToolEnd { name: String, ok: bool, preview: String, output: String },
+    /// (clipped) multi-line result for the expanded log view. `diff` is what
+    /// a file write changed.
+    ToolEnd { name: String, ok: bool, preview: String, output: String, diff: Option<crate::diff::FileDiff> },
     /// Live context estimate while a turn is running: the token count the
     /// next provider request would carry. No text — the renderer just
     /// repaints the meter from it. The REPL maps `used` against the window.
@@ -606,6 +607,8 @@ impl Agent {
                 self.check_cancel()?;
                 let Part::ToolUse { id, name, input } = p else { continue };
                 emit(AgentEvent::ToolStart { name: name.clone(), detail: tool_detail(name, input) });
+                // Taken now: once the tool has run, the old content is gone.
+                let diff = crate::diff::for_call(&self.tools.workdir, name, input);
                 let mut res = match guard::check(
                     self.mode,
                     &self.tools.workdir,
@@ -622,7 +625,7 @@ impl Agent {
                     Decision::Ask(mut req) => {
                         req.detail = tool_full(name, input);
                         if !req.credential {
-                            req.diff = crate::diff::for_call(&self.tools.workdir, name, input);
+                            req.diff = diff.clone();
                         }
                         // A guardrail prompt is bounded: if nobody answers
                         // within `[guardrails] ask_timeout_secs`, the
@@ -701,7 +704,8 @@ impl Agent {
                 }
                 let preview = crate::tools::clip(&res.content, 160).replace('\n', " ");
                 let output = crate::tools::clip(&res.content, 4000);
-                emit(AgentEvent::ToolEnd { name: name.clone(), ok: !res.is_error, preview, output });
+                let diff = diff.filter(|_| !res.is_error);
+                emit(AgentEvent::ToolEnd { name: name.clone(), ok: !res.is_error, preview, output, diff });
                 results.push(Part::ToolResult { id: id.clone(), content: res.content, is_error: res.is_error });
             }
             history.push(Message { role: Role::User, parts: results });
@@ -1288,6 +1292,39 @@ mod tests {
         assert_eq!(seen.len(), 1, "one drain: {seen:?}");
         let joined = seen[0].replace('\u{b7}', " ");
         assert!(joined.contains("first") && joined.find("first") < joined.find("second"), "{joined}");
+    }
+
+    #[tokio::test]
+    async fn a_finished_edit_reports_what_it_changed() {
+        let dir = std::env::temp_dir().join(format!("hx-editdiff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.php"), "one\ntwo\n").unwrap();
+        let tools = ToolRegistry::new(vec!["edit_file".into()], dir.clone(), crate::config::Limits::default());
+        let edit = |id: &str, from: &str| StreamEvent::ToolUse {
+            id: id.into(),
+            name: "edit_file".into(),
+            input: serde_json::json!({"path": "a.php", "old_text": from, "new_text": "TWO"}),
+        };
+        let provider = Arc::new(MockProvider::new(vec![
+            vec![edit("c1", "two"), edit("c2", "missing"), StreamEvent::Done(Usage::default())],
+            vec![StreamEvent::Text("done".into()), StreamEvent::Done(Usage::default())],
+        ]));
+        let agent = Agent::new(provider, "m".into(), "sys".into(), tools, false, 5, 100, 80_000)
+            .with_mode(PermissionMode::FullAccess);
+        let mut ends = Vec::new();
+        agent
+            .turn(&mut Vec::new(), "go", &mut |ev| {
+                if let AgentEvent::ToolEnd { ok, diff, .. } = ev {
+                    ends.push((ok, diff));
+                }
+            })
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let d = ends[0].1.as_ref().expect("no approval was asked, the diff is still there");
+        let lines: Vec<&str> = d.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!((ends[0].0, lines), (true, vec!["one", "two", "TWO"]));
+        assert_eq!(ends[1], (false, None), "a failed edit changed nothing");
     }
 
     #[tokio::test]

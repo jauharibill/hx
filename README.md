@@ -198,9 +198,14 @@ running call shows its full command, wrapped, and the command types itself out
 one character per frame — it keeps reading out after the call finishes, so a
 run is visible as it happens (a very long command speeds up instead of taking
 more than a few seconds). A run of more than five calls folds its oldest into
-`12 earlier steps`. Clicking a tool row, or pressing Cmd+O on macOS (Ctrl+O
+`12 earlier steps`; file writes stay visible. Clicking a tool row, or pressing Cmd+O on macOS (Ctrl+O
 elsewhere), shows every call with its output (up to 40 lines each); do it
 again to fold.
+
+A file write also shows its diff under the call, in every permission mode:
+removed lines on red, added lines on green, the words that changed on a
+stronger shade, and the code itself coloured. Up to 24 rows are shown, or 400
+after pressing the same key. Credential files (`.env`, keys) are never shown.
 
 An approval takes **one key**: `y` allows, `n` or Esc denies, Enter alone
 denies. File writes show their diff first, and a long command or diff scrolls
@@ -813,7 +818,7 @@ src/setup.rs       interactive wizards: hx connect (provider) and hx setup (Tele
 src/connect.rs     provider catalog + shared connect wizard (built-in and named custom providers)
 src/skills.rs      SKILL.md discovery/frontmatter parser + system prompt index
 src/frame.rs       chat screen layout and colours
-src/diff.rs        file diffs shown in approvals
+src/diff.rs        file diffs shown in approvals and in the log
 src/guard.rs       permission levels, approval prompts, credential/database guardrails
 src/mcp.rs         MCP client: stdio, Streamable HTTP, legacy SSE, tool routing
 src/model.rs       normalized Message / Part / ToolSpec / Usage

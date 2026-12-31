@@ -10,7 +10,7 @@
 //! The gauge is the rule above the prompt: it thickens as the context fills,
 //! and its tick marks where older messages get summarised.
 
-use crate::diff::{FileDiff, Kind};
+use crate::diff::{DiffRow, FileDiff, Kind, Tok};
 use crate::guard::ApprovalRequest;
 use crate::tui::{
     compact_tokens, display_width, input_max_rows, input_pad_rows, input_rows, input_window_start,
@@ -65,8 +65,18 @@ pub struct Theme {
     on_plan: String,
     select: String,
     key: String,
+    /// Line number and sign of an added / removed line.
     add: String,
     del: String,
+    /// Backgrounds of such a line: `(line, changed words)`. Empty with 16
+    /// colours, where the line takes the colour of its sign instead.
+    add_bg: (String, String),
+    del_bg: (String, String),
+    /// Code on those backgrounds.
+    text: String,
+    string: String,
+    keyword: String,
+    call: String,
     back: String,
     /// Helix half blocks: front strand over back strand, and the reverse.
     front_back: String,
@@ -108,6 +118,12 @@ impl Theme {
                 key: s("7"),
                 add: s("32"),
                 del: s("31"),
+                add_bg: Default::default(),
+                del_bg: Default::default(),
+                text: String::new(),
+                string: s("33"),
+                keyword: s("35"),
+                call: s("36"),
                 back: s("90"),
                 front_back: s(if light { "30;100" } else { "37;100" }),
                 back_front: s(if light { "90;40" } else { "90;47" }),
@@ -117,19 +133,35 @@ impl Theme {
         let on = |c: Rgb, b: Rgb| format!("{};{}", paint_code(38, c, depth), paint_code(48, b, depth));
         let (steel, dim, line, band, text, ink): (Rgb, Rgb, Rgb, Rgb, Rgb, Rgb);
         let (ask, yolo, plan, ok, back): (Rgb, Rgb, Rgb, Rgb, Rgb);
-        let (add, del): ((Rgb, Rgb), (Rgb, Rgb));
+        let bg = |(line, word): (Rgb, Rgb)| (paint_code(48, line, depth), paint_code(48, word, depth));
+        // `(sign, line background, changed words background)`
+        let (mut add, mut del): ((Rgb, Rgb, Rgb), (Rgb, Rgb, Rgb));
+        let (string, keyword, call): (Rgb, Rgb, Rgb);
         if light {
             (steel, dim, line) = ((51, 55, 62), (80, 85, 94), (154, 159, 167));
             (band, text, ink) = ((208, 212, 217), (21, 22, 26), (255, 255, 255));
             (ask, yolo, plan, ok) = ((29, 79, 145), (158, 42, 32), (107, 74, 0), (31, 94, 58));
             back = (165, 170, 178);
-            (add, del) = (((20, 70, 42), (205, 232, 215)), ((120, 28, 20), (246, 214, 210)));
+            add = ((20, 70, 42), (205, 232, 215), (148, 211, 170));
+            del = ((120, 28, 20), (246, 214, 210), (238, 166, 158));
+            (string, keyword, call) = ((92, 74, 0), (150, 24, 84), (24, 78, 120));
+            if depth == Depth::C256 {
+                // The palette has few pale tints: name them, or both turn grey.
+                (add.1, add.2) = ((215, 255, 215), (135, 215, 135));
+                (del.1, del.2) = ((255, 215, 215), (255, 175, 175));
+            }
         } else {
             (steel, dim, line) = ((184, 188, 193), (143, 148, 156), (74, 78, 87));
             (band, text, ink) = ((38, 41, 48), (228, 230, 233), (21, 22, 26));
             (ask, yolo, plan, ok) = ((138, 184, 238), (244, 133, 122), (227, 191, 106), (143, 203, 165));
             back = (71, 75, 84);
-            (add, del) = (((169, 221, 187), (29, 51, 41)), ((246, 169, 161), (61, 36, 37)));
+            add = ((169, 221, 187), (30, 70, 38), (44, 112, 56));
+            del = ((246, 169, 161), (84, 26, 24), (138, 44, 40));
+            (string, keyword, call) = ((220, 214, 140), (255, 145, 175), (166, 220, 90));
+            if depth == Depth::C256 {
+                (add.1, add.2) = ((0, 95, 0), (0, 135, 0));
+                (del.1, del.2) = ((95, 0, 0), (135, 0, 0));
+            }
         }
         Theme {
             color,
@@ -152,6 +184,12 @@ impl Theme {
             key: format!("1;{}", on(text, band)),
             add: on(add.0, add.1),
             del: on(del.0, del.1),
+            add_bg: bg((add.1, add.2)),
+            del_bg: bg((del.1, del.2)),
+            text: fg(text),
+            string: fg(string),
+            keyword: fg(keyword),
+            call: fg(call),
             back: fg(back),
             front_back: on(steel, back),
             back_front: on(back, steel),
@@ -560,11 +598,48 @@ fn tool_ln(row: &Row, th: &Theme, width: usize) -> Ln {
     ln.add("", "  ").add(if row.running { &th.warn } else { &th.dim }, right(&time, cols.time))
 }
 
+/// One row of a diff, `width` cells: number, sign and code, on a background
+/// that says added or removed and is stronger under the words that changed.
+fn diff_ln(row: &DiffRow, th: &Theme, width: usize) -> Ln {
+    let (gutter, bg) = match row.kind {
+        Kind::Add => (&th.add, Some(&th.add_bg)),
+        Kind::Del => (&th.del, Some(&th.del_bg)),
+        Kind::Same => (&th.dim, None),
+        Kind::Gap => (&th.line, None),
+    };
+    let mut ln = Ln::of(gutter, &row.gutter);
+    for p in &row.pieces {
+        let syntax = match p.tok {
+            Tok::Plain => "",
+            Tok::Str => &th.string,
+            Tok::Keyword => &th.keyword,
+            Tok::Call => &th.call,
+            Tok::Comment => &th.dim,
+        };
+        let code = match bg {
+            None => syntax.to_string(),
+            Some((line, _)) if line.is_empty() => format!("{gutter}{}", if p.hot { ";7" } else { "" }),
+            // Changed words and removed lines stay plain: the background is
+            // the message there, and it needs the contrast.
+            Some((_, word)) if p.hot => format!("{};{word}", th.text),
+            Some((line, _)) if syntax.is_empty() || row.kind == Kind::Del => format!("{};{line}", th.text),
+            Some((line, _)) => format!("{syntax};{line}"),
+        };
+        ln = ln.add(&code, &p.text);
+    }
+    let ln = ln.clip(width);
+    let gap = " ".repeat(width.saturating_sub(ln.width()));
+    ln.add(if bg.is_some() { gutter } else { "" }, gap)
+}
+
 /// One log row, exactly `width` cells plus the margins.
 fn log_line(row: &Row, th: &Theme, width: usize) -> String {
     let margin = " ".repeat(MARGIN);
     if row.tool.is_some() {
         return format!("{margin}{}{margin}", tool_ln(row, th, width).clip(width).pad(width).paint(th));
+    }
+    if let Some(d) = &row.diff {
+        return format!("{margin}{}{margin}", diff_ln(d, th, width).paint(th));
     }
     if row.scope == Scope::User {
         // The band reaches one cell past the text on both sides, so the
@@ -817,28 +892,8 @@ impl Ask {
 
     fn body(&self, th: &Theme, width: usize) -> Vec<Ln> {
         if let Some(d) = &self.diff {
-            let no_w = d.lines.iter().map(|l| l.no.to_string().len()).max().unwrap_or(1).max(4);
-            let text_w = width.saturating_sub(no_w + 5).max(8);
-            let mut out = Vec::new();
-            for l in &d.lines {
-                let (sign, code) = match l.kind {
-                    Kind::Add => ("+", th.add.as_str()),
-                    Kind::Del => ("-", th.del.as_str()),
-                    Kind::Same => (" ", th.dim.as_str()),
-                    Kind::Gap => {
-                        out.push(Ln::of(&th.line, format!("{:>no_w$}", "\u{22ee}")));
-                        continue;
-                    }
-                };
-                // Wrapped, never clipped: what is approved is what is shown.
-                for (i, part) in wrap_line(&l.text, text_w).into_iter().enumerate() {
-                    let (no, sign) = if i == 0 { (l.no.to_string(), sign) } else { (String::new(), " ") };
-                    let text = format!("{no:>no_w$}  {sign}  {part}");
-                    let gap = " ".repeat(width.saturating_sub(display_width(&text)));
-                    out.push(Ln::of(code, format!("{text}{gap}")));
-                }
-            }
-            return out;
+            // Wrapped, never clipped: what is approved is what is shown.
+            return d.rows(width, usize::MAX).0.iter().map(|r| diff_ln(r, th, width)).collect();
         }
         if self.detail.is_empty() {
             return Vec::new();
@@ -1201,8 +1256,15 @@ mod tests {
         full.push("Label: a **bold** reply\n| a | b |\n|---|---|\n| 1 | 2 |", Scope::Assistant);
         for i in 0..9 {
             full.tool_started("bash", &format!("echo {i} {}", "long ".repeat(30)));
-            full.tool_finished("bash", i % 2 == 0, "ok", "out\ttab\n\u{1b}[31mred");
+            full.tool_finished("bash", i % 2 == 0, "ok", "out\ttab\n\u{1b}[31mred", None);
         }
+        let mut d = crate::diff::diff(
+            "\tif (a) {\n日本語 \u{1b}[31mred = 'x'\n",
+            &format!("\tif (b) {{\n日本語 \u{1b}[32mred = 'y' {}\nnew\r\n", "説明 ".repeat(60)),
+        );
+        d.code = true;
+        full.tool_started("edit_file", "a.php");
+        full.tool_finished("edit_file", true, "ok", "ok", Some(d));
         full.toggle_keys();
         full.set_busy(true);
         full.tool_started("bash", &"very long command ".repeat(30));
@@ -1361,6 +1423,29 @@ mod tests {
         assert!(has(&s, "enter queue   ctrl+s steer") && !has(&s, "esc to stop"), "{s:#?}");
         t.set_busy(false);
         assert!(!has(&case(&t).screen(120, 30), "Editing"));
+    }
+
+    #[test]
+    fn a_finished_edit_shows_its_diff_in_the_log() {
+        let t = chat();
+        t.tool_started("edit_file", "a.php");
+        let mut d = crate::diff::diff("if ($s !== 'old') {\n", "if ($s === 'new') {\n");
+        d.code = true;
+        t.tool_finished("edit_file", true, "ok", "ok", Some(d));
+        let s = case(&t).screen(80, 24);
+        assert!(has(&s, "1  -  if ($s !== 'old') {") && has(&s, "1  +  if ($s === 'new') {"), "{s:#?}");
+        for light in [false, true] {
+            for depth in [Depth::True, Depth::C256, Depth::C16] {
+                let th = Theme::new(true, depth, light);
+                let raw = Case { th: th.clone(), ..case(&t) }.frame(80, 24).lines;
+                let add = raw.iter().find(|l| strip_ansi(l).contains("===")).unwrap();
+                let word = if depth == Depth::C16 { "7m".to_string() } else { format!("{}m", th.add_bg.1) };
+                assert!(add.contains(&format!("{word}new")), "{depth:?} {light}: {add:?}");
+                let shades = [&th.add_bg.0, &th.add_bg.1, &th.del_bg.0, &th.del_bg.1];
+                let distinct: std::collections::HashSet<_> = shades.iter().collect();
+                assert!(depth == Depth::C16 || distinct.len() == 4, "{depth:?} {light}: {shades:?}");
+            }
+        }
     }
 
     #[test]
