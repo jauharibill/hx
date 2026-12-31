@@ -170,7 +170,7 @@ fn named_key(chat: &str, name: &str) -> Result<String> {
 /// The model a session uses: what `/models` or `/reasoning` left, else the
 /// `serve --model` default. The stored permission is never applied: a chat
 /// must not raise the one `hx serve` was started with.
-fn session_model(engine: &Engine, key: &str, default: Option<&str>) -> Result<ResolvedModel> {
+pub(crate) fn session_model(engine: &Engine, key: &str, default: Option<&str>) -> Result<ResolvedModel> {
     let stored = crate::config::load_session_settings(key).filter(|s| !s.model.is_empty());
     let mut model = match stored {
         Some(s) => s.resolve(&engine.cfg)?,
@@ -183,7 +183,7 @@ fn session_model(engine: &Engine, key: &str, default: Option<&str>) -> Result<Re
 }
 
 /// Store the model choice, leaving the permission `hx chat` recorded alone.
-fn save_model(key: &str, model: &ResolvedModel) -> Result<()> {
+pub(crate) fn save_model(key: &str, model: &ResolvedModel) -> Result<()> {
     let mode = crate::config::load_session_settings(key).map(|s| s.mode).unwrap_or_default();
     crate::config::save_session_settings(key, &SessionSettings::from_resolved(model, &mode))
 }

@@ -29,7 +29,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
+axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "json", "query"] }
 
 [profile.release]
 lto = "thin"
 strip = false
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

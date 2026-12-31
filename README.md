@@ -666,6 +666,32 @@ hx doctor                              config + reachability probe
 
 Session keys: `cli:<name>` for chat/run `--session`, `run:<rand>` for throwaway runs, `tg:<chat_id>[:<name>]` for Telegram, `slack:<channel>[:<thread_ts>]` for Slack — see [Sessions](#sessions).
 
+## Desktop (web UI)
+
+`hx desktop` runs Helix in a desktop window: a local web UI over the same engine, sessions, config and models as the terminal UI.
+
+```bash
+hx desktop                          # opens an app window (Chrome --app, else default browser)
+hx desktop --no-open --port 7900    # just print the URL
+hx desktop --workdir ~/code/app --model deepseek --mode ask
+```
+
+- **Local only**: binds `127.0.0.1`; every request needs a random per-launch token (it's in the printed/opened URL). Without it you get `401`.
+- **Self-contained**: HTML/CSS/JS are embedded in the binary. No npm, no CDN, no external network assets.
+- **Sessions sidebar**: the same store as `hx sessions`. You can create, switch, rename, reset and delete.
+- **Chat**: answers stream live over SSE. Markdown and code blocks render, and tool calls fold out. Usage is shown per turn. A **Stop** button cancels the turn.
+- **Approvals**: in `--mode ask`, tool calls that need permission appear as approve/deny cards.
+- **Model picker** per session (presets and `[[custom_providers]]`). Images can be pasted, dropped or picked.
+- Light/dark theme follows the OS. API keys are never sent to the page.
+
+| Flag | Default | |
+|---|---|---|
+| `--port` | `7878` | port on 127.0.0.1 |
+| `--no-open` | off | print the URL only |
+| `--workdir` | `[tools] workdir`, else cwd | where the agent's tools run |
+| `--model` | config default | model for sessions with none stored |
+| `--mode` | config | `plan` \| `ask` \| `yolo` |
+
 ## Channels
 
 Fastest path: run the interactive wizard, then start the gateway.

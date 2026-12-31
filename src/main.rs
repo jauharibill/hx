@@ -4,6 +4,7 @@ mod cancel;
 mod channel;
 mod config;
 mod connect;
+mod desktop;
 mod diff;
 mod engine;
 mod frame;
@@ -133,6 +134,21 @@ enum Cmd {
     Service {
         #[command(subcommand)]
         action: Option<ServiceAction>,
+    },
+    /// Local web UI (desktop window) over the same engine, sessions and config
+    Desktop {
+        /// Port on 127.0.0.1
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        /// Only print the URL; don't open a window
+        #[arg(long)]
+        no_open: bool,
+        /// Working directory for the agent's tools (default: [tools] workdir, else the current dir)
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+        /// Default model for sessions that have none stored (preset or model id)
+        #[arg(long)]
+        model: Option<String>,
     },
     /// List configured models / presets
     Models,
@@ -336,6 +352,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Cmd::Serve { channel, model, .. } => cmd_serve(cfg_arg, &channel, model, mode).await,
         Cmd::Service { action } => cmd_service(cfg_arg, action.unwrap_or(ServiceAction::Status)),
+        Cmd::Desktop { port, no_open, workdir, model } => cmd_desktop(cfg_arg, port, no_open, workdir, model, mode).await,
     }
 }
 
@@ -907,6 +924,30 @@ async fn cmd_chat(
     let allow_shell = Config::load(cfg_arg)?.tools.allow_shell;
     let engine = load_engine(cfg_arg, allow_shell, mode)?;
     repl::run(engine, session, model, reasoning, mode, plain).await
+}
+
+async fn cmd_desktop(
+    cfg_arg: Option<&std::path::Path>,
+    port: u16,
+    no_open: bool,
+    workdir: Option<PathBuf>,
+    model: Option<String>,
+    mode: Option<PermissionMode>,
+) -> Result<()> {
+    let cfg = Config::load(cfg_arg)?;
+    // Same shell policy as `hx chat`: the person at the window approves.
+    let allow_shell = cfg.tools.allow_shell;
+    let workdir = match workdir {
+        Some(w) => Some(std::fs::canonicalize(&w).map_err(|e| anyhow!("--workdir {}: {e}", w.display()))?),
+        None if !cfg.tools.workdir.is_empty() => Some(PathBuf::from(&cfg.tools.workdir)),
+        None => None,
+    };
+    let store = Store::open(&state_db_path())?;
+    let mut engine = Engine::new(cfg, store, workdir, allow_shell).with_config_path(Some(Config::path(cfg_arg)));
+    if let Some(mode) = mode {
+        engine.set_mode(mode);
+    }
+    desktop::run(engine, desktop::Options { port, no_open, default_model: model }).await
 }
 
 async fn cmd_serve(
