@@ -3,55 +3,61 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
 <title>Helix</title>
+<meta name="color-scheme" content="light dark">
 <link rel="stylesheet" href="/app.css?token=__TOKEN__">
 </head>
 <body>
-<div id="app">
-  <aside id="sidebar">
-    <div class="side-head">
-      <span class="brand">Helix</span>
-      <button id="new-session" type="button" title="New session">+ New</button>
+<div class="app" id="app">
+  <aside id="side" aria-label="Sessions">
+    <div class="top">
+      <svg class="logo" viewBox="8 8 48 48" aria-hidden="true"><path d="M17 10 27 15.8V25.9L17 31.7Z"/><path d="M17 54V35.2L37 23.6V15.8L47 10V28.8L27 40.4V48.2Z"/><path d="M47 54 37 48.2V38.1L47 32.3Z"/></svg>
+      <strong>Helix</strong>
+      <button type="button" id="new" class="solid">New chat</button>
     </div>
-    <ul id="sessions" aria-label="Sessions"></ul>
-    <div class="side-foot">
-      <div id="workdir" class="mono" title="Working directory"></div>
-      <div id="meta"></div>
-    </div>
+    <input id="find" type="search" placeholder="Search sessions" aria-label="Search sessions" autocomplete="off">
+    <div class="seg" id="from" role="group" aria-label="Show sessions from"></div>
+    <nav id="list" aria-label="Session list"></nav>
+    <footer><code id="workdir" title="Working directory"></code><span id="meta"></span></footer>
   </aside>
-  <main id="main">
-    <header id="topbar">
-      <div class="title-wrap">
-        <h1 id="session-title">No session</h1>
-        <span id="session-key" class="mono dim"></span>
-      </div>
-      <div class="actions">
-        <select id="model" aria-label="Model" title="Model"></select>
-        <button id="rename" type="button">Rename</button>
-        <button id="reset" type="button">Reset</button>
-        <button id="delete" type="button" class="danger">Delete</button>
+  <button type="button" id="shade" aria-label="Close session list"></button>
+
+  <main>
+    <header>
+      <button type="button" id="burger" class="icon" aria-label="Show sessions" aria-controls="side"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14"/></svg></button>
+      <div class="ttl"><h1><button type="button" id="title" title="Rename"></button></h1><input id="rename" aria-label="Session name" hidden><code id="sid"></code></div>
+      <button type="button" id="more" class="icon" aria-label="Session actions" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 20 20" aria-hidden="true"><path class="dots" d="M4 10h.01M10 10h.01M16 10h.01"/></svg></button>
+      <div id="menu" role="menu" hidden>
+        <button type="button" role="menuitem" data-do="rename">Rename</button>
+        <button type="button" role="menuitem" data-do="reset">Clear messages</button>
+        <button type="button" role="menuitem" data-do="delete" class="danger">Delete session</button>
       </div>
     </header>
-    <div id="banner" hidden></div>
-    <section id="log" aria-live="polite"></section>
-    <form id="composer" autocomplete="off">
-      <div id="attachments"></div>
-      <div class="row">
-        <textarea id="prompt" rows="2" placeholder="Message Helix — Enter to send, Shift+Enter for a new line, paste or drop images"></textarea>
-        <div class="buttons">
-          <label class="attach" title="Attach image">
-            <input id="file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
-            <span>Image</span>
-          </label>
-          <button id="send" type="submit" class="primary">Send</button>
-          <button id="stop" type="button" class="danger" hidden>Stop</button>
+    <div id="banner" role="status" hidden></div>
+    <div id="scroll">
+      <div id="log" aria-live="polite"></div>
+      <div id="working" role="status" hidden><div class="helix" aria-hidden="true"><i></i></div><span>Working</span></div>
+    </div>
+    <div class="dock">
+      <form id="box">
+        <div id="slash" role="listbox" aria-label="Commands" hidden></div>
+        <div id="pics"></div>
+        <textarea id="msg" rows="1" placeholder="Message Helix, or type / for commands" aria-label="Message"></textarea>
+        <div class="bar">
+          <button type="button" id="img" class="icon" aria-label="Attach image" title="Attach image, or paste or drop one"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14v12H3zM3 13.5l4-4 3.5 3.5 2.5-2.5 4 4M12.7 7.3h.01"/></svg></button>
+          <input id="file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+          <div class="seg" id="mode" role="group" aria-label="Permission mode"></div>
+          <select id="model" aria-label="Model"></select>
+          <span id="ctx" title="Estimated context used" hidden><progress max="100" value="0" aria-hidden="true"></progress><span></span></span>
+          <button id="send" class="solid">Send</button>
+          <button type="button" id="stop" hidden>Stop</button>
         </div>
-      </div>
-      <div id="status" class="dim"></div>
-    </form>
+      </form>
+      <p id="hint" role="status"></p>
+    </div>
   </main>
 </div>
+<dialog id="ask"><h2></h2><p></p><form method="dialog"><button value="">Cancel</button><button value="ok" class="danger"></button></form></dialog>
 <script src="/app.js?token=__TOKEN__"></script>
 </body>
 </html>

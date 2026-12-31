@@ -66,7 +66,7 @@ fn j(s: &str) -> Value {
 async fn every_route_needs_the_token() {
     let (st, _dir) = test_state();
     let app = router(st);
-    for (m, uri) in [("GET", "/"), ("GET", "/app.js"), ("GET", "/api/state"), ("GET", "/api/sessions"), ("GET", "/api/events")] {
+    for (m, uri) in [("GET", "/"), ("GET", "/app.js"), ("GET", "/helix.svg"), ("GET", "/fonts/geist.woff2"), ("GET", "/api/state"), ("GET", "/api/sessions"), ("GET", "/api/events")] {
         assert_eq!(call(&app, m, uri, None, None).await.0, StatusCode::UNAUTHORIZED, "{m} {uri} without token");
         assert_eq!(call(&app, m, uri, Some("wrong"), None).await.0, StatusCode::UNAUTHORIZED, "{m} {uri} wrong token");
         let q = format!("{uri}?token=nope");
@@ -300,4 +300,66 @@ async fn large_image_bodies_pass_the_body_limit() {
     let (s, b) = call(&app, "POST", "/api/turn", Some(TOKEN), Some(json!({"key": "cli:a", "prompt": "x", "images": [{"data": data}]}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     assert!(b.contains("image"), "{b}");
+}
+
+#[tokio::test]
+async fn stylesheet_assets_load_with_the_token() {
+    let (st, _dir) = test_state();
+    let app = router(st);
+    let (s, css) = call(&app, "GET", "/app.css", Some(TOKEN), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!css.contains("__TOKEN__"));
+    let urls: Vec<&str> = css.split("url(\"").skip(1).filter_map(|r| r.split('"').next()).collect();
+    assert!(urls.len() >= 4, "{urls:?}");
+    for url in urls {
+        assert_eq!(call(&app, "GET", url, None, None).await.0, StatusCode::OK, "{url}");
+    }
+    let (s, _) = call(&app, "GET", "/fonts/nope.woff2", Some(TOKEN), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn mode_switches_only_between_turns() {
+    let (st, _dir) = test_state();
+    let app = router(st.clone());
+    let set = |m: &'static str| call(&app, "POST", "/api/mode", Some(TOKEN), Some(json!({ "mode": m })));
+    assert_eq!(call(&app, "POST", "/api/mode", None, Some(json!({"mode": "yolo"}))).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(set("plan").await.0, StatusCode::OK);
+    let (_, b) = call(&app, "GET", "/api/state", Some(TOKEN), None).await;
+    assert_eq!(j(&b)["mode"], "plan");
+    assert!(j(&b)["context_budget"].as_u64().unwrap() > 0);
+    assert_eq!(set("root").await.0, StatusCode::BAD_REQUEST);
+
+    st.claim("cli:a", "t1", Cancel::new()).unwrap();
+    assert_eq!(set("yolo").await.0, StatusCode::CONFLICT);
+    st.release("cli:a");
+    assert_eq!(st.kit.engine.read().await.mode().label(), "plan");
+    let (_, log, _) = st.subscribe(0);
+    assert_eq!(log.iter().filter(|e| matches!(e.event, UiEvent::Mode { .. })).count(), 1);
+}
+
+#[tokio::test]
+async fn compact_reports_over_the_event_stream() {
+    let (st, _dir) = test_state();
+    let app = router(st.clone());
+    let compact = |k: &'static str| call(&app, "POST", "/api/compact", Some(TOKEN), Some(json!({ "key": k })));
+    assert_eq!(compact("cli:none").await.0, StatusCode::NOT_FOUND);
+    call(&app, "POST", "/api/sessions", Some(TOKEN), Some(json!({"name": "a"}))).await;
+    st.claim("cli:a", "t1", Cancel::new()).unwrap();
+    assert_eq!(compact("cli:a").await.0, StatusCode::CONFLICT);
+    st.release("cli:a");
+    assert_eq!(compact("cli:a").await.0, StatusCode::ACCEPTED);
+    for _ in 0..200 {
+        if !st.is_busy("cli:a") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(!st.is_busy("cli:a"));
+    let (_, log, _) = st.subscribe(0);
+    // Too short to compact: no provider call, and the report says so.
+    assert!(
+        log.iter().any(|e| matches!(&e.event, UiEvent::Compacted { ok: true, message } if message.contains("nothing to compact"))),
+        "{log:?}"
+    );
 }

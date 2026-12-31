@@ -15,11 +15,15 @@ pub enum UiEvent {
     TextDelta { text: String },
     /// `id` is per turn: `AgentEvent` carries none, so the runner numbers them.
     ToolStart { id: u64, name: String, detail: String },
-    ToolEnd { id: u64, name: String, ok: bool, preview: String, output: String },
+    ToolEnd { id: u64, name: String, ok: bool, preview: String, output: String, diff: Option<WireDiff> },
     Context { used: usize },
     Warning { message: String },
     Steered { text: String },
     Title { title: String },
+    /// The permission mode changed (it applies to every session of this window).
+    Mode { mode: &'static str },
+    /// A manual compaction ended; `message` is its one-line report or error.
+    Compacted { ok: bool, message: String },
     Approval(Approval),
     /// `allow` is None when the agent stopped waiting (guardrail timeout).
     ApprovalResolved { id: String, allow: Option<bool> },
@@ -142,7 +146,7 @@ impl ToolIds {
                 self.open.push((self.next, name.clone()));
                 UiEvent::ToolStart { id: self.next, name, detail }
             }
-            AgentEvent::ToolEnd { name, ok, preview, output, .. } => {
+            AgentEvent::ToolEnd { name, ok, preview, output, diff } => {
                 let id = match self.open.iter().position(|(_, n)| *n == name) {
                     Some(i) => self.open.remove(i).0,
                     None => {
@@ -150,7 +154,7 @@ impl ToolIds {
                         self.next
                     }
                 };
-                UiEvent::ToolEnd { id, name, ok, preview, output }
+                UiEvent::ToolEnd { id, name, ok, preview, output, diff: diff.as_ref().map(WireDiff::from) }
             }
             AgentEvent::ContextUpdate { used } => UiEvent::Context { used },
             AgentEvent::Warning(message) => UiEvent::Warning { message },
@@ -257,8 +261,8 @@ mod tests {
             json!({"seq": 7, "session": "cli:a", "type": "tool_start", "id": 1, "name": "bash", "detail": "ls"})
         );
         assert_eq!(
-            env(UiEvent::ToolEnd { id: 1, name: "bash".into(), ok: true, preview: "a".into(), output: "a\nb".into() }),
-            json!({"seq": 7, "session": "cli:a", "type": "tool_end", "id": 1, "name": "bash", "ok": true, "preview": "a", "output": "a\nb"})
+            env(UiEvent::ToolEnd { id: 1, name: "bash".into(), ok: true, preview: "a".into(), output: "a\nb".into(), diff: None }),
+            json!({"seq": 7, "session": "cli:a", "type": "tool_end", "id": 1, "name": "bash", "ok": true, "preview": "a", "output": "a\nb", "diff": null})
         );
         assert_eq!(env(UiEvent::Context { used: 5 })["type"], "context");
         assert_eq!(env(UiEvent::Warning { message: "w".into() })["message"], "w");
