@@ -17,7 +17,8 @@ use futures_util::StreamExt;
 use std::path::Path;
 use std::time::Duration;
 
-const CLAUDE_MODELS: &[&str] = &["claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"];
+/// Fallback only: the wizard lists the account's models live from `/v1/models`.
+const CLAUDE_MODELS: &[&str] = &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5-20251001"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {
@@ -227,11 +228,21 @@ async fn subscription(cfg: &mut Config, kind: Kind) -> Result<()> {
             }
         }
     }
-    let (provider, base, models) = match kind {
+    let (provider, base, fallback) = match kind {
         Kind::Claude => ("claude_subscription", "https://api.anthropic.com", CLAUDE_MODELS),
         Kind::Codex => ("codex", crate::provider::codex::CODEX_BASE, crate::provider::codex::CODEX_MODELS),
     };
-    let list: Vec<String> = models.iter().map(|s| s.to_string()).collect();
+    let list: Vec<String> = match setup::list_models(provider, base, "").await {
+        Ok(live) if !live.is_empty() => live,
+        Ok(_) => {
+            println!("the account returned no models; showing the built-in list");
+            fallback.iter().map(|s| s.to_string()).collect()
+        }
+        Err(e) => {
+            println!("could not fetch the account's models ({e:#}); showing the built-in list");
+            fallback.iter().map(|s| s.to_string()).collect()
+        }
+    };
     let model = setup::choose_model(&list)?;
     cfg.model.provider = provider.into();
     cfg.model.base_url = base.into();

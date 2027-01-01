@@ -9,8 +9,12 @@ use serde_json::{json, Value};
 
 pub const CODEX_BASE: &str = "https://chatgpt.com/backend-api/codex";
 
-/// Models the ChatGPT backend serves to Codex; the wizard also accepts any id.
+/// Fallback when the live model list cannot be fetched; the wizard also accepts any id.
 pub const CODEX_MODELS: &[&str] = &["gpt-5.2-codex", "gpt-5.2", "gpt-5.1-codex-max", "gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5-codex"];
+
+/// Sent as `client_version` to `/models`: the backend hides models whose
+/// minimal client version is above it, so keep it high.
+pub const CLIENT_VERSION: &str = "1.0.0";
 
 pub struct Codex {
     client: reqwest::Client,

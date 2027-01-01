@@ -4,12 +4,12 @@
 //! needs a random token made at launch. Turns run detached from the request
 //! that started them and stream to the page over one SSE connection.
 
-mod assets;
-mod auth;
+pub(crate) mod assets;
+pub(crate) mod auth;
 mod open;
 mod routes;
-mod state;
-mod wire;
+pub(crate) mod state;
+pub(crate) mod wire;
 
 use crate::channel::ChannelKit;
 use crate::engine::Engine;

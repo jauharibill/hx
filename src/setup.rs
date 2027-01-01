@@ -905,45 +905,129 @@ fn canonical_base(provider_kind: &str, raw: &str) -> String {
     }
 }
 
+/// Models the provider serves to these credentials, fetched live so new
+/// releases show up without a new hx build.
+///
+/// - `anthropic` / `claude_subscription`: `GET /v1/models` (paged), newest
+///   first as Anthropic returns them; the subscription uses the OAuth bearer.
+/// - `codex`: the ChatGPT backend's model list for the logged-in plan.
+/// - anything else: OpenAI-compatible `GET /v1/models`, sorted by id.
 pub async fn list_models(provider_kind: &str, base_url: &str, api_key: &str) -> Result<Vec<String>> {
-    let url = if provider_kind == "anthropic" {
-        format!("{}/models?limit=1000", provider::anthropic_base(base_url))
-    } else {
-        format!("{}/models", provider::openai_base(base_url))
-    };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
         .context("build http client")?;
-    let mut req = client.get(&url);
-    if provider_kind == "anthropic" {
-        if !api_key.is_empty() {
-            req = req.header("x-api-key", api_key);
+    match provider_kind {
+        "anthropic" => list_anthropic(&client, base_url, Auth::Key(api_key)).await,
+        "claude_subscription" => {
+            let token = crate::oauth::claude_access_token().await?;
+            let base = if base_url.trim().is_empty() { "https://api.anthropic.com" } else { base_url };
+            list_anthropic(&client, base, Auth::ClaudeOauth(&token)).await
         }
-        req = req.header("anthropic-version", "2023-06-01");
-    } else if !api_key.is_empty() {
-        req = req.bearer_auth(api_key);
+        "codex" => list_codex(&client, base_url).await,
+        _ => {
+            let url = format!("{}/models", provider::openai_base(base_url));
+            let mut req = client.get(&url);
+            if !api_key.is_empty() {
+                req = req.bearer_auth(api_key);
+            }
+            let v = get_json(req).await?;
+            let mut ids = model_ids(&v);
+            ids.sort_by_key(|s| s.to_lowercase());
+            ids.dedup();
+            Ok(ids)
+        }
     }
+}
+
+enum Auth<'a> {
+    Key(&'a str),
+    ClaudeOauth(&'a str),
+}
+
+async fn get_json(req: reqwest::RequestBuilder) -> Result<Value> {
     let resp = req.send().await.context("request failed")?;
     let status = resp.status();
     let body = resp.text().await.context("read response failed")?;
     if !status.is_success() {
         bail!("HTTP {status}: {}", provider::truncate(&body, 300));
     }
-    let v: Value = serde_json::from_str(&body).context("invalid JSON response")?;
-    Ok(model_ids(&v))
+    serde_json::from_str(&body).context("invalid JSON response")
 }
 
+async fn list_anthropic(client: &reqwest::Client, base_url: &str, auth: Auth<'_>) -> Result<Vec<String>> {
+    let base = provider::anthropic_base(base_url);
+    let mut ids: Vec<String> = Vec::new();
+    let mut after: Option<String> = None;
+    // Anthropic pages with has_more/last_id; a few pages is plenty.
+    for _ in 0..10 {
+        let mut url = format!("{base}/models?limit=1000");
+        if let Some(a) = &after {
+            url.push_str(&format!("&after_id={a}"));
+        }
+        let mut req = client.get(&url).header("anthropic-version", "2023-06-01");
+        req = match auth {
+            Auth::Key(k) if !k.is_empty() => req.header("x-api-key", k),
+            Auth::Key(_) => req,
+            Auth::ClaudeOauth(t) => req.bearer_auth(t).header("anthropic-beta", "oauth-2025-04-20"),
+        };
+        let v = get_json(req).await?;
+        for id in model_ids(&v) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        match (v["has_more"].as_bool(), v["last_id"].as_str()) {
+            (Some(true), Some(last)) if after.as_deref() != Some(last) => after = Some(last.to_string()),
+            _ => break,
+        }
+    }
+    Ok(ids)
+}
+
+async fn list_codex(client: &reqwest::Client, base_url: &str) -> Result<Vec<String>> {
+    let (token, account) = crate::oauth::codex_access().await?;
+    let base = base_url.trim().trim_end_matches('/');
+    let base = if base.is_empty() { provider::codex::CODEX_BASE } else { base };
+    let req = client
+        .get(format!("{base}/models?client_version={}", provider::codex::CLIENT_VERSION))
+        .bearer_auth(token)
+        .header("chatgpt-account-id", account)
+        .header("originator", "codex_cli_rs");
+    let v = get_json(req).await?;
+    Ok(codex_model_ids(&v))
+}
+
+/// `{"data":[{"id":…}]}` (OpenAI / Anthropic) or a bare array, in server order.
 fn model_ids(v: &Value) -> Vec<String> {
     let Some(arr) = v["data"].as_array().or_else(|| v.as_array()) else {
         return Vec::new();
     };
-    let mut ids: Vec<String> = arr
-        .iter()
-        .filter_map(|e| e["id"].as_str().map(str::to_string))
-        .collect();
-    ids.sort_by_key(|s| s.to_lowercase());
-    ids.dedup();
+    let mut ids: Vec<String> = Vec::new();
+    for id in arr.iter().filter_map(|e| e["id"].as_str()) {
+        if !ids.iter().any(|x| x == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// ChatGPT backend: `{"models":[{"slug":…,"visibility":"list"|"hide",…}]}`.
+fn codex_model_ids(v: &Value) -> Vec<String> {
+    let Some(arr) = v["models"].as_array().or_else(|| v["data"].as_array()) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for e in arr {
+        if e["visibility"].as_str() == Some("hide") {
+            continue;
+        }
+        if let Some(id) = e["slug"].as_str().or_else(|| e["id"].as_str()) {
+            if !ids.iter().any(|x| x == id) {
+                ids.push(id.to_string());
+            }
+        }
+    }
     ids
 }
 
@@ -1094,10 +1178,22 @@ mod tests {
     #[test]
     fn model_ids_accepts_openai_and_anthropic_shapes() {
         let openai = json!({"object": "list", "data": [{"id": "gpt-b"}, {"id": "gpt-a"}, {"id": "gpt-a"}]});
-        assert_eq!(model_ids(&openai), vec!["gpt-a".to_string(), "gpt-b".to_string()]);
-        let anthropic = json!({"data": [{"type": "model", "id": "claude-x"}]});
-        assert_eq!(model_ids(&anthropic), vec!["claude-x".to_string()]);
+        assert_eq!(model_ids(&openai), vec!["gpt-b".to_string(), "gpt-a".to_string()], "server order, deduped");
+        let anthropic = json!({"data": [{"type": "model", "id": "claude-new"}, {"type": "model", "id": "claude-old"}]});
+        assert_eq!(model_ids(&anthropic), vec!["claude-new".to_string(), "claude-old".to_string()]);
         assert!(model_ids(&json!({"data": []})).is_empty());
+    }
+
+    #[test]
+    fn codex_model_ids_reads_slugs_and_skips_hidden() {
+        let v = json!({"models": [
+            {"slug": "gpt-6-codex", "visibility": "list"},
+            {"slug": "internal", "visibility": "hide"},
+            {"slug": "gpt-6"},
+            {"slug": "gpt-6"}
+        ]});
+        assert_eq!(codex_model_ids(&v), vec!["gpt-6-codex".to_string(), "gpt-6".to_string()]);
+        assert!(codex_model_ids(&json!({})).is_empty());
     }
 
     #[test]

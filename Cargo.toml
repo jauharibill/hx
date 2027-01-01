@@ -31,6 +31,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "json", "query"] }
+# Native desktop window (GPUI). Off by default so the CLI build stays lean:
+# `cargo build --release --features gui`.
+gpui-kit = { version = "1.2", optional = true }
+
+[features]
+gui = ["dep:gpui-kit"]
 
 [profile.release]
 lto = "thin"
