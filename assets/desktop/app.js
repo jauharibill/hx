@@ -25,6 +25,8 @@ const MODES = {
 const S = {
   current: null,          // session key on screen
   sessions: [],
+  models: null,           // last /api/models answer (picker source)
+  think: null,            // reasoning level + levels for the current model
   busy: new Set(),        // sessions with a running turn
   live: new Map(),        // session -> events since its turn_start
   images: [],             // pending attachments: {data, url}
@@ -655,37 +657,193 @@ async function loadModels() {
   if (!S.current) return;
   try {
     const r = await api("GET", "/api/models?key=" + encodeURIComponent(S.current));
-    ui.model.replaceChildren();
-    for (const m of r.models) {
-      const o = el("option", null, m.current ? m.model : m.label);
-      o.value = m.current ? "" : (m.preset || m.model);
-      if (m.current) o.selected = true;
-      ui.model.appendChild(o);
-    }
+    S.models = r;
+    const cur = r.models.find((m) => m.current);
+    ui.model.querySelector("span").textContent = cur ? cur.model : "Model";
     ui.model.title = r.current;
     paintThink(r.reasoning);
   } catch (e) { flash(e.message, true); }
 }
 
+// ---------- pickers (model, reasoning) ----------
+// A small listbox popover instead of a native <select>: two-line rows, a
+// filter for long lists and full keyboard support. Hand-written on purpose:
+// the page stays self-contained (CSP 'self', every asset in the binary).
+
+const pop = { el: $("pop"), owner: null, items: [], shown: [], at: 0, onPick: null };
+
+function svgIcon(cls, d) {
+  const ns = "http://www.w3.org/2000/svg";
+  const s = document.createElementNS(ns, "svg");
+  s.setAttribute("viewBox", "0 0 20 20");
+  s.setAttribute("class", cls);
+  s.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS(ns, "path");
+  p.setAttribute("d", d);
+  s.appendChild(p);
+  return s;
+}
+
+function openPicker(owner, { title, note, items, filter, onPick }) {
+  const again = pop.owner === owner;
+  closePicker();
+  if (again) return;
+  pop.owner = owner;
+  pop.items = items;
+  pop.onPick = onPick;
+  pop.at = Math.max(0, items.findIndex((i) => i.current));
+  owner.setAttribute("aria-expanded", "true");
+  const head = el("div", "pop-title", title);
+  if (note) head.appendChild(el("small", null, note));
+  const list = el("div", "pop-list");
+  list.setAttribute("role", "listbox");
+  list.setAttribute("aria-label", title);
+  pop.el.replaceChildren(head);
+  if (filter) {
+    const f = el("input", "pop-find");
+    f.type = "search";
+    f.placeholder = "Filter…";
+    f.setAttribute("aria-label", "Filter " + title.toLowerCase());
+    f.autocomplete = "off";
+    f.addEventListener("input", () => { pop.at = 0; paintPicker(f.value); });
+    pop.el.appendChild(f);
+  }
+  pop.el.appendChild(list);
+  pop.el.hidden = false;
+  paintPicker("");
+  // Sit under the button, but never past the composer's right edge.
+  const room = pop.el.parentElement.clientWidth - pop.el.offsetWidth - 4;
+  pop.el.style.left = Math.max(4, Math.min(owner.offsetLeft, room)) + "px";
+  (pop.el.querySelector(".pop-find") || pop.el.querySelector("[aria-selected=true]") || list).focus();
+}
+
+function paintPicker(query) {
+  const q = query.trim().toLowerCase();
+  const list = pop.el.querySelector(".pop-list");
+  pop.shown = pop.items.map((_, i) => i).filter((i) => {
+    const it = pop.items[i];
+    return !q || [it.label, it.sub, it.tag].join(" ").toLowerCase().includes(q);
+  });
+  if (pop.at >= pop.shown.length) pop.at = 0;
+  list.replaceChildren();
+  if (!pop.shown.length) { list.appendChild(el("div", "pop-empty", "No match")); return; }
+  let group = null;
+  pop.shown.forEach((i, pos) => {
+    const it = pop.items[i];
+    if (it.group && it.group !== group) { group = it.group; list.appendChild(el("h3", null, group)); }
+    const b = el("button", "pop-item" + (it.current ? " on" : ""));
+    b.type = "button";
+    b.tabIndex = -1;
+    b.setAttribute("role", "option");
+    b.setAttribute("aria-selected", String(pos === pop.at));
+    b.appendChild(svgIcon("tick", "M4.5 10.5l3.5 3.5 7.5-8"));
+    b.appendChild(el("b", null, it.label));
+    if (it.tag) b.appendChild(el("span", "tag", it.tag));
+    if (it.sub) b.appendChild(el("small", it.mono ? "mono" : null, it.sub));
+    b.addEventListener("mousemove", () => { if (pop.at !== pos) { pop.at = pos; markPicker(); } });
+    b.addEventListener("click", () => pickAt(pos));
+    list.appendChild(b);
+  });
+}
+
+function markPicker() {
+  pop.el.querySelectorAll(".pop-item").forEach((b, pos) => b.setAttribute("aria-selected", String(pos === pop.at)));
+  const on = pop.el.querySelector(".pop-item[aria-selected=true]");
+  if (on) on.scrollIntoView({ block: "nearest" });
+}
+
+function pickAt(pos) {
+  const it = pop.items[pop.shown[pos]];
+  const onPick = pop.onPick;
+  const owner = pop.owner;
+  closePicker();
+  owner.focus();
+  if (it && onPick) onPick(it);
+}
+
+function closePicker() {
+  if (!pop.owner) return;
+  pop.owner.setAttribute("aria-expanded", "false");
+  pop.owner = null;
+  pop.el.hidden = true;
+  pop.el.replaceChildren();
+}
+
+pop.el.addEventListener("click", (e) => e.stopPropagation());
+pop.el.addEventListener("keydown", (e) => {
+  const n = pop.shown.length;
+  if (e.key === "ArrowDown" && n) pop.at = (pop.at + 1) % n;
+  else if (e.key === "ArrowUp" && n) pop.at = (pop.at - 1 + n) % n;
+  else if (e.key === "Home" && n) pop.at = 0;
+  else if (e.key === "End" && n) pop.at = n - 1;
+  else if (e.key === "Enter") { e.preventDefault(); if (n) pickAt(pop.at); return; }
+  else if (e.key === "Escape" || e.key === "Tab") { const o = pop.owner; closePicker(); if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); o.focus(); } return; }
+  else return;
+  e.preventDefault();
+  markPicker();
+});
+document.addEventListener("click", closePicker);
+
+ui.model.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const r = S.models;
+  if (!r) return;
+  const items = r.models.map((m) => m.current
+    ? { label: m.model, sub: m.provider, group: "Current", current: true, value: "" }
+    : { label: m.preset || m.model, sub: m.model, mono: true, tag: m.provider, group: "Presets", value: m.preset || m.model });
+  openPicker(ui.model, {
+    title: "Model",
+    note: r.current,
+    items,
+    filter: items.length > 6,
+    onPick: async (it) => {
+      if (!it.value) return;
+      try {
+        const res = await api("POST", "/api/model", { key: S.current, model: it.value });
+        flash("Model: " + res.current);
+      } catch (err) { flash(err.message, true); }
+      loadModels();
+    },
+  });
+});
+
 // Reasoning level: the same setting `/reasoning` changes in `hx chat`.
+const THINK = {
+  default: "Whatever the provider does",
+  off: "No thinking, fastest replies",
+  low: "Quick reasoning",
+  medium: "Balanced depth and speed",
+  high: "Deeper reasoning, slower",
+  max: "Most thorough, slowest",
+};
+
 function paintThink(r) {
+  S.think = r;
   if (!r) { ui.think.hidden = true; return; }
   ui.think.hidden = false;
-  ui.think.replaceChildren(...["default", ...r.levels].map((l) => {
-    const o = el("option", null, "Thinking: " + l);
-    o.value = l;
-    if (l === r.level) o.selected = true;
-    return o;
-  }));
+  ui.think.querySelector("span").textContent = r.level === "default" ? "Thinking" : "Thinking: " + r.level;
   ui.think.title = "Reasoning level (" + r.style + ")";
 }
 
-ui.think.addEventListener("change", async () => {
-  try {
-    const r = await api("POST", "/api/reasoning", { key: S.current, level: ui.think.value });
-    paintThink(r.reasoning);
-    flash(r.note ? r.note : "Reasoning: " + r.reasoning.level);
-  } catch (e) { flash(e.message, true); loadModels(); }
+ui.think.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const r = S.think;
+  if (!r) return;
+  const items = ["default", ...r.levels].map((l) => ({
+    label: l[0].toUpperCase() + l.slice(1), sub: THINK[l] || "", current: l === r.level, value: l,
+  }));
+  openPicker(ui.think, {
+    title: "Reasoning",
+    note: r.style,
+    items,
+    onPick: async (it) => {
+      try {
+        const res = await api("POST", "/api/reasoning", { key: S.current, level: it.value });
+        paintThink(res.reasoning);
+        flash(res.note ? res.note : "Reasoning: " + res.reasoning.level);
+      } catch (err) { flash(err.message, true); loadModels(); }
+    },
+  });
 });
 
 // ---------- theme ----------
@@ -706,15 +864,6 @@ $("theme").addEventListener("click", () => {
   applyTheme(next);
 });
 
-ui.model.addEventListener("change", async () => {
-  const v = ui.model.value;
-  if (!v) return;
-  try {
-    const r = await api("POST", "/api/model", { key: S.current, model: v });
-    flash("Model: " + r.current);
-  } catch (e) { flash(e.message, true); }
-  loadModels();
-});
 
 async function newSession() {
   try {
@@ -825,7 +974,7 @@ document.addEventListener("keydown", (e) => {
     ui.find.focus();
     ui.find.select();
   }
-  if (e.key === "Escape") { showMenu(false); drawer(false); }
+  if (e.key === "Escape") { showMenu(false); closePicker(); drawer(false); }
 });
 
 // ---------- permission mode, compaction ----------

@@ -47,8 +47,9 @@
           <button type="button" id="img" class="icon" aria-label="Attach image" title="Attach image, or paste or drop one"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14v12H3zM3 13.5l4-4 3.5 3.5 2.5-2.5 4 4M12.7 7.3h.01"/></svg></button>
           <input id="file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
           <div class="seg" id="mode" role="group" aria-label="Permission mode"></div>
-          <select id="model" aria-label="Model"></select>
-          <select id="think" aria-label="Reasoning level" title="Reasoning level" hidden></select>
+          <button type="button" id="model" class="pick" aria-label="Model" aria-haspopup="listbox" aria-expanded="false"><span></span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 8l4 4 4-4"/></svg></button>
+          <button type="button" id="think" class="pick" aria-label="Reasoning level" aria-haspopup="listbox" aria-expanded="false" hidden><svg class="bulb" viewBox="0 0 20 20" aria-hidden="true"><path d="M7.5 14.5h5M8.5 17h3M10 3a5 5 0 0 0-3 9c.6.5 1 1.2 1 2h4c0-.8.4-1.5 1-2a5 5 0 0 0-3-9z"/></svg><span></span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 8l4 4 4-4"/></svg></button>
+          <div id="pop" hidden></div>
           <span id="ctx" title="Estimated context used" hidden><progress max="100" value="0" aria-hidden="true"></progress><span></span></span>
           <button id="send" class="icon solid" aria-label="Send" title="Send (Enter)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4.5M5 9.5l5-5 5 5"/></svg></button>
           <button type="button" id="stop" class="icon solid" aria-label="Stop" title="Stop" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><rect class="fill" x="6" y="6" width="8" height="8" rx="1"/></svg></button>

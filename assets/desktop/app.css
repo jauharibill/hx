@@ -152,11 +152,32 @@ pre.diff span { display: block; padding: 0 14px; min-height: 1.65em; }
 textarea { display: block; width: 100%; resize: none; border: 0; outline: 0; background: none; padding: 14px 16px 6px; font-size: 16px; line-height: 1.5; max-height: 200px; }
 .bar { display: flex; align-items: center; gap: 8px; padding: 6px 8px 8px; }
 #mode { background: var(--raise); border-radius: 7px; padding: 2px; }
-#model { height: 36px; border: 0; background: none; border-radius: 6px; padding: 0 6px; font-size: 14px; max-width: 150px; }
-#model option { background: var(--bg); color: var(--fg); }
-#model:hover, #think:hover { background: var(--raise); }
-#think { height: 36px; border: 0; background: none; border-radius: 6px; padding: 0 6px; font-size: 14px; color: var(--soft); }
-#think option { background: var(--bg); color: var(--fg); }
+/* Pickers: a button plus a listbox popover (native <select> can't be styled). */
+.pick { display: inline-flex; align-items: center; gap: 6px; height: 36px; min-height: 36px; border: 0; border-radius: 8px; padding: 0 8px 0 10px; font-size: 14px; max-width: 190px; }
+.pick span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick svg { width: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; opacity: .6; }
+.pick .bulb { width: 16px; opacity: .8; }
+.pick[aria-expanded=true] { background: var(--raise); }
+#think { color: var(--soft); }
+#pop { position: absolute; z-index: 6; bottom: calc(100% + 8px); width: 330px; max-width: calc(100% - 8px); max-height: 380px; display: flex; flex-direction: column; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 6px; box-shadow: 0 16px 40px #0000002e, 0 2px 6px #0000001a; }
+.pop-title { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--soft); padding: 6px 10px 6px; }
+.pop-title small { font-weight: 500; text-transform: none; letter-spacing: 0; }
+.pop-find { margin: 0 4px 6px; height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raise); outline: 0; font-size: 14px; }
+.pop-find:focus { border-color: var(--fg); }
+.pop-list { overflow-y: auto; overscroll-behavior: contain; }
+.pop-list h3 { font-size: 12px; font-weight: 500; color: var(--soft); padding: 8px 10px 3px; }
+.pop-item { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 1px 10px; width: 100%; border: 0; border-radius: 8px; padding: 7px 10px; text-align: left; min-height: 0; line-height: 1.35; }
+.pop-item:hover { background: none; }
+.pop-item .tick { grid-row: 1 / span 2; width: 16px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; visibility: hidden; }
+.pop-item.on .tick { visibility: visible; }
+.pop-item b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pop-item.on b { font-weight: 650; }
+.pop-item small { grid-column: 2; font-size: 12.5px; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pop-item small.mono { font-family: var(--mono); font-size: 12px; }
+.pop-item .tag { grid-column: 3; grid-row: 1 / span 2; font-size: 11px; line-height: 1; padding: 4px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--soft); white-space: nowrap; }
+.pop-item[aria-selected=true] { background: var(--key); color: var(--onkey); }
+.pop-item[aria-selected=true] small, .pop-item[aria-selected=true] .tag { color: var(--onkeysoft); border-color: var(--onkeysoft); }
+.pop-empty { padding: 14px 10px; color: var(--soft); font-size: 14px; }
 #ctx { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--soft); white-space: nowrap; }
 #ctx progress { appearance: none; width: 52px; height: 6px; border: 0; background: var(--line); }
 #ctx progress::-webkit-progress-bar { background: var(--line); }
