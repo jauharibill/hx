@@ -1,7 +1,6 @@
 //! The window: sidebar, header, chat log and composer, laid out like
 //! `assets/desktop/index.html` + `app.css`.
 
-use super::icons;
 use super::log::{ApprovalState, Item, Log, NoteKind, Tool, ToolState};
 use super::theme::{Palette, ThemePref, MONO, SANS, SERIF};
 use crate::cancel::Cancel;
@@ -48,7 +47,7 @@ enum Msg {
 pub struct Helix {
     st: Arc<DesktopState>,
     rt: tokio::runtime::Handle,
-    tx: futures_util::channel::mpsc::UnboundedSender<Msg>,
+    tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     sessions: Vec<Row>,
     current: Option<String>,
     title: String,
@@ -99,7 +98,7 @@ impl Helix {
             }),
         ];
 
-        let (tx, rx) = futures_util::channel::mpsc::unbounded();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut this = Helix {
             st,
             rt,
@@ -131,10 +130,9 @@ impl Helix {
     // ---------- plumbing ----------
 
     /// Tokio -> UI: results of background calls.
-    fn pump_messages(&self, mut rx: futures_util::channel::mpsc::UnboundedReceiver<Msg>, cx: &mut Context<Self>) -> Task<()> {
-        use futures_util::StreamExt;
+    fn pump_messages(&self, mut rx: tokio::sync::mpsc::UnboundedReceiver<Msg>, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
-            while let Some(msg) = rx.next().await {
+            while let Some(msg) = rx.recv().await {
                 if this.update(cx, |this, cx| this.on_msg(msg, cx)).is_err() {
                     break;
                 }
@@ -144,14 +142,13 @@ impl Helix {
 
     /// The engine's event stream, the same one `/api/events` serves.
     fn pump_events(&self, cx: &mut Context<Self>) -> Task<()> {
-        use futures_util::StreamExt;
-        let (etx, mut erx) = futures_util::channel::mpsc::unbounded();
+        let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel();
         let (mut rx, _, _) = self.st.subscribe(self.st.seq());
         self.rt.spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(env) => {
-                        if etx.unbounded_send(env).is_err() {
+                        if etx.send(env).is_err() {
                             break;
                         }
                     }
@@ -161,7 +158,7 @@ impl Helix {
             }
         });
         cx.spawn(async move |this, cx| {
-            while let Some(env) = erx.next().await {
+            while let Some(env) = erx.recv().await {
                 if this.update(cx, |this, cx| this.on_event(env.session, env.event, cx)).is_err() {
                     break;
                 }
@@ -191,7 +188,7 @@ impl Helix {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             if let Some(m) = f.await {
-                let _ = tx.unbounded_send(m);
+                let _ = tx.send(m);
             }
         });
     }
@@ -769,7 +766,7 @@ impl Helix {
                     .path(format!("hx/mark-{i}.svg"))
                     .text_color(p.fg)
                     .with_animation(
-                        ("mark", i),
+                        ("mark", i as usize),
                         Animation::new(Duration::from_millis(1500)).repeat(),
                         // 0%,60%,100% = .22; 25% = 1 — staggered by .25s per stroke.
                         move |s, t| {
