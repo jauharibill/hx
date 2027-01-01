@@ -22,8 +22,24 @@ pub enum SetupTarget {
     Channels,
 }
 
+/// Raised by a step when the user picks "back to the previous menu".
+#[derive(Debug)]
+pub struct Back;
+
+impl std::fmt::Display for Back {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("back")
+    }
+}
+
+impl std::error::Error for Back {}
+
+pub fn is_back(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Back>().is_some()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
+pub(crate) enum Section {
     Provider,
     Telegram,
     Slack,
@@ -32,27 +48,44 @@ enum Section {
 
 /// Interactive provider/model/API-key wizard (`hx connect`).
 pub async fn run_connect(cfg_arg: Option<&Path>, force: bool) -> Result<()> {
-    run_sections(cfg_arg, vec![Section::Provider], force).await
+    match run_sections(cfg_arg, vec![Section::Provider], force).await {
+        Err(e) if is_back(&e) => {
+            println!("cancelled");
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// Interactive Telegram/Slack channel setup (`hx setup`).
 pub async fn run_setup(cfg_arg: Option<&Path>, target: Option<SetupTarget>, force: bool) -> Result<()> {
-    let target = match target {
-        Some(t) => t,
-        None => match choose_setup_target()? {
+    let from_menu = target.is_none();
+    let mut target = target;
+    loop {
+        let t = match target.take() {
             Some(t) => t,
-            None => {
+            None => match choose_setup_target()? {
+                Some(t) => t,
+                None => {
+                    println!("cancelled");
+                    return Ok(());
+                }
+            },
+        };
+        let sections = match t {
+            SetupTarget::Telegram => vec![Section::Telegram],
+            SetupTarget::Slack => vec![Section::Slack],
+            SetupTarget::Channels => vec![Section::Telegram, Section::Slack],
+        };
+        match run_sections(cfg_arg, sections, force).await {
+            Err(e) if is_back(&e) && from_menu => println!(),
+            Err(e) if is_back(&e) => {
                 println!("cancelled");
                 return Ok(());
             }
-        },
-    };
-    let sections = match target {
-        SetupTarget::Telegram => vec![Section::Telegram],
-        SetupTarget::Slack => vec![Section::Slack],
-        SetupTarget::Channels => vec![Section::Telegram, Section::Slack],
-    };
-    run_sections(cfg_arg, sections, force).await
+            other => return other,
+        }
+    }
 }
 
 async fn run_sections(cfg_arg: Option<&Path>, sections: Vec<Section>, force: bool) -> Result<()> {
@@ -69,22 +102,28 @@ async fn run_sections(cfg_arg: Option<&Path>, sections: Vec<Section>, force: boo
             println!();
         }
         match section {
-            Section::Provider => configure_provider(&mut cfg).await?,
+            Section::Provider => crate::init::configure_model(&mut cfg).await?,
             Section::Telegram => configure_telegram(&mut cfg).await?,
             Section::Slack => configure_slack(&mut cfg).await?,
         }
     }
 
+    finish(cfg_arg, &cfg, &sections).await
+}
+
+/// Summary → save → (for channels) install/start the gateway.
+async fn finish(cfg_arg: Option<&Path>, cfg: &Config, sections: &[Section]) -> Result<()> {
+    let path = Config::path(cfg_arg);
     let has_provider = sections.contains(&Section::Provider);
     let has_channels = sections.iter().any(|s| matches!(s, Section::Telegram | Section::Slack));
 
     println!();
-    print_summary(&cfg, has_provider, has_channels);
+    print_summary(cfg, has_provider, has_channels);
     if !confirm(&format!("Save to {}?", path.display()), true)? {
         println!("cancelled");
         return Ok(());
     }
-    Config::save(&path, &cfg)?;
+    Config::save(&path, cfg)?;
     println!("saved {}", path.display());
     if has_provider && !has_channels {
         println!("next: `hx doctor` then `hx run \"say hi\"`");
@@ -92,7 +131,13 @@ async fn run_sections(cfg_arg: Option<&Path>, sections: Vec<Section>, force: boo
     }
     // Serve exactly the channels this run set up, so a half-configured
     // channel elsewhere in the file cannot take the gateway down.
-    let channel = serve_channel(&sections);
+    start_gateway(cfg_arg, cfg, serve_channel(sections)).await;
+    Ok(())
+}
+
+/// Install/start `hx serve --channel <channel>`. Returns true when a gateway
+/// process is confirmed running afterwards.
+pub(crate) async fn start_gateway(cfg_arg: Option<&Path>, cfg: &Config, channel: &str) -> bool {
     if cfg.guardrails.mode == crate::guard::PermissionMode::Permission {
         println!("note: `hx serve` has no interactive approval prompt; the `ask` permission denies tool asks.");
         println!("      set `[guardrails] mode` to `plan` (read-only) or `yolo` (tools allowed) for channels.");
@@ -108,9 +153,9 @@ async fn run_sections(cfg_arg: Option<&Path>, sections: Vec<Section>, force: boo
             if let Some(note) = svc.note {
                 println!("note   : {note}");
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let ok = gateway_alive().await;
             println!("status : {}", crate::service::status());
-            return Ok(());
+            return ok;
         }
         Err(e) => println!("could not install the autostart service: {e:#}"),
     }
@@ -119,13 +164,20 @@ async fn run_sections(cfg_arg: Option<&Path>, sections: Vec<Section>, force: boo
             println!("{}: `hx serve --channel {channel}` (pid {}, not restarted after reboot)", started.verb, started.pid);
             println!("log : {}", started.log.display());
             println!("stop: kill {}", started.pid);
+            gateway_alive().await
         }
         Err(e) => {
             println!("could not start the gateway in the background: {e:#}");
             println!("run it yourself: `hx serve --channel {channel}`");
+            false
         }
     }
-    Ok(())
+}
+
+/// Give the gateway a few seconds to crash on a bad config before calling it up.
+async fn gateway_alive() -> bool {
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    !crate::service::serve_processes().is_empty()
 }
 
 /// Stop a gateway an earlier setup spawned directly (pid in ~/.hx/serve.pid).
@@ -145,7 +197,7 @@ async fn stop_detached_serve() {
     let _ = std::fs::remove_file(&pid_path);
 }
 
-fn serve_channel(sections: &[Section]) -> &'static str {
+pub(crate) fn serve_channel(sections: &[Section]) -> &'static str {
     let tg = sections.contains(&Section::Telegram);
     let slack = sections.contains(&Section::Slack);
     match (tg, slack) {
@@ -265,10 +317,13 @@ fn choose_setup_target() -> Result<Option<SetupTarget>> {
     }
 }
 
-async fn configure_provider(cfg: &mut Config) -> Result<()> {
-    println!("Provider & model (API key auth; no subscription/OAuth login)\n");
+pub(crate) async fn configure_provider(cfg: &mut Config) -> Result<()> {
+    println!("Provider & model (API key)\n");
     let items = connect::catalog(cfg);
-    let choice = choose_provider(&items)?;
+    let choice = match choose_provider(&items)? {
+        Some(c) => c,
+        None => return Err(Back.into()),
+    };
     println!();
     let is_custom = choice.custom || choice.creates;
     // A custom row owns the dialect, url and key; prefill from the entry.
@@ -309,35 +364,38 @@ async fn configure_provider(cfg: &mut Config) -> Result<()> {
         String::new()
     };
     let key_label = if choice.key_required { "API key" } else { "API key (optional, Enter to skip)" };
-    let mut api_key = if keep.is_empty() {
-        read_secret(&format!("{key_label}: "))?
-    } else {
-        let input = read_secret(&format!("{key_label} [Enter keeps current key]: "))?;
-        if input.is_empty() { keep } else { input }
-    };
-    while choice.key_required && api_key.is_empty() {
-        println!("API key is required for {}.", choice.label);
-        api_key = read_secret("API key: ")?;
-    }
-    // A named provider can read its key from an env var instead of the file.
-    let mut api_key_env = String::new();
-    if choice.creates && api_key.is_empty() {
-        api_key_env = prompt_line("API key env var (optional, Enter to skip): ")?.to_ascii_uppercase();
-    }
-    let probe_key = if api_key.is_empty() { stored.as_ref().map(|c| c.key()).unwrap_or_default() } else { api_key.clone() };
-
-    let mut available = match list_models(&dialect, &base_url, &probe_key).await {
-        Ok(models) if !models.is_empty() => {
-            println!("connected: {} model(s) available", models.len());
-            models
+    let mut use_existing = !keep.is_empty()
+        && keep_or_replace(&format!("API key already set for this provider ({})", mask(&keep)))?;
+    let (api_key, api_key_env, mut available) = loop {
+        let mut api_key = if use_existing { keep.clone() } else { read_secret(&format!("{key_label}: "))? };
+        while choice.key_required && api_key.is_empty() {
+            println!("API key is required for {}.", choice.label);
+            api_key = read_secret("API key: ")?;
         }
-        Ok(_) => {
-            println!("connected: provider returned no models");
-            Vec::new()
+        // A named provider can read its key from an env var instead of the file.
+        let mut api_key_env = String::new();
+        if choice.creates && api_key.is_empty() {
+            api_key_env = prompt_line("API key env var (optional, Enter to skip): ")?.to_ascii_uppercase();
         }
-        Err(e) => {
-            println!("warning: could not list models: {e:#}");
-            Vec::new()
+        let probe_key =
+            if api_key.is_empty() { stored.as_ref().map(|c| c.key()).unwrap_or_default() } else { api_key.clone() };
+        match list_models(&dialect, &base_url, &probe_key).await {
+            Ok(models) if !models.is_empty() => {
+                println!("connected: {} model(s) available", models.len());
+                break (api_key, api_key_env, models);
+            }
+            Ok(_) => {
+                println!("connected: provider returned no models");
+                break (api_key, api_key_env, Vec::new());
+            }
+            Err(e) => {
+                println!("connection check failed: {e:#}");
+                match choose_on_failure("API key")? {
+                    Recover::Retry => use_existing = false,
+                    Recover::UseAnyway => break (api_key, api_key_env, Vec::new()),
+                    Recover::Back => return Err(Back.into()),
+                }
+            }
         }
     };
     if available.is_empty() {
@@ -470,13 +528,11 @@ async fn prompt_verified_token(
     } else {
         std::env::var(env_name).ok().filter(|v| !v.is_empty()).unwrap_or_default()
     };
-    let prompt = if existing.is_empty() {
-        format!("{label}: ")
-    } else {
-        format!("{label} [Enter keeps current]: ")
-    };
+    let source = if !current_inline.is_empty() { "config".to_string() } else { format!("env {env_name}") };
+    let mut keep = !existing.is_empty()
+        && keep_or_replace(&format!("{label} already set ({source}, {})", mask(&existing)))?;
     loop {
-        let input = read_secret(&prompt)?;
+        let input = if keep { String::new() } else { read_secret(&format!("{label}: "))? };
         let candidate = if input.is_empty() { existing.clone() } else { input.clone() };
         if candidate.is_empty() {
             println!("value required");
@@ -492,12 +548,16 @@ async fn prompt_verified_token(
             }
             Err(e) => {
                 println!("verification failed: {e:#}");
-                if confirm("Use this token anyway?", false)? {
-                    if !input.is_empty() {
-                        *current_inline = input;
+                match choose_on_failure("token")? {
+                    Recover::Retry => keep = false,
+                    Recover::UseAnyway => {
+                        if !input.is_empty() {
+                            *current_inline = input;
+                        }
+                        println!("token saved unverified");
+                        return Ok(None);
                     }
-                    println!("token saved unverified");
-                    return Ok(None);
+                    Recover::Back => return Err(Back.into()),
                 }
                 println!();
             }
@@ -505,7 +565,54 @@ async fn prompt_verified_token(
     }
 }
 
-async fn configure_telegram(cfg: &mut Config) -> Result<()> {
+/// What to do after a failed check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recover {
+    Retry,
+    UseAnyway,
+    Back,
+}
+
+pub(crate) fn choose_on_failure(what: &str) -> Result<Recover> {
+    println!("  1) enter a new {what} and try again");
+    println!("  2) use it anyway (save unverified)");
+    println!("  3) back to the previous menu");
+    loop {
+        match prompt_with_default("Choose", "1")?.as_str() {
+            "1" | "r" | "retry" => return Ok(Recover::Retry),
+            "2" | "u" | "use" => return Ok(Recover::UseAnyway),
+            "3" | "b" | "back" | "0" => return Ok(Recover::Back),
+            _ => println!("choose 1, 2 or 3"),
+        }
+    }
+}
+
+/// Ask whether to keep an already configured secret. True = keep.
+pub(crate) fn keep_or_replace(what: &str) -> Result<bool> {
+    println!("{what}");
+    println!("  1) keep the current value");
+    println!("  2) replace it with a new value");
+    loop {
+        match prompt_with_default("Choose", "1")?.as_str() {
+            "1" | "k" | "keep" => return Ok(true),
+            "2" | "r" | "replace" | "new" => return Ok(false),
+            _ => println!("choose 1 or 2"),
+        }
+    }
+}
+
+/// `sk-a…wxyz` — enough to recognise a secret without revealing it.
+pub(crate) fn mask(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() <= 8 {
+        return "****".into();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+pub(crate) async fn configure_telegram(cfg: &mut Config) -> Result<()> {
     println!("Telegram channel setup — Bot API long polling (no public IP needed)\n");
     println!("1. In Telegram, open @BotFather and send /newbot; copy the HTTP API token.");
     println!("2. For your numeric user id, message @userinfobot.\n");
@@ -540,7 +647,7 @@ async fn configure_telegram(cfg: &mut Config) -> Result<()> {
     Ok(())
 }
 
-async fn configure_slack(cfg: &mut Config) -> Result<()> {
+pub(crate) async fn configure_slack(cfg: &mut Config) -> Result<()> {
     println!("Slack channel setup — Socket Mode (no public URL needed)\n");
     println!("1. https://api.slack.com/apps -> Create New App -> From scratch");
     println!("2. OAuth & Permissions -> Bot Token Scopes:");
@@ -698,21 +805,20 @@ fn token_state(inline: &str, env_name: &str) -> &'static str {
     }
 }
 
-fn print_summary(cfg: &Config, show_model: bool, show_channels: bool) {
+pub(crate) fn print_summary(cfg: &Config, show_model: bool, show_channels: bool) {
     println!("summary:");
     if show_model {
         println!("  model   : {} / {} @ {}", cfg.model.provider, cfg.model.model, cfg.model.base_url);
         println!(
             "  api key : {}",
-            if cfg.resolve(None).map(|m| !m.api_key.is_empty()).unwrap_or(false) {
-                "set"
-            } else {
-                "missing (run `hx connect provider` or set env)"
+            match cfg.resolve(None) {
+                Ok(m) if m.has_credentials() => m.auth_label(),
+                _ => "missing (run `hx init` or set env)".to_string(),
             }
         );
     }
     if show_channels {
-        if !show_model && cfg.resolve(None).map(|m| m.api_key.is_empty()).unwrap_or(true) {
+        if !show_model && cfg.resolve(None).map(|m| !m.has_credentials()).unwrap_or(true) {
             println!("  warning : model API key missing; run `hx connect provider` before `hx serve`");
         }
         if cfg.telegram.enabled {
@@ -738,16 +844,19 @@ fn print_summary(cfg: &Config, show_model: bool, show_channels: bool) {
     }
 }
 
-fn choose_provider(items: &[connect::CatalogItem]) -> Result<connect::CatalogItem> {
+/// None = back.
+fn choose_provider(items: &[connect::CatalogItem]) -> Result<Option<connect::CatalogItem>> {
     println!("Provider (API key auth):");
     for (i, p) in items.iter().enumerate() {
         println!("  {:>2}) {}", i + 1, p.label);
     }
+    println!("   0) Back");
     loop {
         let input = prompt_with_default("Choose provider", "1")?;
         match input.parse::<usize>() {
-            Ok(n) if n >= 1 && n <= items.len() => return Ok(items[n - 1].clone()),
-            _ => println!("choose a number from 1 to {}", items.len()),
+            Ok(0) => return Ok(None),
+            Ok(n) if n >= 1 && n <= items.len() => return Ok(Some(items[n - 1].clone())),
+            _ => println!("choose a number from 0 to {}", items.len()),
         }
     }
 }
@@ -838,7 +947,7 @@ fn model_ids(v: &Value) -> Vec<String> {
     ids
 }
 
-fn choose_model(models: &[String]) -> Result<String> {
+pub(crate) fn choose_model(models: &[String]) -> Result<String> {
     let shown = models.len().min(60);
     println!("\nAvailable models ({}):", models.len());
     for (i, m) in models.iter().take(shown).enumerate() {
@@ -884,7 +993,7 @@ fn choose_model(models: &[String]) -> Result<String> {
     }
 }
 
-fn prompt_line(prompt: &str) -> Result<String> {
+pub(crate) fn prompt_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
     std::io::stdout().flush()?;
     let mut s = String::new();
@@ -895,12 +1004,12 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(s.trim().to_string())
 }
 
-fn prompt_with_default(label: &str, default: &str) -> Result<String> {
+pub(crate) fn prompt_with_default(label: &str, default: &str) -> Result<String> {
     let v = prompt_line(&format!("{label} [{default}]: "))?;
     if v.is_empty() { Ok(default.to_string()) } else { Ok(v) }
 }
 
-fn prompt_required(label: &str) -> Result<String> {
+pub(crate) fn prompt_required(label: &str) -> Result<String> {
     loop {
         let v = prompt_line(label)?;
         if !v.is_empty() {
@@ -910,7 +1019,7 @@ fn prompt_required(label: &str) -> Result<String> {
     }
 }
 
-fn confirm(question: &str, default_yes: bool) -> Result<bool> {
+pub(crate) fn confirm(question: &str, default_yes: bool) -> Result<bool> {
     let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
     loop {
         let v = prompt_line(&format!("{question} {hint}: "))?;
@@ -925,7 +1034,7 @@ fn confirm(question: &str, default_yes: bool) -> Result<bool> {
     }
 }
 
-fn read_secret(prompt: &str) -> Result<String> {
+pub(crate) fn read_secret(prompt: &str) -> Result<String> {
     print!("{prompt}");
     std::io::stdout().flush()?;
     #[cfg(unix)]

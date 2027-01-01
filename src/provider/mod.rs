@@ -1,4 +1,5 @@
 pub mod anthropic;
+pub mod codex;
 pub mod openai;
 
 use crate::model::{Request, StreamEvent};

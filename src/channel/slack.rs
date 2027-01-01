@@ -211,8 +211,11 @@ async fn connect_once(
         let clean = clean.to_string();
         tokio::spawn(async move {
             let chunks = kit.handle_with_images(&key, model.as_deref(), &clean, images).await;
-            for chunk in &chunks {
-                let _ = send_slack_message(&client, &bot_token, &channel, chunk, thread.as_deref()).await;
+            for chunk in super::format::balance_fences(chunks) {
+                let text = super::format::slack_mrkdwn(&chunk);
+                if let Err(e) = send_slack_message(&client, &bot_token, &channel, &text, thread.as_deref()).await {
+                    tracing::warn!("slack: {e:#}");
+                }
             }
         });
     }

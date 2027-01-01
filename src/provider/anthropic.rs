@@ -9,7 +9,12 @@ pub struct Anthropic {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
+    /// Claude subscription login (OAuth bearer from ~/.hx/auth.json).
+    oauth: bool,
 }
+
+/// System block the Claude subscription endpoint requires first.
+pub const CLAUDE_CODE_SYSTEM: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 
 impl Anthropic {
     pub fn new(base_url: &str, api_key: &str) -> Self {
@@ -17,7 +22,13 @@ impl Anthropic {
             client: reqwest::Client::new(),
             base_url: anthropic_base(base_url),
             api_key: api_key.to_string(),
+            oauth: false,
         }
+    }
+
+    /// Claude Pro/Max subscription: bearer token refreshed per request.
+    pub fn subscription(base_url: &str) -> Self {
+        Anthropic { oauth: true, ..Anthropic::new(base_url, "") }
     }
 }
 
@@ -26,15 +37,30 @@ impl Provider for Anthropic {
         let client = self.client.clone();
         let url = format!("{}/messages", self.base_url);
         let key = self.api_key.clone();
+        let oauth = self.oauth;
         Box::pin(async_stream::stream! {
-            if key.is_empty() {
-                yield Err(anyhow!("anthropic api key missing (set api_key or api_key_env)"));
-                return;
+            let mut body = build_body(&req);
+            let mut rb = client.post(&url);
+            if oauth {
+                let token = match crate::oauth::claude_access_token().await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        yield Err(e);
+                        return;
+                    }
+                };
+                body["system"] = oauth_system(&body["system"]);
+                rb = rb
+                    .bearer_auth(token)
+                    .header("anthropic-beta", "oauth-2025-04-20");
+            } else {
+                if key.is_empty() {
+                    yield Err(anyhow!("anthropic api key missing (set api_key or api_key_env)"));
+                    return;
+                }
+                rb = rb.header("x-api-key", &key);
             }
-            let body = build_body(&req);
-            let resp = client
-                .post(&url)
-                .header("x-api-key", &key)
+            let resp = rb
                 .header("anthropic-version", "2023-06-01")
                 .header("content-type", "application/json")
                 .json(&body)
@@ -165,6 +191,15 @@ impl Provider for Anthropic {
     }
 }
 
+/// Prepend the Claude Code identity block the subscription endpoint expects.
+fn oauth_system(system: &Value) -> Value {
+    let mut blocks = vec![json!({"type": "text", "text": CLAUDE_CODE_SYSTEM})];
+    if let Some(arr) = system.as_array() {
+        blocks.extend(arr.iter().filter(|b| b["text"].as_str().map(|t| !t.is_empty()).unwrap_or(false)).cloned());
+    }
+    Value::Array(blocks)
+}
+
 /// Anthropic reports uncached input separately from cache read/write tokens.
 /// Normalize `input` to total prompt tokens, matching OpenAI prompt_tokens accounting.
 fn usage_from_start(u: &Value) -> Usage {
@@ -268,6 +303,15 @@ fn convert_messages(msgs: &[Message]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_system_puts_claude_code_block_first() {
+        let sys = json!([{"type": "text", "text": "be brief", "cache_control": {"type": "ephemeral"}}]);
+        let out = oauth_system(&sys);
+        assert_eq!(out[0]["text"], CLAUDE_CODE_SYSTEM);
+        assert_eq!(out[1]["text"], "be brief");
+        assert_eq!(oauth_system(&json!([{"type": "text", "text": ""}])).as_array().unwrap().len(), 1);
+    }
 
     #[test]
     fn convert_maps_image_parts_to_base64_blocks() {

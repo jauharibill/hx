@@ -79,7 +79,33 @@ hx update --check  # only report current vs latest
                    # in `hx chat`: /update and /update check (Esc cancels)
 ```
 
-`hx connect` (or `hx connect provider`) connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. Saved `[[custom_providers]]` entries appear in the same picker, and the last row creates a new one (name, dialect, url, key, model). It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx setup` opens a channel menu: Telegram, Slack, or both; `hx setup telegram`, `hx setup slack`, and `hx setup channels` skip the menu. `hx init` still writes the commented default template if you prefer editing manually.
+### Onboarding: `hx init`
+
+```bash
+curl -fsSL https://helix.bill.web.id/install.sh | sh
+hx init
+```
+
+`hx init` is a guided setup with three steps; every menu has a **Back** entry:
+
+1. **Model** — pick how to connect: an API key provider (see `hx connect` below), a
+   **Claude subscription** (Pro/Max: browser login on claude.ai, paste the code back), or
+   a **ChatGPT subscription** (Plus/Pro, same login as the Codex CLI; the browser redirects
+   to `localhost:1455`, or paste the redirect URL on a headless box). A one-word test
+   request is sent; if it fails you can connect again or keep it anyway.
+   Subscription tokens are stored in `~/.hx/auth.json` (0600) and refreshed automatically,
+   never in `config.toml`. Providers: `claude_subscription`, `codex`.
+2. **Channels** — Telegram, Slack, both, or skip. Tokens are verified against the
+   Telegram/Slack API; on failure choose retry with a new token, use it anyway, or go
+   back to the previous menu. Backing out discards that channel's half-entered values.
+3. **Save** — review the summary, save, or go back. With channels, the gateway service is
+   started and checked; if it is not running the last log lines are shown with a retry.
+
+On a re-run, every value already in the config (model login or API key, bot tokens) is
+offered as **keep the current value / replace it** — shown masked (`sk-a…wxyz`).
+`hx init --template [--force]` writes the commented default config instead.
+
+`hx connect` (or `hx connect provider`) connects with an API key: choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. Saved `[[custom_providers]]` entries appear in the same picker, and the last row creates a new one (name, dialect, url, key, model). It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx setup` opens a channel menu: Telegram, Slack, or both; `hx setup telegram`, `hx setup slack`, and `hx setup channels` skip the menu. `hx init --template` writes the commented default template if you prefer editing manually.
 
 ## Config (`~/.hx/config.toml`)
 
@@ -638,7 +664,7 @@ resolves to `cli:fix-bug` when no exact key matches.
 ## CLI
 
 ```
-hx init [--force]                      write default config
+hx init [--template [--force]]         guided setup (model + channels); --template writes default config
 hx connect [provider] [--force]        connect a provider: pick provider, API key, model
 hx providers                           list built-in + custom providers, and who uses them
 hx providers add --name N --base-url U [--dialect D] [--api-key K | --api-key-env E]

@@ -11,8 +11,10 @@ mod frame;
 mod guard;
 mod herdr;
 mod image;
+mod init;
 mod mcp;
 mod model;
+mod oauth;
 mod provider;
 mod reasoning;
 mod repl;
@@ -52,8 +54,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Write the default config to ~/.hx/config.toml
+    /// Guided setup: connect a model (API key or Claude/ChatGPT subscription),
+    /// then Telegram/Slack channels. `--template` writes the commented default config.
     Init {
+        /// Write the commented default config instead of the guided setup
+        #[arg(long)]
+        template: bool,
+        /// With --template: overwrite an existing config
         #[arg(long)]
         force: bool,
     },
@@ -309,12 +316,7 @@ async fn async_main(cli: Cli) -> Result<()> {
     let cfg_arg = cli.config.as_deref();
     let mode = cli.mode;
     match cli.cmd {
-        Cmd::Init { force } => {
-            let path = Config::write_default(cfg_arg, force)?;
-            println!("wrote {}", path.display());
-            println!("next: run `hx connect provider` to connect a provider with an API key (or edit that file), then `hx doctor`");
-            Ok(())
-        }
+        Cmd::Init { template, force } => init::run_init(cfg_arg, template, force).await,
         Cmd::Connect { force, .. } => setup::run_connect(cfg_arg, force).await,
         Cmd::Providers { action } => cmd_providers(cfg_arg, action.unwrap_or(ProvidersAction::List)),
         Cmd::Setup { target, force } => setup::run_setup(cfg_arg, target, force).await,
@@ -515,10 +517,10 @@ fn cmd_providers(cfg_arg: Option<&std::path::Path>, action: ProvidersAction) -> 
 fn cmd_models(cfg_arg: Option<&std::path::Path>) -> Result<()> {
     let cfg = Config::load(cfg_arg)?;
     let def = cfg.resolve(None)?;
-    println!("default  {}  key:{}", def.describe(), if def.api_key.is_empty() { "missing" } else { "ok" });
+    println!("default  {}  key:{}", def.describe(), def.auth_label());
     for p in &cfg.preset {
         let r = cfg.resolve(Some(&p.name))?;
-        println!("preset   {}  key:{}", r.describe(), if r.api_key.is_empty() { "missing" } else { "ok" });
+        println!("preset   {}  key:{}", r.describe(), r.auth_label());
     }
     println!("\nuse: hx run --model <preset|model-id> \"...\"  or  /models <name> in chat");
     Ok(())
@@ -786,7 +788,7 @@ async fn cmd_doctor(cfg_arg: Option<&std::path::Path>) -> Result<()> {
     let cfg = Config::load(cfg_arg)?;
     let m = cfg.resolve(None)?;
     println!("model    : {}", m.describe());
-    println!("api key  : {}", if m.api_key.is_empty() { "missing" } else { "ok" });
+    println!("api key  : {}", m.auth_label());
     println!("state db : {}", state_db_path().display());
     println!("permission: {} ({})", cfg.guardrails.mode, cfg.guardrails.mode.describe());
     println!("guardrail: credentials + database writes/drops blocked unless explicitly requested");
@@ -797,6 +799,10 @@ async fn cmd_doctor(cfg_arg: Option<&std::path::Path>) -> Result<()> {
     let mcp_enabled = cfg.mcp.servers.iter().filter(|s| s.enabled).count();
     println!("mcp      : {} enabled server(s)", mcp_enabled);
 
+    if m.is_subscription() {
+        println!("probe    : skipped (subscription login; `hx run \"say hi\"` to test)");
+        return Ok(());
+    }
     // reachability probe
     let url = match m.provider.as_str() {
         "anthropic" => format!("{}/models", provider::anthropic_base(&m.base_url)),

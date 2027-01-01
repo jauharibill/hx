@@ -62,9 +62,29 @@ impl Bot {
         }
     }
 
+    /// Send model output: Markdown rendered as Telegram HTML. If Telegram
+    /// rejects the markup (or the rendered text is too long), the chunk is
+    /// sent again as plain text so the reply is never lost.
+    async fn send_formatted(&self, chat_id: i64, md: &str) -> Result<()> {
+        let html = super::format::telegram_html(md);
+        if html.chars().count() <= 4096 {
+            let body = json!({
+                "chat_id": chat_id,
+                "text": html,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": true,
+            });
+            match self.call("sendMessage", body).await {
+                Ok(_) => return Ok(()),
+                Err(e) => tracing::warn!("telegram: formatted send failed, sending plain: {e:#}"),
+            }
+        }
+        self.send(chat_id, md, &[]).await
+    }
+
     async fn send_chunks(&self, chat_id: i64, chunks: Vec<String>) {
-        for chunk in chunks {
-            if let Err(e) = self.send(chat_id, &chunk, &[]).await {
+        for chunk in super::format::balance_fences(chunks) {
+            if let Err(e) = self.send_formatted(chat_id, &chunk).await {
                 tracing::warn!("telegram: {e:#}");
                 break;
             }

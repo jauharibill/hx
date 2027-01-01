@@ -192,7 +192,7 @@ pub struct Preset {
 
 /// Built-in provider names; `[model].provider` and `[[preset]].provider` may
 /// use these, or the `name` of a `[[custom_providers]]` entry.
-pub const BUILTIN_PROVIDERS: &[&str] = &["openai_compat", "anthropic"];
+pub const BUILTIN_PROVIDERS: &[&str] = &["openai_compat", "anthropic", "claude_subscription", "codex"];
 
 /// A named, reusable provider: base url, key and dialect in one place,
 /// referenced from `[model]` or a `[[preset]]` by `name`.
@@ -277,6 +277,8 @@ fn builtin_dialect(name: &str) -> Option<&'static str> {
     match name.trim() {
         "openai_compat" | "openai" | "custom" => Some("openai_compat"),
         "anthropic" => Some("anthropic"),
+        "claude_subscription" | "claude_oauth" => Some("claude_subscription"),
+        "codex" | "chatgpt" | "chatgpt_subscription" => Some("codex"),
         _ => None,
     }
 }
@@ -865,6 +867,37 @@ impl ResolvedModel {
             "OPENAI_API_KEY".to_string()
         };
         std::env::var(env).unwrap_or_default()
+    }
+
+    /// Subscription (OAuth) login instead of an API key.
+    pub fn is_subscription(&self) -> bool {
+        matches!(self.provider.as_str(), "claude_subscription" | "codex")
+    }
+
+    /// Whether requests can authenticate: an API key, or a stored login.
+    pub fn has_credentials(&self) -> bool {
+        match self.provider.as_str() {
+            "claude_subscription" => crate::oauth::get(crate::oauth::Kind::Claude).is_some(),
+            "codex" => crate::oauth::get(crate::oauth::Kind::Codex).is_some(),
+            _ => !self.api_key.is_empty(),
+        }
+    }
+
+    /// `ok` / `missing`, or the login state for subscription providers.
+    pub fn auth_label(&self) -> String {
+        let kind = match self.provider.as_str() {
+            "claude_subscription" => Some(crate::oauth::Kind::Claude),
+            "codex" => Some(crate::oauth::Kind::Codex),
+            _ => None,
+        };
+        match kind {
+            Some(k) => match crate::oauth::describe(k) {
+                Some(who) => format!("subscription ({who})"),
+                None => "subscription (not logged in — run `hx init`)".into(),
+            },
+            None if self.api_key.is_empty() => "missing".into(),
+            None => "ok".into(),
+        }
     }
 
     /// The wire encoding used for this model's reasoning level.

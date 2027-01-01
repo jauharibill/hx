@@ -5,7 +5,7 @@ use crate::config::{Config, ResolvedModel};
 use crate::guard::{self, Approver, PermissionMode};
 use crate::mcp::McpManager;
 use crate::model::estimate_tokens;
-use crate::provider::{anthropic::Anthropic, openai::OpenAiCompat, Provider};
+use crate::provider::{anthropic::Anthropic, codex::Codex, openai::OpenAiCompat, Provider};
 use crate::session::Store;
 use crate::skills::{self, Skill};
 use crate::tools::ToolRegistry;
@@ -265,7 +265,7 @@ impl Engine {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Option<(crate::reasoning::Level, crate::reasoning::Style)> {
         let level = resolved.reasoning?;
-        if resolved.provider == "anthropic" {
+        if matches!(resolved.provider.as_str(), "anthropic" | "claude_subscription") {
             emit(AgentEvent::Warning(format!(
                 "reasoning `{level}` is not supported on the anthropic dialect yet; sending without it"
             )));
@@ -281,8 +281,10 @@ impl Engine {
         }
         let p: Arc<dyn Provider> = match m.provider.as_str() {
             "anthropic" => Arc::new(Anthropic::new(&m.base_url, &m.api_key)),
+            "claude_subscription" => Arc::new(Anthropic::subscription(&m.base_url)),
+            "codex" => Arc::new(Codex::new(&m.base_url)),
             "openai_compat" | "openai" | "custom" => Arc::new(OpenAiCompat::new(&m.base_url, &m.api_key, m.stream_usage)),
-            other => return Err(anyhow!("unknown provider `{other}` (use openai_compat or anthropic)")),
+            other => return Err(anyhow!("unknown provider `{other}` (use openai_compat, anthropic, claude_subscription or codex)")),
         };
         self.providers.lock().unwrap().insert(key, p.clone());
         Ok(p)

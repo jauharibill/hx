@@ -40,7 +40,7 @@ pub fn status_lines(engine: &Engine, key: &str, current: &ResolvedModel, used: u
         format!("base url : {}", current.base_url),
         format!("model    : {}", current.model),
         format!("name     : {}", current.name),
-        format!("api key  : {}", if current.api_key.is_empty() { "missing" } else { "set" }),
+        format!("api key  : {}", current.auth_label()),
         format!("permission: {}", engine.mode()),
         format!("reasoning: {}", current.reasoning_label()),
         format!("context  : {} ({}, limit {} tokens)", summary, fmt_count(used as i64), fmt_count(limit as i64)),
