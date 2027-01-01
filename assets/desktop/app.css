@@ -21,6 +21,8 @@
   --mono: "Geist Mono", ui-monospace, Menlo, monospace;
   --serif: "Niphra Serif", Georgia, serif;
 }
+:root[data-theme=light] { color-scheme: light; }
+:root[data-theme=dark] { color-scheme: dark; }
 * { box-sizing: border-box; min-width: 0; }
 [hidden] { display: none !important; }
 html, body { height: 100%; }
@@ -43,6 +45,7 @@ code, pre { font-family: var(--mono); font-size: 13px; }
 aside { background: var(--side); display: flex; flex-direction: column; min-height: 0; }
 .top { display: flex; align-items: center; gap: 10px; padding: 16px 16px 14px; }
 .top strong { font-size: 18px; letter-spacing: -.02em; margin-right: auto; }
+.top { gap: 6px; }
 .logo { width: 26px; fill: var(--fg); }
 #find { margin: 0 16px; height: 38px; padding: 0 12px; background: var(--bg); border: 1px solid transparent; border-radius: 6px; }
 #find::placeholder, textarea::placeholder { color: var(--soft); opacity: 1; }
@@ -151,13 +154,20 @@ textarea { display: block; width: 100%; resize: none; border: 0; outline: 0; bac
 #mode { background: var(--raise); border-radius: 7px; padding: 2px; }
 #model { height: 36px; border: 0; background: none; border-radius: 6px; padding: 0 6px; font-size: 14px; max-width: 150px; }
 #model option { background: var(--bg); color: var(--fg); }
-#model:hover { background: var(--raise); }
+#model:hover, #think:hover { background: var(--raise); }
+#think { height: 36px; border: 0; background: none; border-radius: 6px; padding: 0 6px; font-size: 14px; color: var(--soft); }
+#think option { background: var(--bg); color: var(--fg); }
 #ctx { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--soft); white-space: nowrap; }
 #ctx progress { appearance: none; width: 52px; height: 6px; border: 0; background: var(--line); }
 #ctx progress::-webkit-progress-bar { background: var(--line); }
 #ctx progress::-webkit-progress-value { background: var(--fg); }
 #ctx progress::-moz-progress-bar { background: var(--fg); }
-#send, #stop { min-width: 70px; }
+#send, #stop, #new { width: 36px; height: 36px; min-height: 36px; padding: 0; border-radius: 8px; }
+#send svg, #new svg { stroke-width: 2; }
+.icon .fill { fill: currentColor; stroke: none; }
+#theme .half { fill: currentColor; stroke: none; }
+:root[data-theme=light] #theme .half { fill: none; }
+:root[data-theme=dark] #theme circle { fill: currentColor; }
 :disabled { opacity: .55; cursor: default; }
 #hint { max-width: 744px; min-height: 1.6em; margin: 8px auto 0; font-size: 13px; color: var(--soft); text-align: center; overflow-wrap: anywhere; }
 #hint.err { color: var(--red); }

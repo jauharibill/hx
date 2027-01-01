@@ -11,7 +11,7 @@ const $ = (id) => document.getElementById(id);
 const ui = {
   app: $("app"), sessions: $("list"), find: $("find"), scroll: $("scroll"), log: $("log"),
   working: $("working"), prompt: $("msg"), send: $("send"), stop: $("stop"), composer: $("box"),
-  attachments: $("pics"), file: $("file"), hint: $("hint"), model: $("model"), mode: $("mode"),
+  attachments: $("pics"), file: $("file"), hint: $("hint"), model: $("model"), think: $("think"), mode: $("mode"),
   title: $("title"), rename: $("rename"), key: $("sid"), workdir: $("workdir"), meta: $("meta"),
   banner: $("banner"), slash: $("slash"), more: $("more"), menu: $("menu"), ctx: $("ctx"), ask: $("ask"),
 };
@@ -663,8 +663,48 @@ async function loadModels() {
       ui.model.appendChild(o);
     }
     ui.model.title = r.current;
+    paintThink(r.reasoning);
   } catch (e) { flash(e.message, true); }
 }
+
+// Reasoning level: the same setting `/reasoning` changes in `hx chat`.
+function paintThink(r) {
+  if (!r) { ui.think.hidden = true; return; }
+  ui.think.hidden = false;
+  ui.think.replaceChildren(...["default", ...r.levels].map((l) => {
+    const o = el("option", null, "Thinking: " + l);
+    o.value = l;
+    if (l === r.level) o.selected = true;
+    return o;
+  }));
+  ui.think.title = "Reasoning level (" + r.style + ")";
+}
+
+ui.think.addEventListener("change", async () => {
+  try {
+    const r = await api("POST", "/api/reasoning", { key: S.current, level: ui.think.value });
+    paintThink(r.reasoning);
+    flash(r.note ? r.note : "Reasoning: " + r.reasoning.level);
+  } catch (e) { flash(e.message, true); loadModels(); }
+});
+
+// ---------- theme ----------
+
+const THEMES = ["system", "light", "dark"];
+function applyTheme(t) {
+  if (t === "system") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.dataset.theme = t;
+  const b = $("theme");
+  b.title = "Theme: " + t;
+  b.setAttribute("aria-label", "Theme: " + t + " (click to change)");
+}
+applyTheme(localStorage.getItem("hx.theme") || "system");
+$("theme").addEventListener("click", () => {
+  const cur = localStorage.getItem("hx.theme") || "system";
+  const next = THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length];
+  localStorage.setItem("hx.theme", next);
+  applyTheme(next);
+});
 
 ui.model.addEventListener("change", async () => {
   const v = ui.model.value;
@@ -842,7 +882,7 @@ function syncBusy() {
   ui.send.hidden = busy;
   ui.stop.hidden = !busy;
   ui.stop.disabled = false;
-  if (!busy) ui.stop.textContent = "Stop";
+  if (!busy) { ui.stop.title = "Stop"; ui.stop.setAttribute("aria-label", "Stop"); }
   const follow = nearBottom();
   ui.working.hidden = !busy || S.approvals.size > 0; // an open approval waits for the user
   if (follow && busy) scrollDown(true);
@@ -943,7 +983,8 @@ function slashKey(e) {
 async function stop() {
   try {
     const r = await api("POST", "/api/stop", { key: S.current });
-    ui.stop.textContent = r.stop === "interrupted" ? "Force stop" : "Stopping";
+    ui.stop.title = r.stop === "interrupted" ? "Force stop" : "Stopping";
+    ui.stop.setAttribute("aria-label", ui.stop.title);
     if (r.stop !== "interrupted") ui.stop.disabled = true;
   } catch (e) { flash(e.message, true); }
 }

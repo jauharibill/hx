@@ -13,7 +13,8 @@
     <div class="top">
       <svg class="logo" viewBox="8 8 48 48" aria-hidden="true"><path d="M17 10 27 15.8V25.9L17 31.7Z"/><path d="M17 54V35.2L37 23.6V15.8L47 10V28.8L27 40.4V48.2Z"/><path d="M47 54 37 48.2V38.1L47 32.3Z"/></svg>
       <strong>Helix</strong>
-      <button type="button" id="new" class="solid">New chat</button>
+      <button type="button" id="theme" class="icon" aria-label="Theme: system" title="Theme: system"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path class="half" d="M10 3.5a6.5 6.5 0 0 1 0 13z"/></svg></button>
+      <button type="button" id="new" class="icon solid" aria-label="New chat" title="New chat"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11"/></svg></button>
     </div>
     <input id="find" type="search" placeholder="Search sessions" aria-label="Search sessions" autocomplete="off">
     <nav id="list" aria-label="Session list"></nav>
@@ -47,9 +48,10 @@
           <input id="file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
           <div class="seg" id="mode" role="group" aria-label="Permission mode"></div>
           <select id="model" aria-label="Model"></select>
+          <select id="think" aria-label="Reasoning level" title="Reasoning level" hidden></select>
           <span id="ctx" title="Estimated context used" hidden><progress max="100" value="0" aria-hidden="true"></progress><span></span></span>
-          <button id="send" class="solid">Send</button>
-          <button type="button" id="stop" hidden>Stop</button>
+          <button id="send" class="icon solid" aria-label="Send" title="Send (Enter)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4.5M5 9.5l5-5 5 5"/></svg></button>
+          <button type="button" id="stop" class="icon solid" aria-label="Stop" title="Stop" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><rect class="fill" x="6" y="6" width="8" height="8" rx="1"/></svg></button>
         </div>
       </form>
       <p id="hint" role="status"></p>

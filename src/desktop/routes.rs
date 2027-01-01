@@ -77,6 +77,7 @@ pub fn router(state: Arc<DesktopState>) -> Router {
         .route("/api/history", get(history))
         .route("/api/models", get(models))
         .route("/api/model", post(set_model))
+        .route("/api/reasoning", post(set_reasoning))
         .route("/api/turn", post(turn).layer(DefaultBodyLimit::max(turn_limit)))
         .route("/api/mode", post(set_mode))
         .route("/api/compact", post(compact))
@@ -275,7 +276,37 @@ async fn models(State(st): St, Query(q): Query<KeyQuery>) -> ApiResult {
         .map(|e| ModelDto { label: e.label, preset: e.preset, model: e.model, provider: e.provider, current: e.current })
         .collect();
     // `describe` names provider, model and base url; never the key.
-    Ok(Json(json!({ "current": current.describe(), "models": list })))
+    Ok(Json(json!({ "current": current.describe(), "models": list, "reasoning": reasoning_dto(&current) })))
+}
+
+/// The session's reasoning level and the levels its provider family accepts.
+fn reasoning_dto(m: &crate::config::ResolvedModel) -> Value {
+    let levels: Vec<&str> = m.reasoning_style().levels().iter().map(|l| l.as_str()).collect();
+    json!({
+        "level": m.reasoning.map(|l| l.as_str()).unwrap_or("default"),
+        "levels": levels,
+        "style": m.reasoning_style().as_str(),
+    })
+}
+
+#[derive(Deserialize)]
+struct ReasoningBody {
+    key: String,
+    /// off | low | medium | high | max | default
+    level: String,
+}
+
+/// Same setting `/reasoning` changes in `hx chat`.
+async fn set_reasoning(State(st): St, Json(b): Json<ReasoningBody>) -> ApiResult {
+    cli_only(&b.key)?;
+    if st.is_busy(&b.key) {
+        return Err(busy());
+    }
+    let engine = st.kit.engine.read().await;
+    let mut current = crate::channel::commands::session_model(&engine, &b.key, st.default_model.as_deref())?;
+    let note = current.set_reasoning(b.level.trim()).map_err(bad)?;
+    crate::channel::commands::save_model(&b.key, &current)?;
+    Ok(Json(json!({ "reasoning": reasoning_dto(&current), "note": note })))
 }
 
 #[derive(Deserialize)]

@@ -388,3 +388,29 @@ async fn only_terminal_sessions_are_listed_or_touched() {
     let (s, _) = call(&app, "POST", "/api/sessions/reset", Some(TOKEN), Some(json!({"key": "run:abc"}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn reasoning_level_round_trips_through_the_session_settings() {
+    let (st, _dir) = test_state();
+    let app = router(st);
+    let (s, b) = call(&app, "POST", "/api/sessions", Some(TOKEN), Some(json!({"name": "think"}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = call(&app, "GET", "/api/models?key=cli%3Athink", Some(TOKEN), None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(j(&b)["reasoning"]["level"], "default");
+    assert!(j(&b)["reasoning"]["levels"].as_array().unwrap().iter().any(|l| l == "high"));
+
+    let (s, b) = call(&app, "POST", "/api/reasoning", Some(TOKEN), Some(json!({"key": "cli:think", "level": "high"}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(j(&b)["reasoning"]["level"], "high");
+    let (_, b) = call(&app, "GET", "/api/models?key=cli%3Athink", Some(TOKEN), None).await;
+    assert_eq!(j(&b)["reasoning"]["level"], "high");
+
+    let (s, _) = call(&app, "POST", "/api/reasoning", Some(TOKEN), Some(json!({"key": "cli:think", "level": "bogus"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(&app, "POST", "/api/reasoning", Some(TOKEN), Some(json!({"key": "tg:1", "level": "high"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, b) = call(&app, "POST", "/api/reasoning", Some(TOKEN), Some(json!({"key": "cli:think", "level": "default"}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(j(&b)["reasoning"]["level"], "default");
+}
