@@ -865,27 +865,16 @@ scripts/bench-memory.py --hx target/release/hx
 
 ## Layout
 
+A Cargo workspace. `cargo build` builds the core and the CLI; the desktop app is
+built on its own with `cargo build --release -p hx-desktop`.
+
 ```
-src/main.rs        CLI (clap) — init/setup/run/chat/serve/models/sessions/stats/reset/doctor/update
-src/repl.rs        interactive REPL: slash commands, /menu, /models picker, colored prompt
-src/update.rs      GitHub release check + self-update binary installer
-src/config.rs      config.toml load/save/resolve (defaults, presets, custom providers, env keys)
-src/setup.rs       interactive wizards: hx connect (provider) and hx setup (Telegram/Slack)
-src/connect.rs     provider catalog + shared connect wizard (built-in and named custom providers)
-src/skills.rs      SKILL.md discovery/frontmatter parser + system prompt index
-src/frame.rs       chat screen layout and colours
-src/diff.rs        file diffs shown in approvals and in the log
-src/guard.rs       permission levels, approval prompts, credential/database guardrails
-src/mcp.rs         MCP client: stdio, Streamable HTTP, legacy SSE, tool routing
-src/model.rs       normalized Message / Part / ToolSpec / Usage
-src/provider/      Provider trait + anthropic.rs (Messages API SSE) + openai.rs (Chat Completions SSE)
-src/agent.rs       agent loop, tool rounds, prune_history, default_system
-src/tools.rs       bash / read_file / write_file / edit_file / web_fetch + MCP tool routing
-src/session.rs     SQLite store: sessions, messages, usage
-src/engine.rs      ties config + provider + agent + store for a session key
-src/channel/       channel kit (per-session locks, chunking) + telegram.rs + slack.rs
-scripts/           release.sh + deb.py + apt.py (tarball, raw binary, .deb, signed apt repo) + release-macos.sh (macOS assets)
-LICENSE            MIT
+crates/hx-core/      engine, agent loop, config, sessions, tools, MCP, providers, guardrails
+crates/hx-cli/       the `hx` binary: CLI, terminal UI, `hx serve` channels, web `hx desktop`
+crates/hx-desktop/   `hx-desktop`, a native GPUI window (early preview, not in releases)
+assets/              icons, fonts and the web UI
+scripts/             release.sh + deb.py + apt.py (tarball, raw binary, .deb, signed apt repo) + release-macos.sh (macOS assets)
+LICENSE              MIT
 ```
 
 Tests: `cargo test` (unit tests for pruning, clipping, chunking, message conversion, config parsing, guardrails/permissions, skills, MCP stdio/HTTP mock servers).
