@@ -570,9 +570,7 @@ impl Repl {
             "status" | "doctor" => self.print_status().await,
             "update" => {
                 let check_only = arg.trim() == "check";
-                if let Err(e) = update::run(check_only, false).await {
-                    self.say(format!("update error: {e:#}"));
-                }
+                self.update(check_only).await;
             }
             other => self.say(format!("unknown command /{other} (try /help or /menu)")),
         }
@@ -1472,11 +1470,7 @@ impl Repl {
                 "4" => self.pick_mcp().await?,
                 "5" => self.show_stats().await?,
                 "6" => self.reset_session().await?,
-                "7" => {
-                    if let Err(e) = update::run(false, false).await {
-                        self.say(format!("update error: {e:#}"));
-                    }
-                }
+                "7" => self.update(false).await,
                 "8" => self.print_help(),
                 "m" | "p" | "permissions" | "permission" => {
                     self.pick_permission().await?;
@@ -1530,6 +1524,27 @@ impl Repl {
         }
         // The stored history changed size, so the gauge must follow.
         self.sync_context().await;
+    }
+
+    /// `/update [check]` — install the latest release, or only look for it.
+    async fn update(&mut self, check_only: bool) {
+        let log = self.transcript.clone();
+        let result = match self.live.as_mut() {
+            // Keeps the screen alive during the download; Esc cancels it.
+            Some(live) => live
+                .run_turn(|_approver, cancel, _steer| async move {
+                    tokio::select! {
+                        r = update::run_with(check_only, false, |line| log.push(line, Scope::System)) => r,
+                        _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled; hx was not changed")),
+                    }
+                })
+                .await
+                .unwrap_or_else(Err),
+            None => update::run(check_only, false).await,
+        };
+        if let Err(e) = result {
+            self.say_scoped(format!("update: {e:#}"), Scope::Error);
+        }
     }
 
     /// `/autocompact [on|off]` — show or toggle automatic compaction.

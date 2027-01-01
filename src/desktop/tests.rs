@@ -414,3 +414,42 @@ async fn reasoning_level_round_trips_through_the_session_settings() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(j(&b)["reasoning"]["level"], "default");
 }
+
+#[tokio::test]
+async fn restart_needs_an_installed_update_and_no_running_turn() {
+    let (st, _dir) = test_state();
+    let app = router(st.clone());
+    for (m, uri) in [("GET", "/api/update"), ("POST", "/api/update"), ("POST", "/api/restart")] {
+        assert_eq!(call(&app, m, uri, None, None).await.0, StatusCode::UNAUTHORIZED, "{m} {uri}");
+    }
+    let (s, _) = call(&app, "POST", "/api/restart", Some(TOKEN), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "nothing to restart into");
+    *st.installed.lock().unwrap() = Some(("9.9.9".into(), "/nowhere/hx".into()));
+    let (_, b) = call(&app, "GET", "/api/state", Some(TOKEN), None).await;
+    assert_eq!(j(&b)["installed"], "9.9.9", "a reloaded page still offers the restart");
+    st.claim("cli:a", "t1", Cancel::new()).unwrap();
+    let (s, _) = call(&app, "POST", "/api/restart", Some(TOKEN), None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "a running turn is not cut off");
+    st.release("cli:a");
+    let (s, _) = call(&app, "POST", "/api/restart", Some(TOKEN), None).await;
+    assert_eq!(s, StatusCode::OK);
+    st.restart.notified().await;
+}
+
+#[tokio::test]
+async fn a_second_install_is_refused_while_one_runs() {
+    let (st, _dir) = test_state();
+    let app = router(st.clone());
+    let _busy = st.updating.lock().await;
+    let (s, b) = call(&app, "POST", "/api/update", Some(TOKEN), None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+}
+
+#[test]
+fn resume_takes_only_what_the_old_process_writes() {
+    let (port, token, mode) = super::parse_resume(&format!("7878 {TOKEN} ask")).unwrap();
+    assert_eq!((port, token.as_str(), mode.label()), (7878, TOKEN, "ask"));
+    for bad in ["", "7878", "7878 short ask", "x 0123456789abcdef0123456789abcdef ask", "7878 0123456789abcdef0123456789abcdef root"] {
+        assert!(super::parse_resume(bad).is_none(), "{bad}");
+    }
+}

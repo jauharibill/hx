@@ -76,6 +76,7 @@ hx run "say hi"    # one-shot
 hx chat            # interactive REPL, always a new session (--resume S to continue one)
 hx update          # check GitHub release and install the latest binary
 hx update --check  # only report current vs latest
+                   # in `hx chat`: /update and /update check (Esc cancels)
 ```
 
 `hx connect` (or `hx connect provider`) connects with an API key (not subscription/OAuth): choose a provider such as Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, Ollama, a local proxy, or a custom OpenAI-compatible endpoint. Saved `[[custom_providers]]` entries appear in the same picker, and the last row creates a new one (name, dialect, url, key, model). It lists models from the provider, lets you pick one, and saves the config to `~/.hx/config.toml` with `0600` permissions. `hx setup` opens a channel menu: Telegram, Slack, or both; `hx setup telegram`, `hx setup slack`, and `hx setup channels` skip the menu. `hx init` still writes the commented default template if you prefer editing manually.
@@ -678,12 +679,13 @@ hx desktop --workdir ~/code/app --model deepseek --mode ask
 
 - **Local only**: binds `127.0.0.1`; every request needs a random per-launch token (it's in the printed/opened URL). Without it you get `401`.
 - **Self-contained**: HTML/CSS/JS are embedded in the binary. No npm, no CDN, no external network assets. The bundled fonts (Geist, Geist Mono, Niphra Serif) are under the SIL Open Font License; the texts are in `assets/desktop/fonts/`.
-- **Sessions sidebar**: your terminal sessions, the same ones `hx chat` uses (`cli:` keys), so a chat started in either place continues in the other. Telegram, Slack and one-shot `hx run` sessions are not shown. Grouped by day, with search (⌘K / Ctrl+K). You can create, switch, rename (click the title), clear and delete.
+- **Sessions sidebar**: your terminal sessions, the same ones `hx chat` uses (`cli:` keys), so a chat started in either place continues in the other. Telegram, Slack and one-shot `hx run` sessions are not shown. Grouped by day, with search (⌘K / Ctrl+K). You can create, switch, rename (click the title) and clear. The bin on a chat deletes it, the bin on a day deletes the chats listed under it; both ask first.
 - **Chat**: answers stream live over SSE. Markdown and code blocks render, and tool calls fold out; a file write shows its diff. Usage is shown per turn, and a meter shows how full the context is. A **Stop** button cancels the turn.
 - **Permission mode**: switch plan / ask / yolo under the message box, between turns. It applies to every session of the window until it closes and is not saved to the config.
 - **Approvals**: in `ask` mode, tool calls that need permission appear as allow/deny cards.
-- **Commands**: type `/` for `/compact`, `/clear`, `/new`, `/rename`, `/plan`, `/ask`, `/yolo` and `/image`.
-- **Model picker** per session (presets and `[[custom_providers]]`). Images can be pasted, dropped or picked.
+- **Commands**: type `/` for `/compact`, `/clear`, `/new`, `/rename`, `/delete`, `/plan`, `/ask`, `/yolo`, `/image` and `/update`.
+- **Model picker** per session (presets and `[[custom_providers]]`). Images can be pasted, picked, or dropped anywhere in the window.
+- **Updates**: **Update** at the bottom of the sidebar (or `/update`) looks for a new release, installs it and restarts hx on the same port, so the window comes back by itself. Nothing is checked until you ask.
 - Light/dark theme follows the OS. API keys are never sent to the page.
 
 | Flag | Default | |

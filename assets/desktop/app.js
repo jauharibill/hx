@@ -13,7 +13,7 @@ const ui = {
   working: $("working"), prompt: $("msg"), send: $("send"), stop: $("stop"), composer: $("box"),
   attachments: $("pics"), file: $("file"), hint: $("hint"), model: $("model"), think: $("think"), mode: $("mode"),
   title: $("title"), rename: $("rename"), key: $("sid"), workdir: $("workdir"), meta: $("meta"),
-  banner: $("banner"), slash: $("slash"), more: $("more"), menu: $("menu"), ctx: $("ctx"), ask: $("ask"),
+  drop: $("drop"), up: $("up"), update: $("update"), banner: $("banner"), slash: $("slash"), more: $("more"), menu: $("menu"), ctx: $("ctx"), ask: $("ask"),
 };
 
 const MODES = {
@@ -591,9 +591,25 @@ function renderSessions() {
   const focused = document.activeElement && document.activeElement.dataset.key;
   ui.sessions.replaceChildren();
   let day = "";
+  const trash = (name, sessions) => {
+    const b = el("button", "icon del");
+    b.type = "button";
+    b.title = name;
+    b.setAttribute("aria-label", name);
+    b.appendChild(svgIcon("", "M4 6h12M8 6V4h4v2M5.5 6l.7 10h7.6l.7-10M8.5 9v4.5M11.5 9v4.5"));
+    b.addEventListener("click", () => deleteSessions(sessions));
+    return b;
+  };
   for (const s of shown) {
-    if (dayOf(s.updated) !== day) { day = dayOf(s.updated); ui.sessions.appendChild(el("h2", null, day)); }
-    const b = el("button");
+    if (dayOf(s.updated) !== day) {
+      day = dayOf(s.updated);
+      const head = el("div", "day");
+      // With a search typed, this is only what is listed.
+      head.append(el("h2", null, day), trash("Delete the chats listed under " + day, shown.filter((x) => dayOf(x.updated) === day)));
+      ui.sessions.appendChild(head);
+    }
+    const item = el("div", "item");
+    const b = el("button", "open");
     b.type = "button";
     b.dataset.key = s.key;
     b.title = s.key;
@@ -605,7 +621,8 @@ function renderSessions() {
     const count = s.messages ? s.messages + (s.messages === 1 ? " message" : " messages") : "empty";
     b.append(name, el("small", null, when(s.updated)), el("small", null, busy ? "working" : count));
     b.addEventListener("click", () => openSession(s.key));
-    ui.sessions.appendChild(b);
+    item.append(b, trash("Delete " + label(s), [s]));
+    ui.sessions.appendChild(item);
     if (focused === s.key) b.focus();
   }
   if (!shown.length) ui.sessions.appendChild(el("p", null, S.sessions.length ? "No sessions match." : "No sessions yet."));
@@ -634,7 +651,7 @@ async function openSession(key, keepFocus) {
   ui.key.textContent = key;
   const cur = S.sessions.find((s) => s.key === key);
   ui.title.textContent = cur ? label(cur) : key;
-  for (const b of ui.sessions.querySelectorAll("button")) {
+  for (const b of ui.sessions.querySelectorAll(".open")) {
     if (b.dataset.key === key) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current");
   }
   try {
@@ -931,18 +948,109 @@ async function resetSession() {
   } catch (e) { flash(e.message, true); }
 }
 
-async function deleteSession() {
-  const key = S.current;
-  if (!key) return;
-  const text = "“" + ui.title.textContent + "” and all its messages will be removed. This can’t be undone.";
-  if (!await confirmBox("Delete this session?", text, "Delete session")) return;
-  try {
-    await api("DELETE", "/api/sessions", { key });
-    if (S.current === key) { S.current = null; localStorage.removeItem("hx.session"); }
-    await loadSessions();
-    if (!S.current) await pickInitial();
-  } catch (e) { flash(e.message, true); }
+function deleteSession() {
+  const cur = S.sessions.find((s) => s.key === S.current);
+  if (cur) deleteSessions([cur]);
 }
+
+// One chat, or all of a day. Chats with a running turn are left alone.
+async function deleteSessions(list) {
+  const idle = list.filter((s) => !s.busy && !S.busy.has(s.key));
+  if (!idle.length) { flash("Helix is working in this chat. Stop it before deleting.", true); return; }
+  const one = idle.length === 1;
+  let text = (one ? "“" + label(idle[0]) + "” and all its messages" : idle.length + " chats and all their messages") + " will be removed, here and in the terminal. This can’t be undone.";
+  const skipped = list.length - idle.length;
+  if (skipped) text += " " + (skipped === 1 ? "One chat is" : skipped + " chats are") + " still working and will be kept.";
+  if (!await confirmBox(one ? "Delete this chat?" : "Delete " + idle.length + " chats?", text, one ? "Delete chat" : "Delete " + idle.length + " chats")) return;
+  let failed = "";
+  for (const { key } of idle) {
+    try {
+      await api("DELETE", "/api/sessions", { key });
+      if (S.current === key) { S.current = null; localStorage.removeItem("hx.session"); }
+    } catch (e) { failed = e.message; }
+  }
+  await loadSessions();
+  try {
+    if (!S.current) {
+      if (S.sessions.length) await openSession(S.sessions[0].key); else await pickInitial();
+    }
+  } catch (e) { failed = e.message; }
+  if (failed) flash(failed, true);
+  else flash(one ? "Chat deleted" : idle.length + " chats deleted");
+}
+
+// ---------- update ----------
+
+// A newer hx that is on disk already; this window still runs the old one.
+let installed = "";
+
+function paintUpdate() {
+  ui.update.querySelector("b").textContent = installed ? "Restart" : "Update";
+  ui.update.title = installed ? "Restart into hx " + installed : "Check for updates";
+}
+
+// One dialog for every step: what is going on, and at most one thing to do.
+function upStep(title, text, action, run) {
+  ui.up.querySelector("h2").textContent = title;
+  ui.up.querySelector("p").textContent = text || "";
+  const b = ui.up.querySelector(".solid");
+  b.hidden = !action;
+  b.textContent = action || "";
+  b.onclick = run || null;
+  if (action) b.focus();
+}
+
+async function openUpdate() {
+  const link = ui.up.querySelector("a");
+  link.hidden = true;
+  if (!ui.up.open) ui.up.showModal();
+  if (installed) { offerRestart(); return; }
+  upStep("Checking for updates", "Asking GitHub for the latest release.");
+  let r;
+  try {
+    r = await api("GET", "/api/update");
+  } catch (e) { upStep("Could not check for updates", e.message, "Try again", openUpdate); return; }
+  const href = safeHref(r.url || "");
+  if (r.up_to_date) { upStep("Helix is up to date", "You have hx " + r.current + ", the latest release."); return; }
+  if (href) { link.href = href; link.hidden = false; }
+  if (r.missing) {
+    upStep("hx " + r.latest + " is out", "You have hx " + r.current + ". This release has no build for this computer (" + r.missing + ") yet.");
+    return;
+  }
+  upStep("hx " + r.latest + " is out", "You have hx " + r.current + ". Your chats and settings stay as they are.", "Install update", installUpdate);
+}
+
+async function installUpdate() {
+  upStep("Installing the update", "Downloading from GitHub. You can close this and keep working.");
+  try {
+    installed = (await api("POST", "/api/update")).installed;
+  } catch (e) { upStep("The update was not installed", e.message, "Try again", openUpdate); return; }
+  paintUpdate();
+  if (ui.up.open) offerRestart(); else flash("hx " + installed + " is installed. Restart to use it.");
+}
+
+function offerRestart() {
+  upStep("hx " + installed + " is installed", "Restart Helix to use it. This window comes back by itself.", "Restart now", restartApp);
+}
+
+async function restartApp() {
+  const want = installed;
+  try {
+    await api("POST", "/api/restart");
+  } catch (e) { upStep("Not restarted yet", e.message, "Restart now", restartApp); return; }
+  upStep("Restarting", "Waiting for hx " + want + ".");
+  if (S.es) S.es.close();
+  // The old server answers until it has shut down, so look at the version.
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      if ((await api("GET", "/api/state")).version === want) { location.reload(); return; }
+    } catch (_) { /* not up yet */ }
+  }
+  upStep("Helix did not come back", "The update is installed. Run hx desktop again in your terminal.");
+}
+
+ui.update.addEventListener("click", openUpdate);
 
 // ---------- header menu, sidebar drawer ----------
 
@@ -1078,10 +1186,12 @@ const COMMANDS = [
   ["/clear", "Clear this session’s messages", resetSession],
   ["/new", "Start a new session", newSession],
   ["/rename", "Rename this session", startRename],
+  ["/delete", "Delete this chat", deleteSession],
   ["/plan", "Switch to plan mode", () => setMode("plan")],
   ["/ask", "Switch to ask mode", () => setMode("ask")],
   ["/yolo", "Switch to yolo mode", () => setMode("yolo")],
   ["/image", "Attach an image", () => ui.file.click()],
+  ["/update", "Check for a new version of hx", openUpdate],
 ];
 let slashAt = 0;
 let slashOff = ""; // text the list was dismissed for
@@ -1171,12 +1281,29 @@ ui.prompt.addEventListener("paste", (e) => {
   const files = [...(e.clipboardData ? e.clipboardData.files : [])];
   if (files.length) { e.preventDefault(); addFiles(files); }
 });
-ui.composer.addEventListener("dragover", (e) => { e.preventDefault(); ui.composer.classList.add("drop"); });
-ui.composer.addEventListener("dragleave", () => ui.composer.classList.remove("drop"));
-ui.composer.addEventListener("drop", (e) => {
+// Files can be dropped anywhere in the window. Every drag with files is
+// taken, also unsupported ones: the browser would otherwise open the file in
+// place of the app.
+const hasFiles = (e) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+function dropZone(on) { ui.drop.hidden = !on; }
+for (const type of ["dragenter", "dragover"]) {
+  window.addEventListener(type, (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    const blocked = !!document.querySelector("dialog[open]");
+    e.dataTransfer.dropEffect = blocked ? "none" : "copy";
+    dropZone(!blocked);
+  });
+}
+// relatedTarget is null only when the drag leaves the window itself.
+window.addEventListener("dragleave", (e) => { if (!e.relatedTarget) dropZone(false); });
+window.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
   e.preventDefault();
-  ui.composer.classList.remove("drop");
+  dropZone(false);
+  if (document.querySelector("dialog[open]")) return;
   addFiles([...e.dataTransfer.files]);
+  ui.prompt.focus();
 });
 
 // ---------- boot ----------
@@ -1199,6 +1326,8 @@ async function boot() {
     const st = await api("GET", "/api/state");
     ui.workdir.textContent = st.workdir;
     ui.meta.textContent = "hx " + st.version;
+    installed = st.installed || "";
+    paintUpdate();
     S.ctxBudget = st.context_budget;
     S.mode = st.mode;
     paintMode();
