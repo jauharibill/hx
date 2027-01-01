@@ -2,7 +2,7 @@
 //! A straight port of `renderHistory()` / `apply()` in `assets/desktop/app.js`,
 //! kept free of GPUI so it can be unit-tested.
 
-use crate::desktop::wire::{Approval, TurnEnd, UiEvent, WireDiff};
+use crate::wire::{Approval, TurnEnd, UiEvent, WireDiff};
 use crate::model::{Message, Part, Role};
 use std::collections::HashMap;
 

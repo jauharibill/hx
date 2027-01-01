@@ -4,14 +4,14 @@
 //! needs a random token made at launch. Turns run detached from the request
 //! that started them and stream to the page over one SSE connection.
 
-pub(crate) mod assets;
-pub(crate) mod auth;
+mod assets;
+mod auth;
 mod open;
 mod routes;
-pub(crate) mod state;
-pub(crate) mod wire;
 
-use crate::channel::ChannelKit;
+use hx_core::{turns as state, wire};
+
+use crate::channel::EngineHost;
 use crate::engine::Engine;
 use crate::guard::PermissionMode;
 use anyhow::{bail, Context, Result};
@@ -56,7 +56,7 @@ pub async fn run(mut engine: Engine, mut opts: Options) -> Result<()> {
     let workdir = engine.workdir.display().to_string();
     let max_image_bytes = engine.cfg.limits.image_max_bytes;
     let store = engine.store.clone();
-    let kit = Arc::new(ChannelKit::new(engine));
+    let kit = Arc::new(EngineHost::new(engine));
     let state = Arc::new(DesktopState::new(kit, store, token.clone(), workdir.clone(), opts.default_model, max_image_bytes));
 
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, opts.port));

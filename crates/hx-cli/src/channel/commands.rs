@@ -5,9 +5,11 @@
 //! others. Anything that changes the chat takes the chat's lock, so it waits
 //! for a running turn; read-only commands answer right away.
 
+pub(crate) use hx_core::host::{save_model, session_model};
+
 use super::{chunk_text, render_turn, ChannelKit};
 use crate::agent::AgentEvent;
-use crate::config::{ResolvedModel, SessionSettings};
+use crate::config::SessionSettings;
 use crate::connect;
 use crate::engine::Engine;
 use crate::report;
@@ -165,27 +167,6 @@ fn short<'a>(chat: &str, key: &'a str) -> &'a str {
 /// Key for a name typed by the user (`main` is the chat's first session).
 fn named_key(chat: &str, name: &str) -> Result<String> {
     if name == "main" { Ok(chat.to_string()) } else { session_key(chat, name) }
-}
-
-/// The model a session uses: what `/models` or `/reasoning` left, else the
-/// `serve --model` default. The stored permission is never applied: a chat
-/// must not raise the one `hx serve` was started with.
-pub(crate) fn session_model(engine: &Engine, key: &str, default: Option<&str>) -> Result<ResolvedModel> {
-    let stored = crate::config::load_session_settings(key).filter(|s| !s.model.is_empty());
-    let mut model = match stored {
-        Some(s) => s.resolve(&engine.cfg)?,
-        None => engine.cfg.resolve(default)?,
-    };
-    if engine.reasoning_override.is_some() {
-        model.reasoning = engine.reasoning_override;
-    }
-    Ok(model)
-}
-
-/// Store the model choice, leaving the permission `hx chat` recorded alone.
-pub(crate) fn save_model(key: &str, model: &ResolvedModel) -> Result<()> {
-    let mode = crate::config::load_session_settings(key).map(|s| s.mode).unwrap_or_default();
-    crate::config::save_session_settings(key, &SessionSettings::from_resolved(model, &mode))
 }
 
 fn cap(text: String) -> String {

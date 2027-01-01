@@ -3435,20 +3435,57 @@ dependencies = [
  "crossterm",
  "dirs 5.0.1",
  "futures-util",
- "gpui-kit",
+ "hx-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "toml 0.8.23",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-width",
+ "uuid",
+]
+
+[[package]]
+name = "hx-core"
+version = "0.29.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "crossterm",
+ "dirs 5.0.1",
+ "futures-util",
  "reqwest",
  "ring",
  "rusqlite",
  "serde",
  "serde_json",
  "tokio",
- "tokio-tungstenite",
  "toml 0.8.23",
  "toml_edit 0.22.27",
- "tower",
  "tracing",
- "tracing-subscriber",
  "unicode-width",
+ "uuid",
+]
+
+[[package]]
+name = "hx-desktop"
+version = "0.29.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "gpui-kit",
+ "hx-core",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
  "uuid",
 ]
 

@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 /// One-colour Helix glyph (tinted by Herdr), embedded in the binary.
-pub const HELIX_GLYPH: &str = include_str!("../assets/helix-glyph.svg");
+pub const HELIX_GLYPH: &str = include_str!("../../../assets/helix-glyph.svg");
 
 /// The OSC 7501 `app` name hx reports; also the `programs.json` key.
 pub const APP: &str = "hx-agent";

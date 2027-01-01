@@ -1,5 +1,5 @@
 use crate::config::SkillsSection;
-use crate::tui::{display_width, truncate_display};
+use crate::text::{display_width, truncate_display};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

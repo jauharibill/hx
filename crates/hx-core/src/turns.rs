@@ -1,13 +1,13 @@
 //! Shared state of one `hx desktop` window: the engine (through
-//! [`ChannelKit`]), the running turns with their cancel tokens and open
+//! [`EngineHost`]), the running turns with their cancel tokens and open
 //! approvals, and the event log the SSE stream replays from.
 //!
 //! Cancel tokens and approvals live here, outside the engine lock: a turn
 //! holds `engine.read()` for its whole life, so `/api/stop` must not need it.
 
-use super::wire::{Approval, Envelope, ToolIds, TurnEnd, UiEvent};
+use crate::wire::{Approval, Envelope, ToolIds, TurnEnd, UiEvent};
 use crate::cancel::{Cancel, Steer};
-use crate::channel::ChannelKit;
+use crate::host::EngineHost;
 use crate::guard::{ApprovalRequest, Approver};
 use crate::session::Store;
 use std::collections::{HashMap, VecDeque};
@@ -26,7 +26,7 @@ pub struct ActiveTurn {
 }
 
 pub struct DesktopState {
-    pub kit: Arc<ChannelKit>,
+    pub kit: Arc<EngineHost>,
     /// Same store the engine uses; cloned out so routes never wait on the engine lock.
     pub store: Arc<AsyncMutex<Store>>,
     pub token: String,
@@ -53,7 +53,7 @@ pub enum StartError {
 }
 
 impl DesktopState {
-    pub fn new(kit: Arc<ChannelKit>, store: Arc<AsyncMutex<Store>>, token: String, workdir: String, default_model: Option<String>, max_image_bytes: usize) -> Self {
+    pub fn new(kit: Arc<EngineHost>, store: Arc<AsyncMutex<Store>>, token: String, workdir: String, default_model: Option<String>, max_image_bytes: usize) -> Self {
         let (subs, _) = broadcast::channel(4096);
         let (shutdown, _) = watch::channel(false);
         DesktopState {
@@ -248,7 +248,7 @@ impl DesktopState {
         let outcome = {
             let _guard = self.kit.locks.lock(&key).await;
             let engine = self.kit.engine.read().await;
-            match crate::channel::commands::session_model(&engine, &key, self.default_model.as_deref()) {
+            match crate::host::session_model(&engine, &key, self.default_model.as_deref()) {
                 Err(e) => Err(e),
                 Ok(model) => {
                     let approver = self.approver(&key);
@@ -317,7 +317,7 @@ impl DesktopState {
         let outcome = {
             let _guard = self.kit.locks.lock(&key).await;
             let engine = self.kit.engine.read().await;
-            match crate::channel::commands::session_model(&engine, &key, self.default_model.as_deref()) {
+            match crate::host::session_model(&engine, &key, self.default_model.as_deref()) {
                 Err(e) => Err(e),
                 Ok(model) => engine
                     .compact_session_resolved_with_cancel(&key, &model, cancel)

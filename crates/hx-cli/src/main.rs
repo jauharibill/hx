@@ -1,31 +1,14 @@
-mod agent;
-mod agents;
-mod cancel;
+pub(crate) use hx_core::{agent, agents, cancel, config, diff, engine, guard, image, mcp, model, oauth, provider, reasoning, report, session, skills};
+
 mod channel;
-mod config;
 mod connect;
 mod desktop;
-mod diff;
-mod engine;
 mod frame;
-#[cfg(feature = "gui")]
-mod gui;
-mod guard;
 mod herdr;
-mod image;
 mod init;
-mod mcp;
-mod model;
-mod oauth;
-mod provider;
-mod reasoning;
 mod repl;
-mod report;
-mod session;
 mod service;
 mod setup;
-mod skills;
-mod tools;
 mod tui;
 mod update;
 
@@ -152,17 +135,6 @@ enum Cmd {
         /// Only print the URL; don't open a window
         #[arg(long)]
         no_open: bool,
-        /// Working directory for the agent's tools (default: [tools] workdir, else the current dir)
-        #[arg(long)]
-        workdir: Option<PathBuf>,
-        /// Default model for sessions that have none stored (preset or model id)
-        #[arg(long)]
-        model: Option<String>,
-    },
-    /// Native desktop window (GPUI) over the same engine, sessions and config.
-    /// Build with `--features gui`.
-    #[cfg(feature = "gui")]
-    Gui {
         /// Working directory for the agent's tools (default: [tools] workdir, else the current dir)
         #[arg(long)]
         workdir: Option<PathBuf>,
@@ -298,33 +270,7 @@ fn main() -> Result<()> {
         .init();
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    // GPUI must own the main thread, so the window runs beside the runtime
-    // rather than inside `block_on`.
-    #[cfg(feature = "gui")]
-    if let Cmd::Gui { workdir, model } = cli.cmd {
-        let _enter = rt.enter();
-        let engine = gui_engine(cli.config.as_deref(), workdir, cli.mode)?;
-        return gui::run(engine, gui::Options { default_model: model }, rt.handle().clone());
-    }
     rt.block_on(async_main(cli))
-}
-
-/// The engine `hx desktop` builds, for the native window.
-#[cfg(feature = "gui")]
-fn gui_engine(cfg_arg: Option<&std::path::Path>, workdir: Option<PathBuf>, mode: Option<PermissionMode>) -> Result<Engine> {
-    let cfg = Config::load(cfg_arg)?;
-    let allow_shell = cfg.tools.allow_shell;
-    let workdir = match workdir {
-        Some(w) => Some(std::fs::canonicalize(&w).map_err(|e| anyhow!("--workdir {}: {e}", w.display()))?),
-        None if !cfg.tools.workdir.is_empty() => Some(PathBuf::from(&cfg.tools.workdir)),
-        None => None,
-    };
-    let store = Store::open(&state_db_path())?;
-    let mut engine = Engine::new(cfg, store, workdir, allow_shell).with_config_path(Some(Config::path(cfg_arg)));
-    if let Some(mode) = mode {
-        engine.set_mode(mode);
-    }
-    Ok(engine)
 }
 
 /// `hx doctor | head` closes stdout early. Rust ignores SIGPIPE, so the next
@@ -394,8 +340,6 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Serve { channel, model, .. } => cmd_serve(cfg_arg, &channel, model, mode).await,
         Cmd::Service { action } => cmd_service(cfg_arg, action.unwrap_or(ServiceAction::Status)),
         Cmd::Desktop { port, no_open, workdir, model } => cmd_desktop(cfg_arg, port, no_open, workdir, model, mode).await,
-        #[cfg(feature = "gui")]
-        Cmd::Gui { .. } => unreachable!("`hx gui` runs before the runtime starts"),
     }
 }
 

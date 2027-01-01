@@ -1,0 +1,30 @@
+[package]
+name = "hx-core"
+version.workspace = true
+edition.workspace = true
+description = "Helix core library"
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+base64 = "0.22"
+chrono = "0.4"
+crossterm = { version = "0.29", features = ["event-stream"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+futures-util = "0.3"
+ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+toml_edit = "0.22"
+tracing = "0.1"
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v4"] }
+
+[lib]
+# no doc examples; also keeps `cargo test` working without rustdoc installed
+doctest = false

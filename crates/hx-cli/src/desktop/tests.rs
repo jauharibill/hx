@@ -4,7 +4,7 @@ use super::routes::router;
 use super::state::DesktopState;
 use super::wire::UiEvent;
 use crate::cancel::Cancel;
-use crate::channel::ChannelKit;
+use crate::channel::EngineHost;
 use crate::guard::ApprovalRequest;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -38,7 +38,7 @@ fn test_state() -> (Arc<DesktopState>, std::path::PathBuf) {
     let store = crate::session::Store::open(&dir.join("state.db")).unwrap();
     let engine = crate::engine::Engine::new(cfg, store, Some(dir.clone()), false);
     let store = engine.store.clone();
-    let kit = Arc::new(ChannelKit::new(engine));
+    let kit = Arc::new(EngineHost::new(engine));
     let st = Arc::new(DesktopState::new(kit, store, TOKEN.into(), dir.display().to_string(), None, 1 << 20));
     (st, dir)
 }

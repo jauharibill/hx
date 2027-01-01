@@ -32,7 +32,7 @@ impl AssetSource for Assets {
             "hx/mark-0.svg" => mark_part(0),
             "hx/mark-1.svg" => mark_part(1),
             "hx/mark-2.svg" => mark_part(2),
-            "hx/helix.svg" => crate::desktop::assets::HELIX_SVG.to_string(),
+            "hx/helix.svg" => include_str!("../../../assets/desktop/helix.svg").to_string(),
             "hx/plus.svg" => stroke("M10 4.5v11M4.5 10h11", 2.0),
             "hx/send.svg" => stroke("M10 16V4.5M5 9.5l5-5 5 5", 2.0),
             "hx/stop.svg" => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><rect x="6" y="6" width="8" height="8" rx="1"/></svg>"##.to_string(),

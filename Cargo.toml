@@ -1,46 +1,14 @@
-[package]
-name = "hx"
+[workspace]
+resolver = "2"
+members = ["crates/hx-core", "crates/hx-cli", "crates/hx-desktop"]
+# Plain `cargo build` / `cargo test` leave the GPUI app out, so CLI builds and
+# releases stay lean: `cargo build --release -p hx-desktop` builds it.
+default-members = ["crates/hx-core", "crates/hx-cli"]
+
+[workspace.package]
 version = "0.29.0"
 edition = "2021"
-description = "Helix — a Hermes alternative built in Rust (hx: CLI + chat channels)"
-
-[[bin]]
-name = "hx"
-path = "src/main.rs"
-
-[dependencies]
-anyhow = "1"
-async-stream = "0.3"
-base64 = "0.22"
-chrono = "0.4"
-crossterm = { version = "0.29", features = ["event-stream"] }
-clap = { version = "4", features = ["derive"] }
-dirs = "5"
-futures-util = "0.3"
-ring = "0.17"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
-toml = "0.8"
-toml_edit = "0.22"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-unicode-width = "0.2"
-uuid = { version = "1", features = ["v4"] }
-axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "json", "query"] }
-# Native desktop window (GPUI). Off by default so the CLI build stays lean:
-# `cargo build --release --features gui`.
-gpui-kit = { version = "1.2", optional = true }
-
-[features]
-gui = ["dep:gpui-kit"]
 
 [profile.release]
 lto = "thin"
 strip = false
-
-[dev-dependencies]
-tower = { version = "0.5", features = ["util"] }

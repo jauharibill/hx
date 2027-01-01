@@ -106,7 +106,7 @@ pub const SERIF: &str = "Niphra Serif";
 pub fn font_bytes() -> Vec<std::borrow::Cow<'static, [u8]>> {
     macro_rules! f {
         ($n:literal) => {
-            std::borrow::Cow::Borrowed(include_bytes!(concat!("../../assets/desktop/fonts/static/", $n)).as_slice())
+            std::borrow::Cow::Borrowed(include_bytes!(concat!("../../../assets/desktop/fonts/static/", $n)).as_slice())
         };
     }
     vec![

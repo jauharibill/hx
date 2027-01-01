@@ -4,8 +4,8 @@
 use super::log::{ApprovalState, Item, Log, NoteKind, Tool, ToolState};
 use super::theme::{Palette, ThemePref, MONO, SANS, SERIF};
 use crate::cancel::Cancel;
-use crate::desktop::state::{DesktopState, StartError};
-use crate::desktop::wire::UiEvent;
+use crate::turns::{DesktopState, StartError};
+use crate::wire::UiEvent;
 use crate::guard::PermissionMode;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::input::{Input, Textarea};
@@ -317,7 +317,7 @@ impl Helix {
         let st = self.st.clone();
         self.bg(async move {
             let engine = st.kit.engine.read().await;
-            let m = crate::channel::commands::session_model(&engine, &key, st.default_model.as_deref()).ok()?;
+            let m = crate::host::session_model(&engine, &key, st.default_model.as_deref()).ok()?;
             Some(Msg::Model { key, name: m.model })
         });
         cx.notify();

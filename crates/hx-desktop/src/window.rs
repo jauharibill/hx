@@ -1,4 +1,4 @@
-//! `hx gui`: the desktop window drawn natively with GPUI instead of a web
+//! `hx-desktop`: the desktop window drawn natively with GPUI instead of a web
 //! page. Same engine, sessions, approvals and event stream as `hx desktop`
 //! ([`DesktopState`]); only the surface changes. Layout, colors, type and
 //! copy follow `assets/desktop/` so both look the same.
@@ -7,14 +7,10 @@
 //! `main` already built. Calls into the engine go through `rt.spawn`, and
 //! events come back over the same broadcast channel the web UI's SSE reads.
 
-mod icons;
-mod log;
-mod theme;
-mod view;
-
-use crate::channel::ChannelKit;
-use crate::desktop::state::DesktopState;
-use crate::engine::Engine;
+use crate::{icons, theme, view};
+use hx_core::host::EngineHost;
+use hx_core::turns::DesktopState;
+use hx_core::engine::Engine;
 use anyhow::Result;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -32,11 +28,8 @@ pub fn run(engine: Engine, opts: Options, rt: tokio::runtime::Handle) -> Result<
     let budget = engine.cfg.limits.context_budget;
     let mode = engine.mode();
     let store = engine.store.clone();
-    let kit = Arc::new(ChannelKit::new(engine));
-    // No HTTP server here, so the token is never checked; keep one anyway
-    // so the state stays identical to the web window's.
-    let token = crate::desktop::auth::new_token();
-    let state = Arc::new(DesktopState::new(kit, store, token, workdir, opts.default_model, max_image_bytes));
+    let kit = Arc::new(EngineHost::new(engine));
+    let state = Arc::new(DesktopState::new(kit, store, String::new(), workdir, opts.default_model, max_image_bytes));
 
     gpui_kit::application().with_assets(icons::Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);

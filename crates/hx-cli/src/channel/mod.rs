@@ -5,97 +5,25 @@ pub mod telegram;
 
 use crate::agent::AgentEvent;
 use crate::engine::Engine;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+pub use hx_core::host::EngineHost;
 
-/// Serialize processing per session key so channel messages don't interleave.
-pub struct KeyLocks {
-    map: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-}
-
-impl KeyLocks {
-    pub fn new() -> Self {
-        KeyLocks { map: Mutex::new(HashMap::new()) }
-    }
-
-    pub async fn lock(&self, key: &str) -> OwnedMutexGuard<()> {
-        let arc = self
-            .map
-            .lock()
-            .unwrap()
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone();
-        arc.lock_owned().await
-    }
-
-    /// True while someone holds the lock for `key`.
-    pub fn is_busy(&self, key: &str) -> bool {
-        self.map.lock().unwrap().get(key).is_some_and(|l| l.try_lock().is_err())
-    }
-}
-
-impl Default for KeyLocks {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Shared plumbing for channel handlers.
+/// Shared plumbing for channel handlers: the engine host plus chat menus.
 pub struct ChannelKit {
-    /// Turns take a read lock (they run concurrently); a reload takes the
-    /// write lock, so it waits for in-flight turns and never cuts one off.
-    pub engine: tokio::sync::RwLock<Engine>,
-    pub locks: Arc<KeyLocks>,
-    /// `Engine::fingerprint` at the last (re)load.
-    stamp: std::sync::Mutex<u64>,
+    host: EngineHost,
     /// Open button menus of messaging chats.
     pickers: commands::Pickers,
 }
 
+impl std::ops::Deref for ChannelKit {
+    type Target = EngineHost;
+    fn deref(&self) -> &EngineHost {
+        &self.host
+    }
+}
+
 impl ChannelKit {
     pub fn new(engine: Engine) -> Self {
-        let stamp = engine.fingerprint();
-        ChannelKit {
-            engine: tokio::sync::RwLock::new(engine),
-            locks: Arc::new(KeyLocks::new()),
-            stamp: std::sync::Mutex::new(stamp),
-            pickers: Default::default(),
-        }
-    }
-
-    /// Before each inbound message: when config.toml, a skill or a memory file
-    /// changed on disk, reload the engine in place (no gateway restart). A
-    /// broken config keeps the running one.
-    pub async fn reload_if_changed(&self) {
-        let now = self.engine.read().await.fingerprint();
-        if now == *self.stamp.lock().unwrap() {
-            return;
-        }
-        let mut engine = self.engine.write().await;
-        // Another message may have reloaded while we waited for the lock.
-        let now = engine.fingerprint();
-        if now == *self.stamp.lock().unwrap() {
-            return;
-        }
-        match crate::config::Config::load(engine.cfg_path.as_deref()) {
-            Ok(cfg) => {
-                let r = engine.reload(cfg);
-                eprintln!(
-                    "[hx] config changed, reloaded: skills {}→{}, memory files {}→{}, presets {}, mcp {}{}",
-                    r.skills.0,
-                    r.skills.1,
-                    r.agents_files.0,
-                    r.agents_files.1,
-                    r.presets,
-                    r.mcp_servers,
-                    if r.mcp_reconnected { " (reconnecting)" } else { "" }
-                );
-            }
-            Err(e) => eprintln!("[hx] reload failed, keeping the running config: {e:#}"),
-        }
-        *self.stamp.lock().unwrap() = engine.fingerprint();
+        ChannelKit { host: EngineHost::new(engine), pickers: Default::default() }
     }
 
     /// Handle one inbound user message that carries image attachments.

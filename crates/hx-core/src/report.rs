@@ -32,7 +32,7 @@ pub fn mcp_name(c: &McpServerConfig) -> String {
 /// `/status`; `used` is the estimated size of the stored context in tokens.
 pub fn status_lines(engine: &Engine, key: &str, current: &ResolvedModel, used: usize) -> Vec<String> {
     let limit = engine.cfg.limits.context_limit();
-    let (used_k, limit_k) = (crate::tui::compact_tokens(used), crate::tui::compact_tokens(limit));
+    let (used_k, limit_k) = (crate::text::compact_tokens(used), crate::text::compact_tokens(limit));
     let summary = format!("{}% · {used_k} / {limit_k}", used * 100 / limit.max(1));
     vec![
         format!("session  : {key}"),

@@ -353,7 +353,7 @@ fn pieces(l: &Line, code: bool) -> Vec<Piece> {
                 tok: toks.get(t).filter(|(r, _)| r.start <= c[0]).map(|(_, k)| *k).unwrap_or_default(),
                 hot: l.hot.get(h).is_some_and(|r| r.start <= c[0]),
                 // File text can hold tabs and escape codes.
-                text: crate::tui::sanitize_for_box(&l.text[c[0]..c[1]]),
+                text: crate::text::sanitize_for_box(&l.text[c[0]..c[1]]),
             }
         })
         .collect()
