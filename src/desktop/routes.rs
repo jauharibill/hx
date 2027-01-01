@@ -84,6 +84,8 @@ pub fn router(state: Arc<DesktopState>) -> Router {
         .route("/api/approve", post(approve))
         .route("/api/stop", post(stop))
         .route("/api/events", get(events))
+        .route("/api/update", get(check_update).post(install_update))
+        .route("/api/restart", post(restart))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
@@ -151,6 +153,7 @@ async fn get_state(State(st): St) -> ApiResult {
         "context_budget": budget,
         "seq": st.seq(),
         "turns": turns,
+        "installed": st.installed.lock().unwrap().as_ref().map(|(v, _)| v.clone()),
     })))
 }
 
@@ -429,6 +432,54 @@ async fn stop(State(st): St, Json(b): Json<KeyBody>) -> ApiResult {
         Some(level) => Ok(Json(json!({ "key": b.key, "stop": level }))),
         None => Err(ApiError(StatusCode::NOT_FOUND, "no turn is running in this session".into())),
     }
+}
+
+fn update_failed(e: anyhow::Error) -> ApiError {
+    ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}"))
+}
+
+/// Ask GitHub for the latest release. Only when the user opens the dialog:
+/// the page never phones home by itself.
+async fn check_update() -> ApiResult {
+    let info = crate::update::check().await.map_err(update_failed)?;
+    Ok(Json(json!({
+        "current": info.current,
+        "latest": info.latest,
+        "up_to_date": info.up_to_date,
+        "url": info.release_url,
+        // What this platform would need, when the release does not ship it.
+        "missing": info.asset.is_none().then_some(info.asset_name),
+    })))
+}
+
+/// Install the latest release. Which one is decided here, never by the page.
+/// Detached, so a closed window does not cut the download off.
+async fn install_update(State(st): St) -> ApiResult {
+    let task = tokio::spawn(async move {
+        let Ok(_one) = st.updating.try_lock() else {
+            return Err(ApiError(StatusCode::CONFLICT, "an update is already being installed".into()));
+        };
+        let info = crate::update::check().await.map_err(update_failed)?;
+        if info.up_to_date {
+            return Err(ApiError(StatusCode::CONFLICT, format!("hx {} is already the latest version", info.current)));
+        }
+        let path = crate::update::install(&info).await.map_err(update_failed)?;
+        *st.installed.lock().unwrap() = Some((info.latest.clone(), path));
+        Ok(Json(json!({ "installed": info.latest })))
+    });
+    task.await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("update stopped: {e}")))?
+}
+
+/// Restart into an installed update, on the same port and token.
+async fn restart(State(st): St) -> ApiResult {
+    if st.installed.lock().unwrap().is_none() {
+        return Err(bad("no update is installed"));
+    }
+    if !st.active_turns().is_empty() {
+        return Err(ApiError(StatusCode::CONFLICT, "a turn is running; wait for it or stop it first".into()));
+    }
+    st.restart.notify_one();
+    Ok(Json(json!({ "restarting": true })))
 }
 
 #[derive(Deserialize)]

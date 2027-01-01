@@ -37,40 +37,42 @@ pub struct UpdateInfo {
 
 /// CLI entry point for `hx update [--check] [--force]`.
 pub async fn run(check_only: bool, force: bool) -> Result<()> {
+    run_with(check_only, force, |line| println!("{line}")).await
+}
+
+/// The same, one line at a time to `say`: the full-screen chat cannot have
+/// anything print over it.
+pub async fn run_with(check_only: bool, force: bool, say: impl Fn(String)) -> Result<()> {
     let info = check().await?;
-    println!("current : v{}", info.current);
-    println!("latest  : {}", info.latest_tag);
+    say(format!("current : v{}", info.current));
+    say(format!("latest  : {}", info.latest_tag));
     if let Some(url) = &info.release_url {
-        println!("release : {url}");
+        say(format!("release : {url}"));
     }
-    if info.up_to_date && !force {
-        println!("status  : up to date");
+    if info.up_to_date && (check_only || !force) {
+        say("status  : up to date".into());
         return Ok(());
     }
     if check_only {
-        if info.up_to_date {
-            println!("status  : up to date");
-        } else if info.asset.is_none() {
-            println!("status  : v{} available, but no build for this platform ({})", info.latest, info.asset_name);
-            println!("        install manually from the release page or via your package manager");
+        if info.asset.is_none() {
+            say(format!("status  : v{} available, but no build for this platform ({})", info.latest, info.asset_name));
+            say("        install manually from the release page or via your package manager".into());
         } else {
-            println!("status  : update available (run `hx update`)");
+            say("status  : update available (run `hx update`, or `/update` in the chat)".into());
         }
         return Ok(());
     }
-    if info.asset.is_none() {
-        bail!("release {} has no build for this platform ({}) — download it from the release page or install via your package manager, or build locally with `cargo build --release`", info.latest_tag, info.asset_name);
-    }
+    say(format!("status  : downloading {}", info.latest_tag));
     let path = install(&info).await?;
-    println!("status  : installed v{} -> {}", info.latest, path.display());
-    println!("restart hx to use the new version");
+    say(format!("status  : installed v{} -> {}", info.latest, path.display()));
+    say("restart hx to use the new version".into());
     Ok(())
 }
 
 /// Fetch the latest GitHub release and compare it with this binary's version.
 pub async fn check() -> Result<UpdateInfo> {
     let client = http_client()?;
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let url = release_url();
     let resp = client
         .get(&url)
         .header("user-agent", USER_AGENT)
@@ -107,19 +109,37 @@ fn select_asset(release: &Release) -> Option<Asset> {
     release.assets.iter().find(|a| a.name == name).cloned()
 }
 
-async fn install(info: &UpdateInfo) -> Result<PathBuf> {
-    let asset = info
-        .asset
-        .as_ref()
-        .ok_or_else(|| anyhow!("release {} has no asset for {}", info.latest_tag, expected_asset_name()))?;
+fn release_url() -> String {
+    // Lets a debug build be tried against a local server.
+    if cfg!(debug_assertions) {
+        if let Ok(url) = std::env::var("HX_UPDATE_URL") {
+            return url;
+        }
+    }
+    format!("https://api.github.com/repos/{REPO}/releases/latest")
+}
+
+/// Removes a half-downloaded file, also when the update is cancelled. After a
+/// successful install the file has been renamed away and this does nothing.
+struct Partial(PathBuf);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Download the release build for this platform and swap it in for the running
+/// executable. Returns the path of that executable.
+pub async fn install(info: &UpdateInfo) -> Result<PathBuf> {
+    let Some(asset) = &info.asset else {
+        bail!("release {} has no build for this platform ({}) — download it from the release page or install via your package manager, or build locally with `cargo build --release`", info.latest_tag, info.asset_name);
+    };
     let exe = std::env::current_exe().context("locate current executable")?;
     let dir = exe.parent().ok_or_else(|| anyhow!("current executable has no parent directory"))?;
     let tmp = dir.join(format!(".hx-update-{}-{}", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]));
-    let result = download_to(&asset.browser_download_url, &tmp).await;
-    if let Err(e) = result {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e);
-    }
+    let _partial = Partial(tmp.clone());
+    download_to(&asset.browser_download_url, &tmp).await?;
     // Never swap in a binary this machine cannot run (e.g. a Mach-O file
     // published under the linux asset name): keep the working hx instead.
     let head = {
@@ -129,7 +149,6 @@ async fn install(info: &UpdateInfo) -> Result<PathBuf> {
         buf[..n].to_vec()
     };
     if let Err(e) = check_executable_format(&head) {
-        let _ = tokio::fs::remove_file(&tmp).await;
         return Err(anyhow!(
             "release {} asset {} is broken: {e}; kept the current hx",
             info.latest_tag,

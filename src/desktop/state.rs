@@ -37,6 +37,13 @@ pub struct DesktopState {
     log: Mutex<(u64, VecDeque<Envelope>)>,
     subs: broadcast::Sender<Envelope>,
     pub shutdown: watch::Sender<bool>,
+    /// Held while an update downloads, so two windows cannot install at once.
+    pub updating: AsyncMutex<()>,
+    /// Version and path of an update installed by this process, which itself
+    /// still runs the old one.
+    pub installed: Mutex<Option<(String, std::path::PathBuf)>>,
+    /// Shut down, then start the installed binary in place of this one.
+    pub restart: tokio::sync::Notify,
 }
 
 /// Why a turn could not start.
@@ -60,6 +67,9 @@ impl DesktopState {
             log: Mutex::new((0, VecDeque::new())),
             subs,
             shutdown,
+            updating: AsyncMutex::new(()),
+            installed: Mutex::new(None),
+            restart: tokio::sync::Notify::new(),
         }
     }
 
