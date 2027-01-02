@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-color="cobalt" data-font="atkinson">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -13,7 +13,7 @@
     <div class="top">
       <svg class="logo" viewBox="8 8 48 48" aria-hidden="true"><path d="M17 10 27 15.8V25.9L17 31.7Z"/><path d="M17 54V35.2L37 23.6V15.8L47 10V28.8L27 40.4V48.2Z"/><path d="M47 54 37 48.2V38.1L47 32.3Z"/></svg>
       <strong>Helix</strong>
-      <button type="button" id="theme" class="icon" aria-label="Theme: system" title="Theme: system"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path class="half" d="M10 3.5a6.5 6.5 0 0 1 0 13z"/></svg></button>
+      <button type="button" id="gear" class="icon" aria-label="Settings" title="Settings" aria-haspopup="dialog"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h7M14 6h3M3 14h3M10 14h7"/><circle cx="12" cy="6" r="2"/><circle cx="8" cy="14" r="2"/></svg></button>
       <button type="button" id="new" class="icon solid" aria-label="New chat" title="New chat"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11"/></svg></button>
     </div>
     <input id="find" type="search" placeholder="Search sessions" aria-label="Search sessions" autocomplete="off">
@@ -60,6 +60,23 @@
   </main>
 </div>
 <div id="drop" aria-hidden="true" hidden><p>Drop images to attach them</p></div>
+<dialog id="settings" aria-labelledby="set-title"><h2 id="set-title">Settings</h2><h3>Theme</h3>
+  <fieldset><legend>Mode</legend><div class="modes"><label><input type="radio" name="theme" value="system">System</label><label><input type="radio" name="theme" value="light">Light</label><label><input type="radio" name="theme" value="dark">Dark</label></div></fieldset>
+  <fieldset><legend>Colour</legend><div class="colors">
+    <label><input type="radio" name="color" value="cobalt"><i data-color="cobalt"></i>Cobalt</label>
+    <label><input type="radio" name="color" value="chlorophyll"><i data-color="chlorophyll"></i>Chlorophyll</label>
+    <label><input type="radio" name="color" value="gel"><i data-color="gel"></i>Gel</label>
+    <label><input type="radio" name="color" value="strands"><i data-color="strands"></i>Two strands</label>
+    <label><input type="radio" name="color" value="steel"><i data-color="steel"></i>Steel</label>
+  </div></fieldset>
+  <fieldset><legend>Font</legend><div class="fonts">
+    <label data-font="atkinson"><input type="radio" name="font" value="atkinson"><b>Atkinson Hyperlegible</b><code>hx run 0O 1lI</code></label>
+    <label data-font="spline"><input type="radio" name="font" value="spline"><b>Spline Sans</b><code>hx run 0O 1lI</code></label>
+    <label data-font="chivo"><input type="radio" name="font" value="chivo"><b>Chivo</b><code>hx run 0O 1lI</code></label>
+    <label data-font="redhat"><input type="radio" name="font" value="redhat"><b>Red Hat</b><code>hx run 0O 1lI</code></label>
+    <label data-font="geist"><input type="radio" name="font" value="geist"><b>Geist and Niphra</b><code>hx run 0O 1lI</code></label>
+  </div></fieldset>
+  <form method="dialog"><button class="solid" value="">Done</button></form></dialog>
 <dialog id="up" aria-labelledby="up-title"><h2 id="up-title"></h2><p role="status"></p><a target="_blank" rel="noopener noreferrer" hidden>Release notes</a><form method="dialog"><button value="">Close</button><button type="button" class="solid" hidden></button></form></dialog>
 <dialog id="ask"><h2></h2><p></p><form method="dialog"><button value="">Cancel</button><button value="ok" class="danger"></button></form></dialog>
 <script src="/app.js?token=__TOKEN__"></script>
