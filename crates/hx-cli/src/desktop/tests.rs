@@ -453,3 +453,25 @@ fn resume_takes_only_what_the_old_process_writes() {
         assert!(super::parse_resume(bad).is_none(), "{bad}");
     }
 }
+
+#[test]
+fn every_theme_and_font_on_offer_exists() {
+    let (css, js, html) = (super::assets::APP_CSS, super::assets::APP_JS, super::assets::INDEX_HTML);
+    for (kind, names) in [
+        ("color", ["cobalt", "chlorophyll", "gel", "strands", "steel"]),
+        ("font", ["atkinson", "spline", "chivo", "redhat", "geist"]),
+    ] {
+        for n in names {
+            assert!(css.contains(&format!("[data-{kind}={n}]")), "css lacks {n}");
+            assert!(js.contains(&format!("\"{n}\"")), "js lacks {n}");
+            assert!(html.contains(&format!("name=\"{kind}\" value=\"{n}\"")), "the dialog lacks {n}");
+        }
+    }
+    let mut faces = 0;
+    for part in css.split("url(\"/fonts/").skip(1) {
+        let name = part.split('?').next().unwrap();
+        assert!(super::assets::font(name).is_some_and(|b| b.starts_with(b"wOF2")), "{name} is served");
+        faces += 1;
+    }
+    assert_eq!(faces, 11);
+}
