@@ -50,6 +50,9 @@ fn main() -> Result<()> {
     let workdir = match cli.workdir {
         Some(w) => Some(std::fs::canonicalize(&w).map_err(|e| anyhow!("--workdir {}: {e}", w.display()))?),
         None if !cfg.tools.workdir.is_empty() => Some(PathBuf::from(&cfg.tools.workdir)),
+        // Opened from Finder the current directory is `/`: tools must not
+        // work from the disk root, so start in the home folder.
+        None if std::env::current_dir().is_ok_and(|d| d.parent().is_none()) => std::env::var_os("HOME").map(PathBuf::from),
         None => None,
     };
     let store = Store::open(&state_db_path())?;
