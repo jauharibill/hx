@@ -863,24 +863,37 @@ ui.think.addEventListener("click", (e) => {
   });
 });
 
-// ---------- theme ----------
+// ---------- settings ----------
 
-const THEMES = ["system", "light", "dark"];
-function applyTheme(t) {
-  if (t === "system") document.documentElement.removeAttribute("data-theme");
-  else document.documentElement.dataset.theme = t;
-  const b = $("theme");
-  b.title = "Theme: " + t;
-  b.setAttribute("aria-label", "Theme: " + t + " (click to change)");
+// The first value of each is the default. Names match the CSS in app.css.
+const LOOK = {
+  theme: ["system", "light", "dark"],
+  color: ["cobalt", "chlorophyll", "gel", "strands", "steel"],
+  font: ["atkinson", "spline", "chivo", "redhat", "geist"],
+};
+
+function applyLook() {
+  for (const [name, values] of Object.entries(LOOK)) {
+    const saved = localStorage.getItem("hx." + name);
+    const value = values.includes(saved) ? saved : values[0];
+    if (value === "system") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.dataset[name] = value;
+    for (const r of document.querySelectorAll("#settings input[name=" + name + "]")) r.checked = r.value === value;
+  }
 }
-applyTheme(localStorage.getItem("hx.theme") || "system");
-$("theme").addEventListener("click", () => {
-  const cur = localStorage.getItem("hx.theme") || "system";
-  const next = THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length];
-  localStorage.setItem("hx.theme", next);
-  applyTheme(next);
-});
+applyLook();
+// Another window of the same hx changed it.
+window.addEventListener("storage", applyLook);
 
+const settings = $("settings");
+settings.addEventListener("change", (e) => {
+  if (!LOOK[e.target.name]) return;
+  localStorage.setItem("hx." + e.target.name, e.target.value);
+  applyLook();
+  autosize(); // another font, another line height
+});
+function openSettings() { drawer(false); settings.showModal(); }
+$("gear").addEventListener("click", openSettings);
 
 async function newSession() {
   try {
@@ -1092,6 +1105,7 @@ function paintMode() {
     const b = el("button", null, m[0].toUpperCase() + m.slice(1));
     b.type = "button";
     b.title = MODES[m];
+    b.dataset.mode = m;
     b.setAttribute("aria-pressed", String(m === S.mode));
     b.addEventListener("click", () => setMode(m));
     return b;
@@ -1191,6 +1205,7 @@ const COMMANDS = [
   ["/ask", "Switch to ask mode", () => setMode("ask")],
   ["/yolo", "Switch to yolo mode", () => setMode("yolo")],
   ["/image", "Attach an image", () => ui.file.click()],
+  ["/settings", "Change the colours and the font", openSettings],
   ["/update", "Check for a new version of hx", openUpdate],
 ];
 let slashAt = 0;

@@ -704,15 +704,16 @@ hx desktop --workdir ~/code/app --model deepseek --mode ask
 ```
 
 - **Local only**: binds `127.0.0.1`; every request needs a random per-launch token (it's in the printed/opened URL). Without it you get `401`.
-- **Self-contained**: HTML/CSS/JS are embedded in the binary. No npm, no CDN, no external network assets. The bundled fonts (Geist, Geist Mono, Niphra Serif) are under the SIL Open Font License; the texts are in `assets/desktop/fonts/`.
+- **Self-contained**: HTML/CSS/JS are embedded in the binary. No npm, no CDN, no external network assets. The bundled fonts (Atkinson Hyperlegible, Spline Sans, Chivo, Red Hat, Geist, each with its mono, and Niphra Serif) are under the SIL Open Font License; the texts are in `assets/desktop/fonts/`.
 - **Sessions sidebar**: your terminal sessions, the same ones `hx chat` uses (`cli:` keys), so a chat started in either place continues in the other. Telegram, Slack and one-shot `hx run` sessions are not shown. Grouped by day, with search (⌘K / Ctrl+K). You can create, switch, rename (click the title) and clear. The bin on a chat deletes it, the bin on a day deletes the chats listed under it; both ask first.
 - **Chat**: answers stream live over SSE. Markdown and code blocks render, and tool calls fold out; a file write shows its diff. Usage is shown per turn, and a meter shows how full the context is. A **Stop** button cancels the turn.
 - **Permission mode**: switch plan / ask / yolo under the message box, between turns. It applies to every session of the window until it closes and is not saved to the config.
 - **Approvals**: in `ask` mode, tool calls that need permission appear as allow/deny cards.
-- **Commands**: type `/` for `/compact`, `/clear`, `/new`, `/rename`, `/delete`, `/plan`, `/ask`, `/yolo`, `/image` and `/update`.
+- **Commands**: type `/` for `/compact`, `/clear`, `/new`, `/rename`, `/delete`, `/plan`, `/ask`, `/yolo`, `/image`, `/settings` and `/update`.
 - **Model picker** per session (presets and `[[custom_providers]]`). Images can be pasted, picked, or dropped anywhere in the window.
 - **Updates**: **Update** at the bottom of the sidebar (or `/update`) looks for a new release, installs it and restarts hx on the same port, so the window comes back by itself. Nothing is checked until you ask.
-- Light/dark theme follows the OS. API keys are never sent to the page.
+- **Settings** (the sliders at the top of the sidebar, or `/settings`): light, dark or following the OS; five colour themes; five font sets. Kept in the browser profile of the window.
+- API keys are never sent to the page.
 
 | Flag | Default | |
 |---|---|---|
