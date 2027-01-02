@@ -1616,6 +1616,12 @@ impl Repl {
         };
         let previous = self.key.clone();
         let carried: i64 = self.switch_session_quiet(key).await?;
+        if carried == 0 {
+            // A fresh session starts from the global config: the model,
+            // provider, reasoning and permission the old one was switched to
+            // stay with that session.
+            self.reset_to_config()?;
+        }
         // An empty session handed out by `/new` is disposable: leaving the chat
         // without ever prompting deletes it again.
         if self.key != previous {
@@ -1739,6 +1745,18 @@ impl Repl {
             self.say("type /history to review it, or just continue chatting");
         }
         Ok(messages)
+    }
+
+    /// Drop this session's overrides and go back to the global config.
+    fn reset_to_config(&mut self) -> Result<()> {
+        crate::config::forget_session_settings(&self.key)?;
+        self.remembered = None;
+        self.current = self.engine.cfg.resolve(None)?;
+        let mode = self.engine.cfg.guardrails.mode;
+        self.engine.set_mode(mode);
+        self.sync_status();
+        self.refresh_title();
+        Ok(())
     }
 
     /// Re-arm the model/permission remembered for the current session. A

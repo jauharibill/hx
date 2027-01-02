@@ -313,10 +313,11 @@ impl ChannelKit {
                 if store.exists(&next)? {
                     bail!("session {} already exists; /sessions to resume it", short(chat, &next));
                 }
-                let model = session_model(&engine, &key, default_model)?;
-                if crate::config::load_session_settings(&key).is_some_and(|s| !s.model.is_empty()) {
-                    save_model(&next, &model)?;
-                }
+                // A new session starts from the global config (or the
+                // `serve --model` default): the model, provider and reasoning
+                // the old chat picked with `/models` / `/reasoning` stay behind.
+                let model = engine.cfg.resolve(default_model)?;
+                crate::config::forget_session_settings(&next)?;
                 store.session_id(&next, &model.name)?;
                 store.set_active_key(chat, &next)?;
                 Reply::text(format!(
